@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target=${1:-}
+operation=${2:-stage}
+if [[ ! "$target" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] ||
+   [[ $# -gt 2 || ! "$operation" =~ ^(check|stage|activate|rollback)$ ]]; then
+    echo "Aufruf: pi/deploy benutzer@pi.local [check | stage | activate | rollback]" >&2
+    exit 2
+fi
+project=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+ssh_options=(-o ConnectTimeout=8)
+if [[ -n "${BADLICHT_SSH_IDENTITY:-}" ]]; then
+    ssh_options+=(-o IdentitiesOnly=yes -i "$BADLICHT_SSH_IDENTITY")
+fi
+if [[ -n "${BADLICHT_SSH_KNOWN_HOSTS:-}" ]]; then
+    ssh_options+=(-o "UserKnownHostsFile=$BADLICHT_SSH_KNOWN_HOSTS")
+fi
+remote() { ssh "${ssh_options[@]}" "$target" "$@"; }
+
+if [[ "$operation" == "stage" ]]; then
+    remote 'bash -s -- check' < "$project/pi/remote"
+    version="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    remote "umask 077; mkdir -p ~/.local/share/badlicht/releases; mkdir ~/.local/share/badlicht/releases/$version"
+    COPYFILE_DISABLE=1 tar -C "$project" -cf - Cargo.toml Cargo.lock src package.json package-lock.json transport pi/run pi/badlicht.service |
+        remote "umask 077; tar -xf - -C ~/.local/share/badlicht/releases/$version"
+    remote "bash -s -- stage $version" < "$project/pi/remote"
+else
+    remote "bash -s -- $operation" < "$project/pi/remote"
+fi

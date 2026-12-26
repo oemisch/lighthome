@@ -1,0 +1,19 @@
+{
+  "includeBathroomDefaults": false,
+  "lamps": [
+    { "id": "reading-lamp", "name": "Reading lamp", "enabled": true },
+    { "id": "accent-light", "name": "Accent light", "gatewayId": 1001, "enabled": true },
+    { "id": "seasonal-outlet", "name": "Seasonal outlet", "gatewayId": 1002, "onOffOnly": true, "enabled": true }
+  ],
+  "wheels": [
+    {
+      "id": "living-room-wheel",
+      "name": "Living room wheel",
+      "positions": [
+        { "dim": ["reading-lamp", "accent-light"], "power": ["reading-lamp", "accent-light", "seasonal-outlet"] },
+        "reading-lamp",
+        null
+      ]
+    }
+  ]
+}

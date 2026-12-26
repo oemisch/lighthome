@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+launcher=$(readlink -f -- "$0")
+release=$(cd -- "$(dirname -- "$launcher")/.." && pwd -P)
+root="$HOME/.local/share/badlicht"
+export BADLICHT_STATE_DIR="$root/state"
+export BADLICHT_BINARY="$release/bin/badlicht"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+export BADLICHT_LAUNCHER="$release/pi/run"
+export BADLICHT_RELEASE_DIR="$release"
+mkdir -p -- "$BADLICHT_STATE_DIR"
+case "${1:-menu}" in
+    menu) exec node "$release/transport/menu.mjs" ;;
+    agent) shift; exec node "$release/transport/admin.mjs" "$@" ;;
+    paaren)
+        shift
+        if [[ $# != 1 || ! "$1" =~ ^[a-z][a-z0-9-]{0,39}$ ]]; then
+            echo "Aufruf: badlicht paaren GERÄTE-ID" >&2
+            exit 2
+        fi
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            echo "Die Kopplung braucht ein lokales Terminal mit verdeckter Eingabe." >&2
+            exit 2
+        fi
+        active=0
+        resume() { if (( active )); then systemctl --user start badlicht.service; fi; }
+        trap resume EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        if systemctl --user is-active --quiet badlicht.service; then
+            systemctl --user stop badlicht.service
+            active=1
+        fi
+        timeout --foreground --signal=TERM --kill-after=10s 240s "$launcher" koppeln "$1"
+        exit
+        ;;
+esac
+# All Pi entry points share this lock, including interactive commissioning.
+exec 9>"$BADLICHT_STATE_DIR/launcher.lock"
+flock -n 9 || { echo "Badlicht läuft bereits auf dem Pi." >&2; exit 1; }
+marker="$BADLICHT_STATE_DIR/badlicht-in-betrieb"
+if [[ -d "$marker" ]]; then
+    rm -f -- "$marker/PID"
+    rmdir -- "$marker"
+fi
+exec node "$release/transport/cli.mjs" "$@"

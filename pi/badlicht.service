@@ -1,0 +1,16 @@
+[Unit]
+Description=Badlicht Matter-Steuerung
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/share/badlicht/current/pi/run dienst
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

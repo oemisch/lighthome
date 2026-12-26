@@ -1,0 +1,333 @@
+import { appendFileSync } from "node:fs";
+import { access, mkdir, writeFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { config } from "@matter/nodejs/config";
+import { runtimeHealth } from "./health.mjs";
+import { Engine, prompt } from "./engine.mjs";
+import { hasPowerGroup, loadConfiguration, targetsForEndpoint, wheelTargetIds } from "./configuration.mjs";
+
+const work = process.env.BADLICHT_STATE_DIR ?? fileURLToPath(new URL("../.local/state/", import.meta.url));
+const storage = join(work, "badlicht-fabric");
+const lock = join(work, "badlicht-in-betrieb");
+const binary = process.env.BADLICHT_BINARY ?? fileURLToPath(new URL("../target/debug/badlicht", import.meta.url));
+const fabricLabel = process.platform === "linux" ? "Badlicht Pi" : "Badlicht Mac";
+process.umask(0o077);
+
+const [mode, role, ...extra] = process.argv.slice(2);
+if (extra.length || (mode === "koppeln" ? typeof role !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(role) :
+    role !== undefined || !["status", "beobachten", "starten", "dienst"].includes(mode))) {
+    console.error("Aufruf: Badlicht.command [status | koppeln lampe | koppeln rad | beobachten | starten | dienst]");
+    process.exitCode = 2;
+} else {
+    await main();
+}
+
+async function main() {
+    await mkdir(work, { recursive: true, mode: 0o700 });
+    try {
+        await mkdir(lock);
+    } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        console.error("Badlicht ist bereits geöffnet. Das laufende Fenster zuerst mit Ctrl+C beenden.");
+        process.exitCode = 1;
+        return;
+    }
+
+    let controller;
+    const engines = [];
+    const runtimes = new Map();
+    let gateway;
+    let health;
+    let bus;
+    let groups;
+    let failure = "Der Matter-Controller konnte nicht gestartet werden.";
+    const stopped = Promise.withResolvers();
+    const stop = () => stopped.resolve();
+    const fatal = () => {
+        process.exitCode = 1;
+        console.error("Der Badlicht-Dienst wurde wegen eines internen Fehlers gestoppt.");
+        stop();
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+    try {
+        await writeFile(join(lock, "PID"), String(process.pid), { mode: 0o600 });
+        await mkdir(storage, { recursive: true, mode: 0o700 });
+
+        failure = "Die Gerätekonfiguration konnte nicht gelesen werden.";
+        const { lamps, wheels, roles, configRevision } = await loadConfiguration(work);
+        if (mode === "koppeln" && !roles.has(role)) {
+            console.error("Die Geräte-ID ist nicht für Matter-Kopplung konfiguriert.");
+            process.exitCode = 2;
+            return;
+        }
+        failure = "Der Matter-Controller konnte nicht gestartet werden.";
+
+        // Configure the project-local store before matter.js loads its platform.
+        config.defaultStoragePath = storage;
+        config.loadConfigFile = false;
+        config.loadProcessArgv = false;
+        config.loadProcessEnv = false;
+        const { ChangeNotificationService, ClientNode, ControllerBehavior, Environment, Logger, ObserverGroup,
+            Seconds, ServerNode } = await import("@matter/main");
+        const { GeneralCommissioning } = await import("@matter/main/clusters/general-commissioning");
+        const { BasicInformationClient } = await import("@matter/main/behaviors/basic-information");
+        const { lampEndpoint, wheelEndpoints, stateOf, freshStateOf, isConnected, isLampChange, wheelEvent,
+            writeLamp } = await import("./devices.mjs");
+        const { GroupControl, Runtime } = await import("./runtime.mjs");
+        Logger.logPayloads = false;
+        Logger.redactSecrets = true;
+        Logger.level = "error";
+        if (mode === "koppeln") {
+            // Onboarding failures can quote their input. Our own diagnostics never print it.
+            Logger.destinations.default.add = () => {};
+        }
+        Environment.default.vars.set("runtime.signals", false);
+        Environment.default.vars.set("runtime.unhandlederrors", false);
+        Environment.default.vars.set("runtime.exitcode", false);
+
+        controller = await ServerNode.create(ServerNode.RootEndpointWithoutGroupcast.with(ControllerBehavior), {
+            id: "badlicht",
+            commissioning: { enabled: false },
+            controller: { adminFabricLabel: fabricLabel },
+            network: { autoStartCommissionedPeers: false },
+            subscriptions: { persistenceEnabled: false },
+        });
+
+        const peerFor = key => controller.peers.commissioned.find(peer => peer.id === key);
+        const hardwareName = peer => peer.maybeStateOf(BasicInformationClient)?.productName || "Gerätename ausstehend";
+        if (mode === "status") {
+            for (const [key, { name }] of roles) {
+                const peer = peerFor(key);
+                console.log(`${name} – ${peer ? "gekoppelt (" + hardwareName(peer) + ")" : "keine Kopplung gespeichert"}`);
+            }
+            return;
+        }
+
+        if (mode === "koppeln") {
+            if (peerFor(role)) {
+                console.log(`${roles.get(role).name} ist bereits mit ${fabricLabel} gekoppelt.`);
+                return;
+            }
+            failure = "Kopplung fehlgeschlagen. Prüfe lokales Netzwerk, den geöffneten Kopplungsmodus und das richtige Gerät.";
+            console.log(`In Apple Home die Einstellungen für ${roles.get(role).name} öffnen, dann „Kopplungsmodus aktivieren“ und „Code kopieren“.`);
+            let code = await prompt("Frischen Matter-Code hier im Terminal einfügen und Enter drücken. Die Eingabe bleibt unsichtbar. ", true);
+            code = code.replace(/[\s-]/g, "");
+            if (!/^\d{11}(?:\d{10})?$/.test(code)) {
+                console.error("Ein Matter-Code für die manuelle Kopplung hat 11 oder 21 Ziffern.");
+                process.exitCode = 2;
+                return;
+            }
+            const discovery = controller.peers.commission({
+                id: role,
+                pairingCode: code,
+                discoveryCapabilities: { onIpNetwork: true, ble: false },
+                regulatoryLocation: GeneralCommissioning.RegulatoryLocationType.Indoor,
+                regulatoryCountryCode: process.env.BADLICHT_MATTER_COUNTRY || "DE",
+                autoSubscribe: false,
+                timeout: Seconds(60),
+            });
+            code = undefined;
+            console.log("Suche das freigegebene Gerät im lokalen Netz.");
+            const peer = await Promise.race([discovery, stopped.promise.then(() => undefined)]);
+            if (!peer) {
+                discovery.stop();
+                await discovery.catch(() => {});
+                return;
+            }
+            const definition = roles.get(role);
+            const matched = definition.kind === "wheel" ? wheelEndpoints(peer).length === 9 :
+                definition.lamps.every(lamp => Boolean(lampEndpoint(peer, lamp.endpoint, lamp.onOffOnly)));
+            console.log(`Gekoppelt: ${hardwareName(peer)}.`);
+            console.log(matched ? "Die erwarteten Matter-Endpunkte wurden gefunden." :
+                "Die erwarteten Matter-Endpunkte fehlen. Bitte die Gerätezuordnung prüfen, bevor du die Steuerung startest.");
+            return;
+        }
+
+        const active = mode === "starten" || mode === "dienst";
+        const selectedLamps = [...lamps.values()].filter(lamp => !active || lamp.enabled !== false);
+        const selectedWheels = [...wheels.values()].filter(wheel => peerFor(wheel.id));
+        const subscriptions = new Map();
+        if (mode === "dienst") {
+            health = runtimeHealth(work, configRevision, [
+                ...[...lamps.values()].map(lamp => ({
+                    id: lamp.id, name: lamp.name, kind: "lamp",
+                    transport: lamp.gatewayId ? "tradfri" : "matter",
+                    status: lamp.enabled === false ? "disabled" :
+                        lamp.gatewayId || peerFor(lamp.peer) ? "waiting" : "unpaired",
+                })),
+                ...[...wheels.values()].map(wheel => ({
+                    id: wheel.id, name: wheel.name, kind: "wheel", transport: "matter",
+                    status: peerFor(wheel.id) ? "waiting" : "unpaired",
+                })),
+            ]);
+        }
+        if (active) {
+            failure = "Der lokale Rust-Dienst konnte nicht gestartet werden.";
+            await access(binary, constants.X_OK);
+            if (mode === "starten") {
+                const answer = await prompt("Andere Steuerung für die Zielgeräte pausiert? Tippe ja und Enter. ");
+                if (answer.trim().toLowerCase() !== "ja") return;
+            }
+        }
+
+        let logged = 0;
+        const trace = join(work, active ? "badlicht-live.log" : "badlicht-beobachtung.log");
+        await writeFile(trace, "", { mode: 0o600 });
+        const log = line => {
+            console.log(line);
+            if (logged++ < 1000) appendFileSync(trace, new Date().toISOString() + " " + line + "\n");
+        };
+        bus = new ObserverGroup();
+        const sync = [];
+        const onPeer = (peer, action, seconds) => {
+            bus.on(peer.lifecycle.connectionStateChanged, action);
+            bus.on(peer.lifecycle.seeded, action);
+            sync.push(action);
+            subscriptions.set(peer, seconds);
+        };
+        const matterLights = new Map();
+        const gatewayLights = new Map();
+        const matterWheels = new Map();
+        if (active && selectedWheels.some(hasPowerGroup)) {
+            const engine = new Engine(binary, fatal);
+            engines.push(engine);
+            await engine.ask("ping");
+            groups = new GroupControl(engine, log, fatal);
+        }
+
+        for (const lamp of selectedLamps) {
+            const peer = lamp.gatewayId ? undefined : peerFor(lamp.peer);
+            if (!peer && !lamp.gatewayId) continue;
+            const engine = active ? new Engine(binary, fatal) : undefined;
+            if (engine) {
+                engines.push(engine);
+                await engine.ask("ping");
+            }
+            const runtime = new Runtime({
+                active, engine, log, fatal, lampName: lamp.name, transportName: lamp.gatewayId ? "TRÅDFRI" : "Matter",
+                onOffOnly: lamp.onOffOnly,
+                readLamp: () => lamp.gatewayId ? gateway?.readLamp(lamp.gatewayId) : stateOf(slot.endpoint, lamp.onOffOnly),
+                refreshLamp: () => lamp.gatewayId ? gateway?.refreshLamp(lamp.gatewayId) : freshStateOf(slot.endpoint, lamp.onOffOnly),
+                writeLamp: command => lamp.gatewayId ? gateway.writeLamp(lamp.gatewayId, command) :
+                    writeLamp(slot.endpoint, command, lamp.onOffOnly),
+            });
+            const slot = { runtime, endpoint: undefined };
+            runtimes.set(lamp.id, runtime);
+            if (lamp.gatewayId) {
+                gatewayLights.set(lamp.gatewayId, { runtime, id: lamp.id });
+            } else {
+                const slots = matterLights.get(peer) ?? [];
+                slots.push(slot);
+                matterLights.set(peer, slots);
+                onPeer(peer, () => {
+                    slot.endpoint = peer.lifecycle.isSeeded ? lampEndpoint(peer, lamp.endpoint, lamp.onOffOnly) : undefined;
+                    const ready = Boolean(slot.endpoint && isConnected(peer));
+                    runtime.lampConnection(ready);
+                    health?.update(lamp.id, ready ? "connected" : "waiting");
+                }, 30);
+            }
+        }
+
+        for (const [source, wheel] of selectedWheels.entries()) {
+            const peer = peerFor(wheel.id);
+            const targets = [...wheelTargetIds(wheel)].map(id => runtimes.get(id)).filter(Boolean);
+            const slot = { wheel, source, ready: undefined, generation: 0, lastEvent: -1n };
+            matterWheels.set(peer, slot);
+            onPeer(peer, () => {
+                const ready = peer.lifecycle.isSeeded && wheelEndpoints(peer).length === 9 && isConnected(peer);
+                if (ready === slot.ready) return;
+                slot.ready = ready;
+                health?.update(wheel.id, ready ? "connected" : "waiting");
+                slot.generation++;
+                log(ready ? `${wheel.name} verbunden.` : `${wheel.name} wartet auf Verbindung.`);
+                for (const runtime of targets) runtime.wheelConnection(ready, source, wheel.name, false);
+            }, 60);
+        }
+        bus.on(controller.env.get(ChangeNotificationService).change, change => {
+            const peer = change.endpoint.ownerOfType(ClientNode.RootEndpoint);
+            for (const slot of matterLights.get(peer) ?? []) {
+                if (isLampChange(change, slot.endpoint)) slot.runtime.lampReport();
+            }
+            const wheel = matterWheels.get(peer);
+            if (!wheel) return;
+            const event = wheelEvent(change);
+            if (!event || event.number <= wheel.lastEvent) return;
+            wheel.lastEvent = event.number;
+            if (!wheel.ready) return;
+            const ids = targetsForEndpoint(wheel.wheel, event.endpoint);
+            const targets = ids.map(id => runtimes.get(id)).filter(Boolean);
+            log(`${wheel.wheel.name} Endpunkt ${event.endpoint}, Ereignis ${event.kind}, Anzahl ${event.count}${ids.length ? "" : " (ohne Lampenziel)"}`);
+            if (ids.length > 1) {
+                if (!active) return;
+                if (targets.length !== ids.length || targets.some(runtime => !runtime.lampReady)) {
+                    if (event.kind === 1) log("Gruppenbedienung übersprungen. Eine Ziellampe ist deaktiviert oder nicht erreichbar.");
+                    return;
+                }
+                if (event.endpoint % 3 === 0) {
+                    const generation = wheel.generation;
+                    const started = performance.now();
+                    if (event.kind === 6 && event.count === 1) {
+                        groups.toggle(targets, () => wheel.ready && wheel.generation === generation &&
+                            performance.now() - started <= 2000);
+                    }
+                    return;
+                }
+            }
+            for (const runtime of targets) runtime.wheelReport(event, wheel.source, wheel.wheel.name, false);
+        });
+
+        if (gatewayLights.size) {
+            const { connectTradfri, loadTradfriCredentials } = await import("./tradfri.mjs");
+            try {
+                const credentials = await loadTradfriCredentials(join(work, "tradfri-gateway.json"));
+                gateway = connectTradfri({ credentials,
+                    onReport(id, state) {
+                        const slot = gatewayLights.get(id);
+                        if (!slot) return;
+                        const { runtime } = slot;
+                        health?.update(slot.id, state ? "connected" : "waiting");
+                        runtime.lampConnection(Boolean(state));
+                        if (state) runtime.lampReport();
+                    },
+                    onError: () => log("TRÅDFRI-Gateway wartet auf Wiederverbindung."),
+                });
+            } catch {
+                log("TRÅDFRI-Gateway ist nicht eingerichtet oder die Anmeldedatei ist ungültig.");
+            }
+        }
+
+        failure = "Die Verbindung zu den gespeicherten Matter-Geräten konnte nicht gestartet werden.";
+        for (const [peer, interval] of subscriptions) {
+            await peer.set({ network: { autoSubscribe: true, defaultSubscription: {
+                minIntervalFloor: Seconds(0), maxIntervalCeiling: Seconds(interval),
+            } } });
+        }
+        await controller.start();
+        for (const peer of subscriptions.keys()) {
+            peer.start().catch(() => log("Ein Matter-Gerät konnte nicht gestartet werden."));
+        }
+        console.log(active ? "Live-Steuerung läuft." : "Beobachtung läuft. Mit Ctrl+C beenden.");
+        for (const update of sync) update();
+        await stopped.promise;
+    } catch {
+        console.error(failure);
+        process.exitCode = 1;
+    } finally {
+        bus?.close();
+        health?.close();
+        await groups?.queue;
+        gateway?.close();
+        await Promise.all([...runtimes.values()].map(runtime => runtime.stop()));
+        await Promise.all(engines.map(engine => engine.close()));
+        try {
+            await controller?.close();
+        } finally {
+            await rm(lock, { recursive: true, force: true });
+            process.off("SIGINT", stop);
+            process.off("SIGTERM", stop);
+        }
+    }
+}

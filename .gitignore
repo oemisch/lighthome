@@ -1,0 +1,17 @@
+/node_modules/
+/target/
+/.local/
+/work/
+/state/
+.env
+.env.*
+*.log
+.DS_Store
+._*
+devices.json
+devices-backups/
+runtime-status.json
+badlicht-fabric/
+tradfri-gateway.json
+pi_ed25519*
+known_hosts*

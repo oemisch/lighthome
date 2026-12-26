@@ -1,0 +1,16 @@
+{
+  "name": "badlicht",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@matter/main": "0.18.2",
+    "@matter/nodejs": "0.18.2",
+    "node-tradfri-client": "3.2.0"
+  }
+}
