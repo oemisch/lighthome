@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { config } from "@matter/nodejs/config";
 import { runtimeHealth } from "./health.mjs";
 import { Engine, prompt } from "./engine.mjs";
-import { hasPowerGroup, loadConfiguration, targetsForEndpoint, wheelTargetIds } from "./configuration.mjs";
+import { hasPowerGroup, loadConfiguration, profileCommand, targetsForEndpoint, wheelTargetIds } from "./configuration.mjs";
 
 const work = process.env.BADLICHT_STATE_DIR ?? fileURLToPath(new URL("../.local/state/", import.meta.url));
 const storage = join(work, "badlicht-fabric");
@@ -57,7 +57,7 @@ async function main() {
         await mkdir(storage, { recursive: true, mode: 0o700 });
 
         failure = "Die Gerätekonfiguration konnte nicht gelesen werden.";
-        const { lamps, wheels, roles, configRevision } = await loadConfiguration(work);
+        const { lamps, wheels, roles, configRevision, colorProfile } = await loadConfiguration(work);
         if (mode === "koppeln" && !roles.has(role)) {
             console.error("Die Geräte-ID ist nicht für Matter-Kopplung konfiguriert.");
             process.exitCode = 2;
@@ -204,7 +204,7 @@ async function main() {
             const engine = active ? new Engine(binary, fatal) : undefined;
             if (engine) {
                 engines.push(engine);
-                await engine.ask("ping");
+                await engine.ask(profileCommand(colorProfile));
             }
             const runtime = new Runtime({
                 active, engine, log, fatal, lampName: lamp.name, transportName: lamp.gatewayId ? "TRÅDFRI" : "Matter",

@@ -5,7 +5,7 @@
 | Designed for | What you get |
 |---|---|
 | **Low RAM** | **131–153 MiB PSS** across two snapshots on a Raspberry Pi 3B+ in a real household. The Node.js transport accounted for about 129–151 MiB and the Rust workers for about 2 MiB. No always-on web UI, database, or AI runtime. |
-| **Configurable lighting** | Dim-to-warm follows the brightness the lamp reports, including changes made by another controller. RGB lamps transition from sunset orange to warm white. A dimmer position can use separate rotary and on/off targets. |
+| **Configurable lighting** | Dim-to-warm follows the brightness the lamp reports, including changes made by another controller. RGB lamps transition from sunset orange to warm white. Tune both curves from the terminal or agent CLI. A dimmer position can use separate rotary and on/off targets. |
 | **Agent-friendly setup** | A JSON CLI exposes status and effective configuration. Agents can validate a change, preview its diff, apply it against an expected revision, and restore an earlier configuration. |
 | **Manual fallback** | A numbered terminal menu handles pairing, device status, dimmer assignments, TRÅDFRI inventory, and configuration backups. An AI subscription is optional. |
 

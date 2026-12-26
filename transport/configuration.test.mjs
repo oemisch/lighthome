@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasPowerGroup, parseConfiguration, targetForEndpoint, targetsForEndpoint,
+import { hasPowerGroup, parseConfiguration, profileCommand, targetForEndpoint, targetsForEndpoint,
     wheelTargetIds } from "./configuration.mjs";
 
 test("the built-in bathroom operation is preserved by an additional wheel and gateway lamp", () => {
@@ -77,4 +77,54 @@ test("the built-in wheel may be edited and generic installs can start without ba
     const fresh = parseConfiguration({ includeBathroomDefaults: false });
     assert.equal(fresh.lamps.size, 0);
     assert.equal(fresh.roles.size, 0);
+});
+
+test("existing configurations and partial profiles use the default color curve", () => {
+    const expected = {
+        warmKelvin: null, brightKelvin: 3000, gamma: 1.2, rgbSplit: 0.4,
+        rgb: [[255, 104, 18], [255, 152, 57], [255, 180, 119]],
+    };
+    const { colorProfile } = parseConfiguration({});
+    assert.deepEqual(colorProfile, expected);
+    assert.deepEqual(parseConfiguration({ colorProfile: {} }).colorProfile, expected);
+    assert.deepEqual(parseConfiguration({ colorProfile: { gamma: 2 } }).colorProfile, { ...expected, gamma: 2 });
+    assert.equal(profileCommand(colorProfile), "profile 0 3000 1.2 0.4 255 104 18 255 152 57 255 180 119");
+
+    colorProfile.rgb[0][0] = 100;
+    assert.deepEqual(parseConfiguration({}).colorProfile, expected);
+});
+
+test("a custom profile serializes the four curve settings and the RGB anchors in order", () => {
+    const custom = {
+        warmKelvin: 1000, brightKelvin: 6500, gamma: 0.1, rgbSplit: 0.95,
+        rgb: [[255, 25, 0], [1, 255, 1], [1, 0, 255]],
+    };
+    const { colorProfile } = parseConfiguration({ includeBathroomDefaults: false, colorProfile: custom });
+    assert.deepEqual(colorProfile, custom);
+    assert.equal(profileCommand(colorProfile), "profile 1000 6500 0.1 0.95 255 25 0 1 255 1 1 0 255");
+    assert.equal(parseConfiguration({ colorProfile: {
+        warmKelvin: 2500, brightKelvin: 2500, gamma: 5, rgbSplit: 0.05,
+    } }).colorProfile.warmKelvin, 2500);
+});
+
+test("invalid color profiles are rejected before reaching the Rust engine", () => {
+    const invalid = [
+        null, [], "profile", { unknown: true },
+        { warmKelvin: 999 }, { warmKelvin: 6501 }, { warmKelvin: 2202.5 }, { warmKelvin: "2202" },
+        { brightKelvin: 999 }, { brightKelvin: 6501 }, { brightKelvin: null },
+        { warmKelvin: 3100, brightKelvin: 3000 },
+        { gamma: 0.09 }, { gamma: 5.01 }, { gamma: Infinity }, { gamma: "1.2" },
+        { rgbSplit: 0.04 }, { rgbSplit: 0.96 }, { rgbSplit: NaN }, { rgbSplit: true },
+        { rgb: null }, { rgb: [[255, 0, 0]] },
+        { rgb: [[255, 0, 0], [0, 0, 0], [1, 1, 1]] },
+        { rgb: [[256, 0, 0], [1, 1, 1], [1, 1, 1]] },
+        { rgb: [[255, -1, 0], [1, 1, 1], [1, 1, 1]] },
+        { rgb: [[255, 2.5, 0], [1, 1, 1], [1, 1, 1]] },
+        { rgb: [[255, "0", 0], [1, 1, 1], [1, 1, 1]] },
+        { rgb: [new Array(3), [1, 1, 1], [1, 1, 1]] },
+    ];
+    for (const colorProfile of invalid) {
+        assert.throws(() => parseConfiguration({ colorProfile }));
+        assert.throws(() => profileCommand(colorProfile));
+    }
 });

@@ -29,27 +29,94 @@ fn mireds(level: u8) -> u16 {
     (1_000_000.0 / f64::from(kelvin(level))).round() as u16
 }
 
-fn white_mireds(fraction: f64, min: u16, max: u16) -> Option<u16> {
-    if min == 0 || min > max || max > 65_279 {
-        return None;
-    }
-    let warm = 1_000_000.0 / f64::from(max);
-    let bright = 3_000.0_f64.clamp(warm, 1_000_000.0 / f64::from(min));
-    let kelvin = warm + (bright - warm) * fraction.powf(1.2);
-    Some(((1_000_000.0 / kelvin).round() as u16).clamp(min, max))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorCurve {
+    warm_kelvin: u16,
+    bright_kelvin: u16,
+    gamma: f64,
+    rgb_split: f64,
+    anchors: [[u8; 3]; 3],
 }
 
-fn sunset(fraction: f64) -> [u8; 3] {
-    let (a, b, t) = if fraction <= 0.4 {
-        ([255., 104., 18.], [255., 152., 57.], fraction / 0.4)
-    } else {
-        ([255., 152., 57.], [255., 180., 119.], (fraction - 0.4) / 0.6)
-    };
-    std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * t).round() as u8)
+impl Default for ColorCurve {
+    fn default() -> Self {
+        Self {
+            warm_kelvin: 0,
+            bright_kelvin: 3000,
+            gamma: 1.2,
+            rgb_split: 0.4,
+            anchors: [[255, 104, 18], [255, 152, 57], [255, 180, 119]],
+        }
+    }
+}
+
+impl ColorCurve {
+    /// A zero warm endpoint selects the warmest temperature supported by each lamp.
+    pub fn new(
+        warm_kelvin: u16,
+        bright_kelvin: u16,
+        gamma: f64,
+        rgb_split: f64,
+        anchors: [[u8; 3]; 3],
+    ) -> Option<Self> {
+        if (warm_kelvin != 0 && !(1000..=6500).contains(&warm_kelvin))
+            || !(1000..=6500).contains(&bright_kelvin)
+            || warm_kelvin > bright_kelvin
+            || !(0.1..=5.0).contains(&gamma)
+            || !(0.05..=0.95).contains(&rgb_split)
+            || anchors.contains(&[0, 0, 0])
+        {
+            return None;
+        }
+        Some(Self { warm_kelvin, bright_kelvin, gamma, rgb_split, anchors })
+    }
+
+    fn white_mireds(self, fraction: f64, min: u16, max: u16) -> u16 {
+        let factor = fraction.powf(self.gamma);
+        if min != 0 && min <= max && max <= 65_279 {
+            let physical_warm = 1_000_000.0 / f64::from(max);
+            let physical_bright = 1_000_000.0 / f64::from(min);
+            let warm = if self.warm_kelvin == 0 { physical_warm } else {
+                f64::from(self.warm_kelvin).clamp(physical_warm, physical_bright)
+            };
+            let bright = f64::from(self.bright_kelvin).clamp(warm, physical_bright);
+            let kelvin = warm + (bright - warm) * factor;
+            return ((1_000_000.0 / kelvin).round() as u16).clamp(min, max);
+        }
+
+        if self.warm_kelvin == 0 && self.bright_kelvin == 3000 && self.gamma == 1.2 {
+            // The original fallback rounds the effective brightness to a level and Kelvin to
+            // an integer before converting to mireds. Keep both roundings for existing lamps.
+            let level = (2.0 + 252.0 * fraction).round() as u8;
+            return mireds(level);
+        }
+        let warm = if self.warm_kelvin == 0 { 2202.0 } else { f64::from(self.warm_kelvin) };
+        let bright = f64::from(self.bright_kelvin).max(warm);
+        let kelvin = (warm + (bright - warm) * factor).round();
+        (1_000_000.0 / kelvin).round() as u16
+    }
+
+    fn sunset(self, fraction: f64) -> [u8; 3] {
+        let [low, middle, high] = self.anchors;
+        let (a, b, t) = if fraction <= self.rgb_split {
+            (low, middle, fraction / self.rgb_split)
+        } else {
+            (middle, high, self.upper_fraction(fraction))
+        };
+        std::array::from_fn(|i| {
+            let start = f64::from(a[i]);
+            (start + (f64::from(b[i]) - start) * t).round() as u8
+        })
+    }
+
+    fn upper_fraction(self, fraction: f64) -> f64 {
+        (fraction - self.rgb_split) / (1.0 - self.rgb_split)
+    }
 }
 
 #[derive(Default)]
 pub struct Controller {
+    curve: ColorCurve,
     observed: Option<(bool, u8)>,
     desired_on: bool,
     // Keep fractions between notches. 20 notches span the full range.
@@ -59,6 +126,10 @@ pub struct Controller {
 }
 
 impl Controller {
+    pub fn set_color_curve(&mut self, curve: ColorCurve) {
+        self.curve = curve;
+    }
+
     pub fn disconnect(&mut self) {
         self.observed = None;
         self.reset_wheel();
@@ -107,19 +178,15 @@ impl Controller {
         match profile {
             ColorProfile::BrightnessOnly => None,
             ColorProfile::White { mired, min, max } => {
-                let target = white_mireds(fraction, min, max).unwrap_or_else(|| mireds(level));
+                let target = self.curve.white_mireds(fraction, min, max);
                 (target != mired).then_some(Command::Temperature(target))
             }
-            ColorProfile::Sunset { white: Some((mired, min, max)), rgb } if fraction >= 0.4 => {
-                let t = (fraction - 0.4) / 0.6;
-                let target = white_mireds(t, min, max).unwrap_or_else(|| {
-                    let level = (2.0 + 252.0 * t).round() as u8;
-                    mireds(level)
-                });
+            ColorProfile::Sunset { white: Some((mired, min, max)), rgb } if fraction >= self.curve.rgb_split => {
+                let target = self.curve.white_mireds(self.curve.upper_fraction(fraction), min, max);
                 (target != mired || rgb.is_some()).then_some(Command::Temperature(target))
             }
             ColorProfile::Sunset { rgb, .. } => {
-                let target = sunset(fraction);
+                let target = self.curve.sunset(fraction);
                 (rgb != Some(target)).then_some(Command::Rgb(target))
             }
         }
@@ -207,6 +274,57 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{Command::*, *};
+
+    #[test]
+    fn default_curve_preserves_every_previous_level() {
+        let curve = ColorCurve::default();
+        for level in 2u8..=254 {
+            let fraction = f64::from(level - 2) / 252.0;
+            assert_eq!(curve.white_mireds(fraction, 0, 0), mireds(level));
+            let (warm, bright) = (1_000_000.0 / 490.0, 3_000.0);
+            let kelvin = warm + (bright - warm) * fraction.powf(1.2);
+            assert_eq!(curve.white_mireds(fraction, 220, 490), (1_000_000.0 / kelvin).round() as u16);
+
+            let (a, b, t) = if fraction <= 0.4 {
+                ([255., 104., 18.], [255., 152., 57.], fraction / 0.4)
+            } else {
+                let t = (fraction - 0.4) / 0.6;
+                assert_eq!(
+                    curve.white_mireds(curve.upper_fraction(fraction), 0, 0),
+                    mireds((2.0 + 252.0 * t).round() as u8),
+                );
+                ([255., 152., 57.], [255., 180., 119.], t)
+            };
+            let old_rgb = std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * t).round() as u8);
+            assert_eq!(curve.sunset(fraction), old_rgb);
+        }
+    }
+
+    #[test]
+    fn customized_curve_obeys_physical_limits_and_uses_its_rgb_split() {
+        let anchors = [[10, 20, 30], [20, 30, 40], [40, 50, 60]];
+        let curve = ColorCurve::new(2600, 4200, 2.0, 0.5, anchors).unwrap();
+        assert_eq!(curve.white_mireds(0.0, 250, 450), 385);
+        assert_eq!(curve.white_mireds(0.5, 250, 450), 339);
+        assert_eq!(curve.white_mireds(1.0, 250, 450), 250);
+        assert_eq!(curve.white_mireds(1.0, 0, 0), 238);
+        assert_eq!(curve.sunset(0.0), anchors[0]);
+        assert_eq!(curve.sunset(0.5), anchors[1]);
+        assert_eq!(curve.sunset(1.0), anchors[2]);
+
+        let mut controller = Controller::default();
+        controller.set_color_curve(curve);
+        let lamp = ColorProfile::Sunset { rgb: Some([1, 2, 3]), white: Some((300, 250, 450)) };
+        assert_eq!(controller.observe_with_profile(false, 127, lamp), None);
+        assert_eq!(controller.observe_with_profile(true, 127, lamp), Some(Rgb(anchors[1])));
+        assert_eq!(controller.observe_with_profile(true, 128, lamp), Some(Temperature(385)));
+        assert_eq!(controller.observe_with_profile(true, 254, lamp), Some(Temperature(250)));
+
+        let auto = ColorCurve::new(0, 4100, 0.7, 0.5, anchors).unwrap();
+        assert_eq!(auto.white_mireds(0.0, 250, 490), 490);
+        assert_eq!(auto.white_mireds(0.0, 0, 0), 454);
+        assert_eq!(auto.white_mireds(1.0, 350, 400), 350);
+    }
 
     #[test]
     fn color_profiles_respect_lamp_capability_and_brightness() {

@@ -180,3 +180,20 @@ test("the command returns structured JSON without candidate secrets", async t =>
     assert.equal(conflicting.code, 3);
     assert.equal(conflicting.output.error.code, "revision_conflict");
 });
+
+test("the agent previews and restores a color profile without changing device assignments", async t => {
+    const dir = await stateDirectory(t);
+    const base = await applyConfiguration(dir, initial, "missing");
+    assert.equal((await readConfiguration(dir)).effective.colorProfile.brightKelvin, 3000);
+    const raw = { ...initial, colorProfile: { brightKelvin: 2900 } };
+    const plan = await planConfiguration(dir, raw);
+    assert.equal(plan.diff.colorProfile.before.brightKelvin, 3000);
+    assert.equal(plan.diff.colorProfile.after.brightKelvin, 2900);
+    assert.deepEqual(plan.diff.lamps.changed, []);
+    assert.deepEqual(plan.diff.wheels.changed, []);
+    assert.equal((await readConfiguration(dir)).effective.colorProfile.brightKelvin, 3000);
+    const applied = await applyConfiguration(dir, raw, base.revision);
+    assert.equal((await readConfiguration(dir)).effective.colorProfile.brightKelvin, 2900);
+    await restoreConfiguration(dir, base.revision, applied.revision);
+    assert.equal((await readConfiguration(dir)).effective.colorProfile.brightKelvin, 3000);
+});

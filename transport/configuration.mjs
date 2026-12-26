@@ -10,6 +10,11 @@ const defaultWheels = [{
     positions: ["lampe", "lampe", "lampe"],
 }];
 
+const defaultColorProfile = {
+    warmKelvin: null, brightKelvin: 3000, gamma: 1.2, rgbSplit: 0.4,
+    rgb: [[255, 104, 18], [255, 152, 57], [255, 180, 119]],
+};
+
 const isId = value => typeof value === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(value);
 const isName = value => typeof value === "string" && value.trim().length > 0 && value.length <= 100 && !/[\p{Cc}]/u.test(value);
 const isEndpoint = value => Number.isInteger(value) && value >= 1 && value <= 65534;
@@ -17,13 +22,54 @@ const own = (value, key) => Object.hasOwn(value, key);
 const knownFields = (value, expected) => value && typeof value === "object" && !Array.isArray(value) &&
     Object.keys(value).every(key => expected.includes(key));
 
+function numberInRange(value, min, max) {
+    return Number.isFinite(value) && value >= min && value <= max;
+}
+
+function isKelvin(value) {
+    return Number.isInteger(value) && numberInRange(value, 1000, 6500);
+}
+
+function validRgbAnchor(anchor) {
+    return Array.isArray(anchor) && anchor.length === 3 &&
+        Array.from(anchor).every(channel => Number.isInteger(channel) && numberInRange(channel, 0, 255)) &&
+        anchor.some(channel => channel > 0);
+}
+
+function parseColorProfile(raw) {
+    if (!knownFields(raw, Object.keys(defaultColorProfile))) {
+        throw new Error("colorProfile akzeptiert warmKelvin, brightKelvin, gamma, rgbSplit und rgb.");
+    }
+    const profile = { ...defaultColorProfile, ...raw };
+    const { warmKelvin, brightKelvin, gamma, rgbSplit, rgb } = profile;
+    if ((warmKelvin !== null && !isKelvin(warmKelvin)) || !isKelvin(brightKelvin)) {
+        throw new Error("warmKelvin und brightKelvin müssen ganze Kelvin-Werte von 1000 bis 6500 sein. warmKelvin darf null sein.");
+    }
+    if (warmKelvin !== null && warmKelvin > brightKelvin) {
+        throw new Error("warmKelvin darf brightKelvin nicht überschreiten.");
+    }
+    if (!numberInRange(gamma, 0.1, 5) || !numberInRange(rgbSplit, 0.05, 0.95)) {
+        throw new Error("gamma muss zwischen 0,1 und 5 liegen und rgbSplit zwischen 0,05 und 0,95.");
+    }
+    if (!Array.isArray(rgb) || rgb.length !== 3 || !Array.from(rgb).every(validRgbAnchor)) {
+        throw new Error("rgb braucht drei Farbwerte mit je drei Ganzzahlen von 0 bis 255. Schwarz ist ungültig.");
+    }
+    return { ...profile, rgb: rgb.map(anchor => [...anchor]) };
+}
+
+export function profileCommand(profile) {
+    const { warmKelvin, brightKelvin, gamma, rgbSplit, rgb } = parseColorProfile(profile);
+    return ["profile", warmKelvin ?? 0, brightKelvin, gamma, rgbSplit, ...rgb.flat()].join(" ");
+}
+
 export function parseConfiguration(raw) {
-    if (!knownFields(raw, ["lamps", "wheels", "includeBathroomDefaults"]) ||
+    if (!knownFields(raw, ["lamps", "wheels", "includeBathroomDefaults", "colorProfile"]) ||
         (own(raw, "lamps") && !Array.isArray(raw.lamps)) ||
         (own(raw, "wheels") && !Array.isArray(raw.wheels)) ||
         (own(raw, "includeBathroomDefaults") && typeof raw.includeBathroomDefaults !== "boolean")) {
         throw new Error("Die Konfiguration erwartet Listen namens lamps und wheels.");
     }
+    const colorProfile = parseColorProfile(own(raw, "colorProfile") ? raw.colorProfile : {});
     const defaults = raw.includeBathroomDefaults !== false;
     const lamps = new Map(defaults ? defaultLamps.map(lamp => [lamp.id, lamp]) : []);
     const wheels = new Map(defaults ? defaultWheels.map(wheel => [wheel.id, wheel]) : []);
@@ -85,7 +131,7 @@ export function parseConfiguration(raw) {
         roles.set(lamp.peer, role);
     }
     for (const wheel of wheels.values()) roles.set(wheel.id, { kind: "wheel", name: wheel.pairingName });
-    return { lamps, wheels, roles };
+    return { lamps, wheels, roles, colorProfile };
 }
 
 export async function loadConfiguration(stateDirectory) {

@@ -25,6 +25,7 @@ Run `~/.local/bin/lighthome` on the Pi, or use [the macOS launcher](Pi-Verwaltun
 | TRÅDFRI gateway and devices | Authorize the gateway through a hidden prompt, list its devices, and import selected targets. |
 | Restore backups | Restore an earlier configuration without changing device pairings. |
 | Logs and restart | Review device messages or restart the local service. |
+| Dim-to-warm and RGB | Edit the white curve and RGB anchor colors, preview the result, or restore the defaults. |
 
 Newly added lamps are disabled until you enable them. An imported on/off outlet can be a press target and cannot be a rotation target. You can edit settings before the devices are reachable. A group action waits for all its configured targets to be available.
 
@@ -53,6 +54,32 @@ Start with [the example](examples/devices.example.json). Existing installations 
 - A Matter target uses its pairing ID. Multiple lights behind a Matter bridge can use the same `peer` with different `endpoint` values.
 - A TRÅDFRI target uses `gatewayId` from the local inventory. Set `onOffOnly: true` for outlets.
 - A wheel has three positions. Each can be `null`, an individual lamp ID, a group of lamp IDs, or an object with separate `dim` and `power` targets.
-- Use `enabled: true` to allow a target to be controlled. The default RGB and white curves are implemented in Rust. This version does not expose a menu for editing the curve.
+- Use `enabled: true` to allow a target to be controlled. Use **Dim-to-Warm und RGB einstellen** in the terminal or set the optional `colorProfile` object over the same validated agent workflow.
 
 Config, backups, logs, pairing data and gateway credentials stay in the local state directory. Use the config backup feature to recover a bad edit. Use the Pi deployment rollback for a bad build. If the older build cannot parse a newer config, restore a compatible config before rolling back the build.
+
+## Color profiles
+
+The optional top-level `colorProfile` applies to all color-capable lamps. Temperature commands stay within the physical range each lamp reports. Pure dimmers and outlets receive no color commands.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `warmKelvin` | `null` | Use the lamp's warmest white, with a 2202 K fallback for the legacy curve. Set an integer from 1000 to 6500 to request a specific low-brightness endpoint. |
+| `brightKelvin` | `3000` | Warm-white target at full brightness, 1000–6500 K. It must be at least `warmKelvin` when the latter is set. |
+| `gamma` | `1.2` | Shape of the white-temperature curve, 0.1–5. |
+| `rgbSplit` | `0.4` | The transition point as a fraction of brightness, 0.05–0.95. RGB-only lamps keep using RGB from there to full brightness. Lamps that support color temperature switch to their white curve there. |
+| `rgb` | `[[255,104,18],[255,152,57],[255,180,119]]` | RGB anchors at minimum, transition, and full brightness. Each channel is an integer from 0 to 255. Black anchors are excluded. |
+
+Missing fields use the defaults. To reset the complete profile, remove `colorProfile` from the configuration. The terminal accepts RGB colors as hex, such as `#FF6812`, and shows the transition as a percentage. Rendering can vary by lamp and gateway.
+
+For an agent, keep the full existing configuration and modify only the desired field. This example creates a candidate with a 2900 K bright white:
+
+```sh
+lighthome agent config | jq '.raw | .colorProfile.brightKelvin = 2900' > candidate.json
+lighthome agent validate < candidate.json
+lighthome agent plan < candidate.json
+lighthome agent apply EXPECTED_REVISION < candidate.json
+systemctl --user restart badlicht.service
+```
+
+The plan includes `diff.colorProfile` with before and after values when the effective profile differs. As with other config changes, keep the running service's revision in view. The lamp follows the new profile on its next brightness change or switch-on after the service loads it.

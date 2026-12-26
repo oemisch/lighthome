@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseConfiguration, profileCommand } from "./configuration.mjs";
 import { Engine } from "./engine.mjs";
 import { GroupControl, Runtime } from "./runtime.mjs";
 
@@ -119,5 +120,23 @@ test("a mixed group switches off together and dims relative to each member", asy
     } finally {
         await Promise.all(targets.map(runtime => runtime.stop()));
         await Promise.all([groupEngine, ...lamps.map(lamp => lamp.engine)].map(engine => engine.close()));
+    }
+});
+
+test("the configured RGB and white curves reach the Rust worker", async () => {
+    const engine = new Engine(binary, () => assert.fail("Rust worker stopped unexpectedly"));
+    try {
+        const { colorProfile } = parseConfiguration({
+            colorProfile: { brightKelvin: 2900, rgb: [[250, 110, 30], [249, 160, 80], [255, 195, 160]] },
+        });
+        assert.equal(await engine.ask(profileCommand(colorProfile)), undefined);
+        assert.equal(await engine.ask("lamp 0 2 0 rgb 0 0 -"), undefined);
+        assert.deepEqual(await engine.ask("lamp 1 2 0 rgb 0 0 -"), { kind: "rgb", value: [250, 110, 30] });
+        assert.deepEqual(await engine.ask("lamp 1 254 0 rgb 0 0 -"), { kind: "rgb", value: [255, 195, 160] });
+        await engine.ask("disconnect");
+        assert.equal(await engine.ask("lamp 0 13 440 ct 250 454 -"), undefined);
+        assert.deepEqual(await engine.ask("lamp 1 254 440 ct 250 454 -"), { kind: "temperature", value: 345 });
+    } finally {
+        await engine.close();
     }
 });

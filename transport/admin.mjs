@@ -33,6 +33,7 @@ function serializableConfiguration(value) {
         lamps: [...value.lamps.values()],
         wheels: [...value.wheels.values()],
         roles: [...value.roles.entries()].map(([id, role]) => ({ id, ...role })),
+        colorProfile: value.colorProfile,
     };
 }
 
@@ -141,6 +142,8 @@ function describeChange(current, proposed, exact = false) {
         diff: current.invalid ? null : {
             lamps: diffById(current.effective.lamps, proposed.effective.lamps),
             wheels: diffById(current.effective.wheels, proposed.effective.wheels),
+            colorProfile: serialize(current.effective.colorProfile).equals(serialize(proposed.effective.colorProfile)) ?
+                null : { before: current.effective.colorProfile, after: proposed.effective.colorProfile },
         },
     };
 }

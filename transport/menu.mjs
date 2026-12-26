@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { prompt } from "./engine.mjs";
 import {
     applyConfiguration, configurationStatus, listConfigurationBackups, planConfiguration,
-    readConfiguration, restoreConfiguration,
+    readConfiguration, restoreConfiguration, validateConfiguration,
 } from "./admin.mjs";
 
 const state = process.env.BADLICHT_STATE_DIR;
@@ -272,6 +272,69 @@ async function logs() {
     else console.log("Es liegen noch keine Gerätemeldungen vor.");
 }
 
+const hex = values => "#" + values.map(value => value.toString(16).padStart(2, "0")).join("").toUpperCase();
+
+export function readColorHex(value) {
+    if (!/^#?[0-9A-Fa-f]{6}$/.test(value)) throw new Error("Bitte eine sechsstellige RGB-Farbe wie #FF6812 eingeben.");
+    return value.replace(/^#/, "").match(/../g).map(channel => Number.parseInt(channel, 16));
+}
+
+function showProfile(profile) {
+    const start = profile.warmKelvin === null ? "wärmstes Weiß der Lampe" : `${profile.warmKelvin} K`;
+    const stops = profile.rgb.map(value => {
+        const label = hex(value);
+        return useColor ? `\x1b[38;2;${value.join(";")}m■\x1b[0m ${label}` : label;
+    });
+    return [
+        `Weiß      ${start} → ${profile.brightKelvin} K · Kurve ${profile.gamma}`,
+        `RGB       ${stops[0]} → ${stops[1]} bei ${Number((profile.rgbSplit * 100).toFixed(2))} % → ${stops[2]}`,
+    ];
+}
+
+function decimal(text) {
+    if (!/^\d+(?:[.,]\d+)?$/.test(text)) throw new Error("Bitte eine Zahl eingeben.");
+    return Number(text.replace(",", "."));
+}
+
+async function editColorProfile() {
+    title("Dim-to-Warm und RGB");
+    const current = await readConfiguration(state);
+    const profile = current.effective.colorProfile;
+    for (const row of showProfile(profile)) console.log(`  ${row}`);
+    console.log("  Alle farbfähigen Lampen verwenden dieses Profil innerhalb ihrer eigenen Grenzen.");
+    const choice = await choose(["Weißkurve einstellen", "RGB-Kurve einstellen", "Auf Standard zurücksetzen"], option => option);
+    if (!choice) return;
+    const candidate = structuredClone(current.raw);
+    let summary;
+    if (choice.startsWith("Auf Standard")) {
+        delete candidate.colorProfile;
+        summary = ["Werkstandard für Weiß und RGB wiederherstellen.", ...showProfile(validateConfiguration({}).effective.colorProfile)];
+    } else {
+        const changes = {};
+        console.log("  Enter behält den jeweiligen Wert.");
+        if (choice.startsWith("Weiß")) {
+            const warm = await line("Wärmstes Weiß in Kelvin oder auto   ");
+            const bright = await line("Weiß bei voller Helligkeit in Kelvin   ");
+            const gamma = await line("Kurvenexponent (0,1 bis 5)   ");
+            if (warm) changes.warmKelvin = warm.toLowerCase() === "auto" ? null : decimal(warm);
+            if (bright) changes.brightKelvin = decimal(bright);
+            if (gamma) changes.gamma = decimal(gamma);
+        } else {
+            const low = await line(`RGB bei niedrigster Helligkeit [${hex(profile.rgb[0])}]   `);
+            const middle = await line(`RGB am Übergang [${hex(profile.rgb[1])}]   `);
+            const high = await line(`RGB bei voller Helligkeit [${hex(profile.rgb[2])}]   `);
+            const split = await line("Übergang in Prozent (5 bis 95)   ");
+            const rgb = [low, middle, high];
+            if (rgb.some(Boolean)) changes.rgb = rgb.map((value, index) => value ? readColorHex(value) : profile.rgb[index]);
+            if (split) changes.rgbSplit = decimal(split) / 100;
+        }
+        if (!Object.keys(changes).length) return;
+        candidate.colorProfile = { ...candidate.colorProfile, ...changes };
+        summary = showProfile({ ...profile, ...changes });
+    }
+    if (await writeCandidate(candidate, current, summary)) await restartIfRunning();
+}
+
 const sections = [
     ["Status und Geräte", programStatus],
     ["Radplätze belegen", editWheel],
@@ -280,6 +343,7 @@ const sections = [
     ["TRÅDFRI-Gateway und Geräte", gatewayMenu],
     ["Sicherungen wiederherstellen", backups],
     ["Letzte Gerätemeldungen", logs],
+    ["Dim-to-Warm und RGB einstellen", editColorProfile],
     ["Dienst neu starten", async () => { if (await confirmed("Badlicht jetzt neu starten?")) await restartIfRunning(true); }],
 ];
 
@@ -302,7 +366,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
                 if (input === "q" || abortMenu) break;
                 const selected = /^\d+$/.test(input) ? sections[Number(input) - 1] : undefined;
                 if (selected) await selected[1]();
-                else console.log("Bitte 1 bis 8 oder q eingeben.");
+                else console.log(`Bitte 1 bis ${sections.length} oder q eingeben.`);
             } catch (error) {
                 if (/Eingabe abgebrochen/.test(error.message)) break;
                 console.error(`Hinweis: ${error.message}`);
