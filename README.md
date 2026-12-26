@@ -4,7 +4,7 @@
 
 | Designed for | What you get |
 |---|---|
-| **Low RAM** | About **153 MiB PSS** on a Raspberry Pi 3B+ in a real household. The device transport accounted for about 151 MiB and the Rust workers for about 2 MiB. No always-on web UI, database, or AI runtime. |
+| **Low RAM** | **131–153 MiB PSS** across two snapshots on a Raspberry Pi 3B+ in a real household. The Node.js transport accounted for about 129–151 MiB and the Rust workers for about 2 MiB. No always-on web UI, database, or AI runtime. |
 | **Configurable lighting** | Dim-to-warm follows the brightness the lamp reports, including changes made by another controller. RGB lamps transition from sunset orange to warm white. A dimmer position can use separate rotary and on/off targets. |
 | **Agent-friendly setup** | A JSON CLI exposes status and effective configuration. Agents can validate a change, preview its diff, apply it against an expected revision, and restore an earlier configuration. |
 | **Manual fallback** | A numbered terminal menu handles pairing, device status, dimmer assignments, TRÅDFRI inventory, and configuration backups. An AI subscription is optional. |
@@ -50,7 +50,7 @@ lighthome agent apply EXPECTED_REVISION < candidate.json
 
 ## Resource measurement
 
-The reference build ran on a Pi 3B+ with Raspberry Pi OS Lite, six controlled targets across Matter and TRÅDFRI, and two BILRESA dimmers. Summed proportional set size (PSS) from Linux `smaps_rollup` was about 153 MiB. PSS apportions shared pages across processes. This is a point-in-time measurement for that setup, not a peak, minimum requirement, or benchmark against Home Assistant. Builds use additional memory.
+The reference build ran on a Pi 3B+ with Raspberry Pi OS Lite, six controlled targets across Matter and TRÅDFRI, and two BILRESA dimmers. Summed proportional set size (PSS) from Linux `smaps_rollup` was about 153 MiB before the maintenance update and 131 MiB after the updated service had reconnected. PSS apportions shared pages across processes. These are two snapshots for that setup. They do not establish peak RAM, a minimum requirement, or a benchmark against Home Assistant. Builds use additional memory.
 
 ## Contribute
 
