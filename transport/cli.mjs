@@ -150,6 +150,7 @@ async function main() {
         const selectedLamps = [...lamps.values()].filter(lamp => !active || lamp.enabled !== false);
         const selectedWheels = [...wheels.values()].filter(wheel => peerFor(wheel.id));
         const subscriptions = new Map();
+        const wheelControls = new Map();
         if (mode === "dienst") {
             health = runtimeHealth(work, configRevision, [
                 ...[...lamps.values()].map(lamp => ({
@@ -162,7 +163,14 @@ async function main() {
                     id: wheel.id, name: wheel.name, kind: "wheel", transport: "matter",
                     status: peerFor(wheel.id) ? "waiting" : "unpaired",
                 })),
-            ]);
+            ], {
+                onTestChange(id) {
+                    const slot = wheelControls.get(id);
+                    if (!slot) return;
+                    slot.generation++;
+                    return Promise.all(slot.targets.map(runtime => runtime.resetWheelInput(slot.source)));
+                },
+            });
         }
         if (active) {
             failure = "Der lokale Rust-Dienst konnte nicht gestartet werden.";
@@ -209,6 +217,8 @@ async function main() {
             const runtime = new Runtime({
                 active, engine, log, fatal, lampName: lamp.name, transportName: lamp.gatewayId ? "TRÅDFRI" : "Matter",
                 onOffOnly: lamp.onOffOnly,
+                contact: () => health?.contact(lamp.id),
+                recordAction: (command, result) => health?.lampAction(lamp.id, command, result),
                 readLamp: () => lamp.gatewayId ? gateway?.readLamp(lamp.gatewayId) : stateOf(slot.endpoint, lamp.onOffOnly),
                 refreshLamp: () => lamp.gatewayId ? gateway?.refreshLamp(lamp.gatewayId) : freshStateOf(slot.endpoint, lamp.onOffOnly),
                 writeLamp: command => lamp.gatewayId ? gateway.writeLamp(lamp.gatewayId, command) :
@@ -234,8 +244,9 @@ async function main() {
         for (const [source, wheel] of selectedWheels.entries()) {
             const peer = peerFor(wheel.id);
             const targets = [...wheelTargetIds(wheel)].map(id => runtimes.get(id)).filter(Boolean);
-            const slot = { wheel, source, ready: undefined, generation: 0, lastEvent: -1n };
+            const slot = { wheel, source, targets, ready: undefined, generation: 0, lastEvent: -1n };
             matterWheels.set(peer, slot);
+            wheelControls.set(wheel.id, slot);
             onPeer(peer, () => {
                 const ready = peer.lifecycle.isSeeded && wheelEndpoints(peer).length === 9 && isConnected(peer);
                 if (ready === slot.ready) return;
@@ -257,6 +268,10 @@ async function main() {
             if (!event || event.number <= wheel.lastEvent) return;
             wheel.lastEvent = event.number;
             if (!wheel.ready) return;
+            if (health?.wheelEvent(wheel.wheel.id, event)) {
+                log(`${wheel.wheel.name} Endpunkt ${event.endpoint}, Ereignis ${event.kind}, Anzahl ${event.count} (Rad-Test)`);
+                return;
+            }
             const ids = targetsForEndpoint(wheel.wheel, event.endpoint);
             const targets = ids.map(id => runtimes.get(id)).filter(Boolean);
             log(`${wheel.wheel.name} Endpunkt ${event.endpoint}, Ereignis ${event.kind}, Anzahl ${event.count}${ids.length ? "" : " (ohne Lampenziel)"}`);
@@ -311,6 +326,9 @@ async function main() {
         }
         console.log(active ? "Live-Steuerung läuft." : "Beobachtung läuft. Mit Ctrl+C beenden.");
         for (const update of sync) update();
+        await health?.listen().catch(() => {
+            console.error("Der Rad-Test konnte nicht aktiviert werden. Die Lichtsteuerung bleibt aktiv.");
+        });
         await stopped.promise;
     } catch {
         console.error(failure);

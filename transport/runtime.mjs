@@ -3,8 +3,9 @@ const maxInputAgeMs = 2000;
 
 export class Runtime {
     constructor({ active, engine, readLamp, writeLamp, refreshLamp, log, fatal, lampName = "Türlicht", transportName = "Matter",
-        onOffOnly = false }) {
-        Object.assign(this, { active, engine, readLamp, writeLamp, refreshLamp, log, fatal, lampName, transportName, onOffOnly });
+        onOffOnly = false, contact = () => {}, recordAction = () => {} }) {
+        Object.assign(this, { active, engine, readLamp, writeLamp, refreshLamp, log, fatal, lampName,
+            transportName, onOffOnly, contact, recordAction });
         this.queue = Promise.resolve();
         this.lampGeneration = 0;
         this.wheels = new Map();
@@ -37,9 +38,13 @@ export class Runtime {
         const wheel = this.wheelSource(source);
         if (wheel.ready === ready) return;
         wheel.ready = ready;
-        wheel.generation++;
         if (report) this.log(ready ? `${name} verbunden.` : `${name} wartet auf Verbindung.`);
-        this.enqueue(async () => { await this.engine?.ask(`wheel-disconnect ${source}`); });
+        this.resetWheelInput(source);
+    }
+
+    resetWheelInput(source) {
+        this.wheelSource(source).generation++;
+        return this.enqueue(async () => { await this.engine?.ask(`wheel-disconnect ${source}`); });
     }
 
     lampReport() {
@@ -54,6 +59,7 @@ export class Runtime {
 
     async observe(state) {
         if (!state) return;
+        this.contact();
         const { on, level, mired, minMired = 0, maxMired = 0, color, colorKey, rgb } = state;
         const pending = this.pending;
         if (pending && (pending.on !== on || (pending.level !== undefined && pending.level !== level))) return;
@@ -90,7 +96,9 @@ export class Runtime {
         this.enqueue(async () => {
             if (!current() || performance.now() - time > maxInputAgeMs) return;
             const command = await this.engine.ask(`wheel ${source} ${endpoint} ${kind} ${number} ${time} ${count}`);
-            if (command && current()) await this.apply(command, lampGeneration);
+            if (!command) return;
+            if (current()) await this.apply(command, lampGeneration);
+            else if (lampGeneration === this.lampGeneration) await this.reconcile(lampGeneration);
         });
     }
 
@@ -109,8 +117,10 @@ export class Runtime {
         }
         try {
             await this.writeLamp(command);
+            this.recordAction(command, "accepted");
             this.log(`${this.transportName} bestätigt ${command.kind} ${command.value}`);
         } catch {
+            this.recordAction(command, "failed");
             if (generation !== this.lampGeneration || this.closed) return;
             this.log("Lampenbefehl fehlgeschlagen. Der Zustand wird neu gelesen.");
             await this.reconcile(generation);
@@ -171,9 +181,9 @@ export class Runtime {
         return this.enqueue(async () => {
             if (!current()) return;
             const prepared = await this.engine.ask(`request-power ${command.value}`);
-            if (prepared && this.lampGeneration === snapshot.generation) {
-                await this.apply(prepared, snapshot.generation);
-            }
+            if (!prepared || this.lampGeneration !== snapshot.generation) return;
+            if (current()) await this.apply(prepared, snapshot.generation);
+            else await this.reconcile(snapshot.generation);
         });
     }
 }

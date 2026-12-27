@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Exercises the real deployment scripts with SSH and systemd test doubles.
+set -euo pipefail
+
+project=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/lighthome-install-test.XXXXXXXX")
+trap 'node -e "require(\"node:fs\").rmSync(process.argv[1], {recursive: true, force: true})" "$scratch"' EXIT
+export LIGHTHOME_TEST_HOME="$scratch/pi-home"
+mkdir -p "$LIGHTHOME_TEST_HOME" "$scratch/tools"
+export PATH="$scratch/tools:$PATH"
+target=user@example.local
+root="$LIGHTHOME_TEST_HOME/.local/share/badlicht"
+
+cat > "$scratch/tools/ssh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ "$1" != -- ]]; do shift; done
+shift
+[[ "$1" == user@example.local ]]
+shift
+[[ $# == 1 ]]
+export HOME="$LIGHTHOME_TEST_HOME"
+exec bash -c "$1"
+STUB
+
+cat > "$scratch/tools/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == --user ]]
+shift
+printf '%s\n' "$*" >> "$HOME/mock-unit.log"
+case "$1" in
+    show-environment) [[ "${FAKE_NO_SYSTEMD:-0}" == 0 ]] ;;
+    is-active) [[ -f "$HOME/mock-running" ]] ;;
+    is-enabled) [[ -f "$HOME/mock-enabled" ]] ;;
+    daemon-reload) true ;;
+    start)
+        if [[ "${FAKE_FAIL_START:-0}" == 1 && ! -f "$HOME/mock-failed-once" ]]; then
+            touch "$HOME/mock-failed-once"
+            exit 1
+        fi
+        touch "$HOME/mock-running"
+        ;;
+    stop) if [[ -f "$HOME/mock-running" ]]; then rm -- "$HOME/mock-running"; fi ;;
+    *) exit 2 ;;
+esac
+STUB
+
+cat > "$scratch/tools/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+    --version) echo "cargo 1.85.0" ;;
+    'test --locked')
+        test -f Cargo.lock
+        test -f src/main.rs
+        ;;
+    'build --locked --release')
+        mkdir -p "$CARGO_TARGET_DIR/release"
+        printf '%s\n' '#!/bin/sh' 'exit 0' > "$CARGO_TARGET_DIR/release/badlicht"
+        ;;
+    *) exit 2 ;;
+esac
+STUB
+
+cat > "$scratch/tools/rustc" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == --version ]]
+echo "rustc ${FAKE_RUST_VERSION:-1.85.0}"
+STUB
+
+cat > "$scratch/tools/npm" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+    'ci --no-audit --no-fund')
+        test -f package-lock.json
+        test -f transport/cli.mjs
+        test ! -e node_modules
+        test ! -e devices.json
+        test ! -e pi/test-install
+        ;;
+    test) test -x "$BADLICHT_BINARY" && [[ "${FAKE_NPM_TEST_FAIL:-0}" == 0 ]] ;;
+    *) exit 2 ;;
+esac
+STUB
+
+if [[ $(uname -s) == Darwin ]]; then
+    # flock and GNU mv -T are present on the real deployment target.
+    # Emulate only these two unavailable operations on a Mac workstation.
+    cat > "$scratch/tools/flock" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == -n && "$2" == 8 ]]
+STUB
+    cat > "$scratch/tools/mv" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == -Tf ]]; then
+    [[ "$2" == -- && $# == 4 ]] || exit 2
+    exec node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$3" "$4"
+fi
+command -p mv "$@"
+STUB
+fi
+chmod +x "$scratch"/tools/*
+
+deploy() { "$project/pi/deploy" "$target" "$@"; }
+
+expect_failure() {
+    if "$@"; then
+        echo "Expected failure: $*" >&2
+        exit 1
+    fi
+}
+
+FAKE_NO_SYSTEMD=1 expect_failure deploy install
+test ! -e "$root"
+FAKE_RUST_VERSION=1.84.0 expect_failure deploy install
+test ! -e "$root"
+
+FAKE_NPM_TEST_FAIL=1 expect_failure deploy install
+test ! -e "$root/current"
+test ! -e "$root/staged"
+test ! -e "$LIGHTHOME_TEST_HOME/.config/systemd/user/badlicht.service"
+
+deploy install
+first=$(readlink "$root/current")
+[[ "$(readlink "$root/staged")" == "$first" ]]
+test -f "$first/.staged"
+test -f "$LIGHTHOME_TEST_HOME/.config/systemd/user/badlicht.service"
+test -x "$LIGHTHOME_TEST_HOME/.local/bin/lighthome"
+test -x "$LIGHTHOME_TEST_HOME/.local/bin/badlicht"
+test ! -e "$LIGHTHOME_TEST_HOME/mock-running"
+if grep -q '^start\|^enable' "$LIGHTHOME_TEST_HOME/mock-unit.log"; then
+    echo "First install attempted to start or enable the service." >&2
+    exit 1
+fi
+node -e '
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    if ((fs.statSync(file).mode & 0o777) !== 0o600) process.exit(1);
+    const profile = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (JSON.stringify(profile) !== "{\"includeBathroomDefaults\":false}") process.exit(1);
+' "$root/state/devices.json"
+expect_failure deploy install
+
+printf '%s\n' '{"includeBathroomDefaults":false,"lamps":[]}' > "$root/state/devices.json"
+mkdir "$root/state/badlicht-fabric"
+touch "$root/state/badlicht-fabric/mock-pairing"
+touch "$LIGHTHOME_TEST_HOME/mock-running"
+
+deploy stage
+second=$(readlink "$root/staged")
+[[ "$first" != "$second" && "$(readlink "$root/current")" == "$first" ]]
+test -f "$LIGHTHOME_TEST_HOME/mock-running"
+deploy activate
+[[ "$(readlink "$root/current")" == "$second" && "$(readlink "$root/previous")" == "$first" ]]
+test -f "$LIGHTHOME_TEST_HOME/mock-running"
+test -f "$root/state/badlicht-fabric/mock-pairing"
+grep -q '"lamps":\[\]' "$root/state/devices.json"
+
+deploy rollback
+[[ "$(readlink "$root/current")" == "$first" && "$(readlink "$root/previous")" == "$second" ]]
+test -f "$LIGHTHOME_TEST_HOME/mock-running"
+
+FAKE_FAIL_START=1 expect_failure deploy activate
+[[ "$(readlink "$root/current")" == "$first" ]]
+test -f "$LIGHTHOME_TEST_HOME/mock-running"
+test -f "$root/state/badlicht-fabric/mock-pairing"
+echo "LightHome deployment tests passed."

@@ -11,9 +11,10 @@ npm ci
 cargo test --locked
 cargo build --locked
 BADLICHT_BINARY="$PWD/target/debug/badlicht" npm test
+bash pi/test-install
 ```
 
-The tests work without a home network, paired devices, or an account. GitHub Actions runs the Rust and Node suites on pushes and pull requests. Add a focused regression test when changing device routing, color profiles, connection handling, or configuration validation.
+The tests work without a home network, paired devices, or an account. GitHub Actions runs the Rust, Node, and simulated Pi deployment suites on pushes and pull requests. Add a focused regression test when changing device routing, color profiles, connection handling, or configuration validation.
 
 ## Architecture
 

@@ -7,7 +7,7 @@
 | **Low RAM** | **131–153 MiB PSS** across two snapshots on a Raspberry Pi 3B+ in a real household. The Node.js transport accounted for about 129–151 MiB and the Rust workers for about 2 MiB. No always-on web UI, database, or AI runtime. |
 | **Configurable lighting** | Dim-to-warm follows the brightness the lamp reports, including changes made by another controller. RGB lamps transition from sunset orange to warm white. Tune both curves from the terminal or agent CLI. A dimmer position can use separate rotary and on/off targets. |
 | **Agent-friendly setup** | A JSON CLI exposes status and effective configuration. Agents can validate a change, preview its diff, apply it against an expected revision, and restore an earlier configuration. |
-| **Manual fallback** | A numbered terminal menu handles pairing, device status, dimmer assignments, TRÅDFRI inventory, and configuration backups. An AI subscription is optional. |
+| **Manual fallback** | A numbered terminal menu handles pairing, device status, dimmer assignments, a live wheel test, TRÅDFRI inventory, and configuration backups. An AI subscription is optional. |
 
 LightHome is an **early, lighting-focused alternative to running a full Home Assistant stack** for this use case. It currently supports selected Matter lights and BILRESA dimmers through matter.js, plus lights and outlets behind an IKEA TRÅDFRI gateway. Compatibility varies by device. It is not a general automation engine or a replacement for every Home Assistant integration.
 
@@ -19,9 +19,8 @@ LightHome is an **early, lighting-focused alternative to running a full Home Ass
 
 ```sh
 ./pi/deploy user@lighthome.local check
-./pi/deploy user@lighthome.local stage
-./pi/deploy user@lighthome.local activate
-ssh -t user@lighthome.local '~/.local/share/badlicht/current/pi/run'
+./pi/deploy user@lighthome.local install
+ssh -t user@lighthome.local '~/.local/bin/lighthome'
 ```
 
 The first activation installs a stopped user service. Open **Matter-Gerät koppeln** to add and pair a device with its fresh setup code, or **TRÅDFRI-Gateway und Geräte** to import devices from a gateway. Use **Lampen und Steckdosen freigeben** and **Radplätze belegen** to decide what LightHome may control. Start the user service after checking that any competing automatic color controls on the same lamps are paused.
@@ -56,4 +55,4 @@ The reference build ran on a Pi 3B+ with Raspberry Pi OS Lite, six controlled ta
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, setup, tests, and hardware test expectations. Issues and PRs should include device model, transport, versions, and reproducible steps. Use synthetic device configurations and redact access details.
 
-[MIT license](LICENSE)
+[Release checklist and hardware tested](RELEASE_CHECKLIST.md) · [MIT license](LICENSE)

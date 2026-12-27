@@ -324,6 +324,47 @@ async function serviceState(stateDirectory) {
     }
 }
 
+function validDate(date) {
+    if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(date)) return false;
+    const time = Date.parse(date);
+    return Number.isFinite(time) && new Date(time).toISOString() === date.replace(/(\d\d:\d\d:\d\d)Z$/, "$1.000Z");
+}
+
+function inRange(value, min, max) {
+    return Number.isInteger(value) && value >= min && value <= max;
+}
+
+function validActionValue(kind, value) {
+    switch (kind) {
+        case "power": return inRange(value, 0, 1);
+        case "level": return inRange(value, 2, 254);
+        case "temperature": return inRange(value, 1, 65279);
+        case "rgb": return Array.isArray(value) && value.length === 3 && value.every(v => inRange(v, 0, 255));
+        default: return false;
+    }
+}
+
+// Rebuild every nested object. A runtime snapshot may contain fields from another release.
+function deviceTelemetry(device) {
+    const telemetry = {};
+    if (validDate(device.lastContactAt)) telemetry.lastContactAt = device.lastContactAt;
+    if (validDate(device.statusChangedAt)) telemetry.statusChangedAt = device.statusChangedAt;
+    if (device.kind === "wheel" && device.lastWheelEvent) {
+        const { endpoint, kind, count, receivedAt, suppressed } = device.lastWheelEvent;
+        if (inRange(endpoint, 1, 9) && [1, 5, 6].includes(kind) && inRange(count, 0, 255) &&
+            validDate(receivedAt) && typeof suppressed === "boolean") {
+            telemetry.lastWheelEvent = { endpoint, kind, count, receivedAt, suppressed };
+        }
+    }
+    if (device.kind === "lamp" && device.lastLampAction) {
+        const { kind, value, result, at } = device.lastLampAction;
+        if (validActionValue(kind, value) && ["accepted", "failed"].includes(result) && validDate(at)) {
+            telemetry.lastLampAction = { kind, value, result, at };
+        }
+    }
+    return telemetry;
+}
+
 async function runtimeState(stateDirectory, current, service) {
     let data;
     try {
@@ -333,8 +374,6 @@ async function runtimeState(stateDirectory, current, service) {
     } catch {
         return null;
     }
-    const validDate = date => typeof date === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(date) &&
-        Number.isFinite(Date.parse(date));
     if (!data || data.schemaVersion !== 1 || !Number.isSafeInteger(data.pid) || data.pid < 2 ||
         !validDate(data.startedAt) || !validDate(data.updatedAt) || !Array.isArray(data.devices) ||
         (data.configRevision !== absentRevision &&
@@ -342,17 +381,22 @@ async function runtimeState(stateDirectory, current, service) {
     let staleReason = null;
     if (!["active", "process_exists"].includes(service.state) || data.pid !== service.pid) staleReason = "service_changed";
     else if (data.configRevision !== current.revision) staleReason = "configuration_changed";
-    const devices = new Map([...(current.effective?.lamps ?? []), ...(current.effective?.wheels ?? [])]
-        .map(device => [device.id, device.name]));
+    const devices = new Map();
+    for (const { id, name, gatewayId } of current.effective?.lamps ?? []) {
+        devices.set(id, { id, name, kind: "lamp", transport: gatewayId ? "tradfri" : "matter" });
+    }
+    for (const { id, name } of current.effective?.wheels ?? []) {
+        devices.set(id, { id, name, kind: "wheel", transport: "matter" });
+    }
     return {
         schemaVersion: 1, pid: data.pid, startedAt: data.startedAt, updatedAt: data.updatedAt,
         configRevision: data.configRevision, stale: staleReason !== null, staleReason,
         devices: data.devices.flatMap(device => {
-            if (!device || !devices.has(device.id) || !["lamp", "wheel"].includes(device.kind) ||
-                !["matter", "tradfri"].includes(device.transport) ||
+            const expected = devices.get(device?.id);
+            if (!expected || device.kind !== expected.kind || device.transport !== expected.transport ||
                 !["connected", "waiting", "unpaired", "disabled"].includes(device.status)) return [];
-            return [{ id: device.id, name: devices.get(device.id), kind: device.kind,
-                transport: device.transport, status: device.status }];
+            devices.delete(device.id);
+            return [{ ...expected, status: device.status, ...deviceTelemetry(device) }];
         }),
     };
 }

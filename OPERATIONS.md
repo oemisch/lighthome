@@ -18,7 +18,8 @@ Run `~/.local/bin/lighthome` on the Pi, or use [the macOS launcher](Pi-Verwaltun
 
 | Action | Use |
 |---|---|
-| Status and devices | Inspect the daemon, connection status, and all wheel assignments. Stale reports are marked. |
+| Status and devices | Inspect connection status, last recorded device contact, recent wheel events, and the outcome of the last lamp command. Stale reports are marked. |
+| Wheel test | Open a short test window for one wheel. See the incoming event and its configured targets while LightHome pauses commands from that wheel. |
 | Assign wheel positions | Pick a wheel and position. Select independent rotation and press targets by number. |
 | Pair Matter devices | Register a new dimmer, dimmable lamp, or on/off outlet. The service pauses briefly and resumes after the pairing attempt. |
 | Enable lights and outlets | Explicitly allow LightHome to control a registered device. |
@@ -28,6 +29,12 @@ Run `~/.local/bin/lighthome` on the Pi, or use [the macOS launcher](Pi-Verwaltun
 | Dim-to-warm and RGB | Edit the white curve and RGB anchor colors, preview the result, or restore the defaults. |
 
 Newly added lamps are disabled until you enable them. An imported on/off outlet can be a press target and cannot be a rotation target. You can edit settings before the devices are reachable. A group action waits for all its configured targets to be available.
+
+## Testing a wheel
+
+Choose **Rad testen**, select the wheel, and start the 30-second test. Turn or press the wheel. The terminal shows the position, direction or press, event phase, and configured targets. Targets are a preview. LightHome does not send their lamp commands during the test. Apple Home and other controllers can still operate devices. Press Enter to end early. The test expires without changing the saved configuration.
+
+Use **Status und Geräte** to distinguish a wheel waiting to connect from a wheel that connected and reported an event. The contact timestamp records a report handled by LightHome. An old timestamp alone does not mean a device is offline. A transport-confirmed lamp command says the protocol accepted the command. The device's own report is the independent confirmation of the resulting state.
 
 ## Agent CLI
 

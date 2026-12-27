@@ -197,3 +197,46 @@ test("the agent previews and restores a color profile without changing device as
     await restoreConfiguration(dir, base.revision, applied.revision);
     assert.equal((await readConfiguration(dir)).effective.colorProfile.brightKelvin, 3000);
 });
+
+test("machine status exposes only the latest typed telemetry per configured device", async t => {
+    const dir = await stateDirectory(t);
+    const { revision } = await applyConfiguration(dir, initial, "missing");
+    const now = new Date().toISOString();
+    const lamp = { id: "couch", kind: "lamp", transport: "tradfri", status: "connected" };
+    const wheel = { id: "wohnzimmer-dimmer", kind: "wheel", transport: "matter", status: "waiting" };
+    const event = { endpoint: 9, kind: 1, count: 0, receivedAt: now, suppressed: false };
+    const action = { kind: "rgb", value: [0, 120, 255], result: "accepted", at: now };
+    async function readDevices(devices) {
+        await writeFile(join(dir, "runtime-status.json"), JSON.stringify({
+            schemaVersion: 1, pid: process.pid, startedAt: now, updatedAt: now, configRevision: revision, devices,
+        }));
+        const { runtime } = await configurationStatus(dir);
+        assert.ok(!JSON.stringify(runtime).includes("do-not-return"));
+        return runtime.devices;
+    }
+    const cleanLamp = { ...lamp, name: "Couch" };
+    const cleanWheel = { ...wheel, name: "Wohnzimmer Dimmer" };
+    assert.deepEqual(await readDevices([
+        { ...lamp, transport: "matter" }, { ...wheel, kind: "lamp" },
+        { ...lamp, lastLampAction: { ...action, raw: "do-not-return" }, lastWheelEvent: event, lastContactAt: now },
+        { ...wheel, lastWheelEvent: { ...event, raw: "do-not-return" }, lastLampAction: action, statusChangedAt: now },
+        lamp, wheel,
+    ]), [
+        { ...cleanLamp, lastLampAction: action, lastContactAt: now },
+        { ...cleanWheel, lastWheelEvent: event, statusChangedAt: now },
+    ]);
+    for (const [kind, value] of [["power", 0], ["level", 254], ["temperature", 400]]) {
+        const lastLampAction = { kind, value, result: "failed", at: now };
+        assert.deepEqual(await readDevices([{ ...lamp, lastLampAction }]), [{ ...cleanLamp, lastLampAction }]);
+    }
+    for (const invalid of [{ value: [0, 1, 256] }, { value: [0, 1, 2, 3] }, { kind: "power", value: 2 },
+        { kind: "level", value: 1 }, { kind: "temperature", value: 65280 }, { result: "do-not-return" },
+        { kind: "do-not-return" }, { at: "2026-02-31T12:00:00.000Z" }]) {
+        assert.deepEqual(await readDevices([{ ...lamp, lastLampAction: { ...action, ...invalid },
+            lastContactAt: "do-not-return", statusChangedAt: now + "do-not-return" }]), [cleanLamp]);
+    }
+    for (const invalid of [{ count: 256 }, { kind: 3 }, { endpoint: 10 }, { count: 1.5 },
+        { receivedAt: "do-not-return" }, { suppressed: "false" }]) {
+        assert.deepEqual(await readDevices([{ ...wheel, lastWheelEvent: { ...event, ...invalid } }]), [cleanWheel]);
+    }
+});

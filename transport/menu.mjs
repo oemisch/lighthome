@@ -1,8 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prompt } from "./engine.mjs";
+import { readWheelTest, releaseWheelTest, startWheelTest } from "./health.mjs";
+import { targetsForEndpoint } from "./configuration.mjs";
 import {
     applyConfiguration, configurationStatus, listConfigurationBackups, planConfiguration,
     readConfiguration, restoreConfiguration, validateConfiguration,
@@ -109,6 +112,33 @@ async function writeCandidate(raw, current, summary) {
     return true;
 }
 
+function observedAt(value) {
+    return typeof value === "string" ?
+        value.slice(0, 19).replace("T", " ") + " UTC" : "noch keine Meldung";
+}
+
+export function describeWheelEvent(event, wheel, names) {
+    const { endpoint, kind, count } = event;
+    const position = Math.ceil(endpoint / 3);
+    const isPress = endpoint % 3 === 0;
+    const direction = isPress ? "Druck" : endpoint % 3 === 1 ? "Drehen ↑" : "Drehen ↓";
+    const phase = kind === 1 ? "Beginn" : kind === 5 ? "laufend" : "abgeschlossen";
+    const amount = kind === 1 ? "" : `, Anzahl ${count}`;
+    const mapping = wheel ? ` · Ziele: ${showTargets(targetsForEndpoint(wheel, endpoint), names)}` : "";
+    return `Platz ${position} · ${direction} · ${phase}${amount} · Endpunkt ${endpoint}${mapping}`;
+}
+
+function describeLampAction(action) {
+    const { kind, value, result } = action;
+    const command = {
+        power: () => value === 1 ? "Einschalten" : "Ausschalten",
+        level: () => `Helligkeit ${Math.round(value * 100 / 254)} %`,
+        temperature: () => `Weiß ${Math.round(1_000_000 / value)} K`,
+        rgb: () => `RGB ${hex(value)}`,
+    };
+    return `${command[kind]()} · ${result === "accepted" ? "vom Transport bestätigt" : "fehlgeschlagen"}`;
+}
+
 async function programStatus() {
     title("Status und Geräte");
     const result = await configurationStatus(state);
@@ -120,6 +150,14 @@ async function programStatus() {
     if (!health?.devices?.length) console.log("Es liegt noch keine Statusmeldung vom Dienst vor.");
     for (const device of health?.devices ?? []) {
         console.log(`  ${device.name}  ·  ${device.kind === "wheel" ? "Dimmer" : "Licht/Schalter"}  ·  ${labels[device.status] ?? device.status}`);
+        console.log(`    Letzter Kontakt: ${observedAt(device.lastContactAt)} · Status seit: ${observedAt(device.statusChangedAt)}`);
+        if (device.lastWheelEvent) {
+            const event = device.lastWheelEvent;
+            console.log(`    Rad: ${describeWheelEvent(event)} · ${observedAt(event.receivedAt)}${event.suppressed ? " · Testmodus" : ""}`);
+        }
+        if (device.lastLampAction) {
+            console.log(`    Befehl: ${describeLampAction(device.lastLampAction)} · ${observedAt(device.lastLampAction.at)}`);
+        }
     }
     if (!result.valid) {
         console.log("Die Einstellungen sind ungültig. Über Sicherungen kannst du einen früheren Stand laden.");
@@ -131,6 +169,60 @@ async function programStatus() {
     for (const wheel of effective.wheels) {
         console.log(`  ${wheel.name}`);
         wheel.positions.forEach((position, index) => console.log(`    Platz ${index + 1}   ${labelTargets(position, names)}`));
+    }
+}
+
+async function testWheel() {
+    title("Rad testen");
+    const status = await configurationStatus(state);
+    if (status.service.state !== "active" || status.runtime?.stale || !status.runtime) {
+        console.log("Der Dienst braucht einen aktuellen Gerätestatus. Prüfe Status und Geräte.");
+        return;
+    }
+    const { effective } = await readConfiguration(state);
+    const devices = new Map(status.runtime.devices.map(device => [device.id, device]));
+    const names = new Map(effective.lamps.map(lamp => [lamp.id, lamp.name]));
+    const wheel = await choose(effective.wheels.filter(item => devices.get(item.id)?.status !== "unpaired"),
+        item => `${item.name} · ${labels[devices.get(item.id)?.status] ?? "Status unbekannt"}`, "Kein gekoppelter Dimmer.");
+    if (!wheel) return;
+
+    const seconds = 30;
+    console.log(`Für ${seconds} Sekunden zeigt LightHome die Ereignisse dieses Rads an und pausiert dessen eigene Lichtbefehle.`);
+    console.log("Aktionen anderer Steuerungen können weiter ausgeführt werden.");
+    if (!await confirmed("Rad-Test starten?")) return;
+    const lease = await startWheelTest(state, wheel.id, seconds);
+    const deadline = Date.parse(lease.expiresAt);
+    const monitor = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    const stopped = Promise.withResolvers();
+    monitor.once("line", stopped.resolve);
+    monitor.once("SIGINT", stopped.resolve);
+    monitor.once("close", stopped.resolve);
+    let after = 0;
+    try {
+        console.log("Test aktiv. Dreh oder drück am Rad. Mit Enter beenden.");
+        while (Date.now() < deadline) {
+            const snapshot = await Promise.race([
+                readWheelTest(state, wheel.id, lease.leaseId, { after, waitSeconds: 2 }).catch(error => {
+                    if (error.code === "wheel_test_expired") return null;
+                    throw error;
+                }),
+                stopped.promise.then(() => null),
+            ]);
+            if (!snapshot) break;
+            for (const event of snapshot.events) {
+                after = Math.max(after, event.sequence);
+                console.log(`  ${describeWheelEvent(event, wheel, names)}`);
+            }
+        }
+        if (after === 0) console.log("Im Testfenster ist kein Ereignis angekommen.");
+    } finally {
+        monitor.close();
+        try {
+            await releaseWheelTest(state, wheel.id, lease.leaseId);
+            console.log("Rad-Test beendet.");
+        } catch {
+            console.log("Die Testsitzung endet automatisch spätestens mit Ablauf des Zeitfensters.");
+        }
     }
 }
 
@@ -344,6 +436,7 @@ const sections = [
     ["Sicherungen wiederherstellen", backups],
     ["Letzte Gerätemeldungen", logs],
     ["Dim-to-Warm und RGB einstellen", editColorProfile],
+    ["Rad testen", testWheel],
     ["Dienst neu starten", async () => { if (await confirmed("Badlicht jetzt neu starten?")) await restartIfRunning(true); }],
 ];
 
