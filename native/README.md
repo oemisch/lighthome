@@ -121,3 +121,54 @@ wheel commands. All six enabled lamp and outlet states and both subscriptions
 were confirmed. Peak one-second samples were 5,173 KiB PSS for the native
 process and 7,629 KiB for its process tree, with zero SwapPss. The native trial
 exited successfully and the legacy service resumed.
+
+## Installing the native service
+
+Build and stage the ARM64 executable with the GnuTLS backend, then use
+`native/pi-install.sh install "$EXPECTED_REVISION"`. The installer validates the
+current configuration, retains the existing assignments and reuses the already
+paired Matter identity and gateway credentials. It switches the existing enabled
+user unit to the native `serve` command with an exclusive controller lock.
+During startup it checks the executable and waits for every enabled device to
+appear as connected in the native runtime health file. A failed cutover restores
+the previous service.
+
+The native service reads the effective configuration snapshot prepared for
+its release. The legacy administrative tools are still available for reading
+configuration and health. Applying configuration or commissioning changes for
+the native service requires preparing a new native release snapshot. Keep the
+previous release and its fabric data for rollback until the observation period
+is complete. To restore it, run `native/pi-install.sh rollback`.
+
+## Wheel response on the Pi
+
+The native-to-native comparison exercised a physical dimmer assigned to both a
+Matter lamp and a TRÅDFRI lamp. The second round introduced a 1.2-second
+delay in unrelated background reads. The figures are medians from receipt of
+a decoded wheel event to acknowledgement of its lamp command.
+
+| Transport | Normal baseline | Normal candidate | Delayed baseline | Delayed candidate |
+|---|---:|---:|---:|---:|
+| Matter | 468 ms | 57 ms | 777 ms | 50 ms |
+| TRÅDFRI | 449 ms | 4 ms | 1,101 ms | 4 ms |
+
+The normal round recorded 12 baseline and 21 candidate acknowledgements
+per transport. The delayed round recorded 34 baseline and 36 candidate
+acknowledgements per transport. In that round the largest observed times
+fell from 1,983 to 101 ms for Matter and from 2,563 to 87 ms for TRÅDFRI.
+
+The user confirmed that both physical lamps responded at least as fast and
+kept up in the delayed round. The candidate recorded 114 acknowledgements,
+zero reported command failures, and readiness for all six enabled lamps and
+outlets and both wheels. These controller timings end at acknowledgement.
+The delayed TRÅDFRI case was also tested against a synthetic DTLS gateway
+that acknowledged immediately and delivered the reply 1.2 seconds later.
+A gateway that withholds the initial CoAP acknowledgement can still block
+its shared session.
+
+The upgraded service was verified against its staged executable with all
+eight devices connected. Its first post-upgrade spot check measured
+5,274 KiB PSS and zero SwapPss. Use
+`native/pi-install.sh upgrade "$EXPECTED_REVISION"` for a native-to-native
+upgrade. Use `native/pi-install.sh rollback-native` to restore the previous
+native release.

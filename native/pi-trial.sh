@@ -235,6 +235,7 @@ awk '
     /^Wheel event matched assigned targets$/ { matched++ }
     /^Wheel command acknowledged$/ { acknowledged++ }
     /^Wheel command failed$/ { failed++ }
+    /^Wheel timing (Matter|TRADFRI): [0-9]+ [0-9]+ ms$/ { print }
     /^Matter wheel (priming events discarded|report rejected|report events):/ { print }
     /DTLS:.*handshake failure/ { dtls_failures++ }
     END {

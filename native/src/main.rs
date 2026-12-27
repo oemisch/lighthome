@@ -2,6 +2,8 @@
 mod discovery;
 #[cfg(feature = "service")]
 mod gateway_service;
+#[cfg(feature = "service")]
+mod health;
 mod matter;
 #[cfg(feature = "service")]
 mod matter_service;
@@ -80,6 +82,16 @@ fn run() -> Result<(), &'static str> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(feature = "service")]
+        [op, fabric, config, gateway, revision, health] if op == "serve" => {
+            service::run(
+                Path::new(fabric),
+                Path::new(config),
+                Path::new(gateway),
+                revision,
+                service::Mode::Continuous(Path::new(health)),
+            )?;
+        }
+        #[cfg(feature = "service")]
         [op, fabric, config, gateway, revision, seconds, mode] if op == "service-trial" => {
             let seconds = seconds
                 .parse::<u64>()
@@ -92,8 +104,10 @@ fn run() -> Result<(), &'static str> {
                 Path::new(config),
                 Path::new(gateway),
                 revision,
-                std::time::Duration::from_secs(seconds),
-                mode == "observe",
+                service::Mode::Trial {
+                    duration: std::time::Duration::from_secs(seconds),
+                    dry_run: mode == "observe",
+                },
             )?;
         }
         [op] if op == "validate-fabric" => {

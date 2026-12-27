@@ -1,6 +1,11 @@
 //! Resolve an operational Matter service through the local Linux Avahi daemon.
+use std::cell::Cell;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use async_io::Timer;
 
 use serde::Deserialize;
 
@@ -21,16 +26,54 @@ struct ServiceReply {
     ),
 }
 
-pub fn resolve(compressed_fabric_id: u64, peer_node_id: u64) -> Result<SocketAddr, &'static str> {
-    let instance = format!("{compressed_fabric_id:016X}-{peer_node_id:016X}");
-    // Prefer IPv6 for Thread peers. Avahi's unspecified protocol (-1) permits
-    // an IPv4-only peer to resolve on a second attempt.
-    let response = query(&instance, "1").or_else(|_| query(&instance, "-1"))?;
-    socket_addr(&response, &instance)
+#[derive(Default)]
+pub struct Resolver {
+    pending: Cell<usize>,
 }
 
-fn query(instance: &str, address_protocol: &str) -> Result<ServiceReply, &'static str> {
-    let output = Command::new("/usr/bin/busctl")
+struct Pending<'a>(&'a Cell<usize>);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+struct AvahiCall(Child);
+
+impl Drop for AvahiCall {
+    fn drop(&mut self) {
+        // Dropping a lookup (for example during shutdown) also reaps busctl.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Resolver {
+    pub async fn resolve(
+        &self,
+        compressed_fabric_id: u64,
+        peer_node_id: u64,
+    ) -> Result<SocketAddr, &'static str> {
+        // Bound memory used by Avahi subprocesses when several devices reconnect.
+        while self.pending.get() >= 2 {
+            Timer::after(Duration::from_millis(50)).await;
+        }
+        self.pending.set(self.pending.get() + 1);
+        let _pending = Pending(&self.pending);
+
+        let instance = format!("{compressed_fabric_id:016X}-{peer_node_id:016X}");
+        // Prefer IPv6 for Thread peers, then allow an IPv4 response.
+        let response = match query(&instance, "1").await {
+            Ok(response) => response,
+            Err(_) => query(&instance, "-1").await?,
+        };
+        socket_addr(&response, &instance)
+    }
+}
+
+async fn query(instance: &str, address_protocol: &str) -> Result<ServiceReply, &'static str> {
+    let child = Command::new("/usr/bin/busctl")
         .args([
             "--system",
             "--timeout=5s",
@@ -50,12 +93,31 @@ fn query(instance: &str, address_protocol: &str) -> Result<ServiceReply, &'stati
             address_protocol,
             "0",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|_| "could not query the local Avahi daemon")?;
-    if !output.status.success() {
-        return Err("Avahi could not resolve the operational Matter service");
+    let mut call = AvahiCall(child);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match call.0.try_wait().map_err(|_| "could not wait for Avahi")? {
+            Some(status) if status.success() => break,
+            Some(_) => return Err("Avahi could not resolve the operational Matter service"),
+            None if Instant::now() >= deadline => return Err("Avahi lookup timed out"),
+            None => {
+                Timer::after(Duration::from_millis(25)).await;
+            }
+        }
     }
-    serde_json::from_slice(&output.stdout).map_err(|_| "invalid Avahi service response")
+    let mut response = Vec::new();
+    call.0
+        .stdout
+        .take()
+        .ok_or("missing Avahi response")?
+        .take(16 * 1024)
+        .read_to_end(&mut response)
+        .map_err(|_| "could not read Avahi service response")?;
+    serde_json::from_slice(&response).map_err(|_| "invalid Avahi service response")
 }
 
 fn socket_addr(reply: &ServiceReply, instance: &str) -> Result<SocketAddr, &'static str> {

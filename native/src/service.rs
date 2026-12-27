@@ -27,6 +27,7 @@ pub struct Job {
     pub lamp: String,
     pub command: Option<Command>,
     pub wheel: Option<(u16, crate::wheel::WheelEvent, u64)>,
+    pub received: std::time::Instant,
 }
 
 #[derive(Deserialize)]
@@ -105,10 +106,16 @@ pub struct MatterService {
     pub wheels: Vec<WheelConfig>,
     pub curve: ColorCurve,
     pub gateway: mpsc::SyncSender<Job>,
-    pub ready: Sender<String>,
+    pub ready: Sender<(String, bool)>,
     pub stop: Receiver<()>,
     pub states: PowerStates,
     pub dry_run: bool,
+    pub diagnostics: bool,
+}
+
+pub enum Mode<'a> {
+    Trial { duration: Duration, dry_run: bool },
+    Continuous(&'a Path),
 }
 
 #[cfg(feature = "service")]
@@ -117,8 +124,7 @@ pub fn run(
     config: &Path,
     gateway_path: &Path,
     expected: &str,
-    duration: Duration,
-    dry_run: bool,
+    mode: Mode<'_>,
 ) -> Result<(), &'static str> {
     let source = crate::read_export(
         std::fs::File::open(config).map_err(|_| "could not open configuration snapshot")?,
@@ -128,6 +134,19 @@ pub fn run(
     if snapshot.revision != expected {
         return Err("agent configuration revision changed");
     }
+    let (duration, dry_run, mut health) = match mode {
+        Mode::Trial { duration, dry_run } => (Some(duration), dry_run, None),
+        Mode::Continuous(path) => {
+            let health = crate::health::Health::new(
+                path,
+                expected,
+                &snapshot.effective.lamps,
+                &snapshot.effective.wheels,
+            )
+            .map_err(|_| "could not initialize runtime health")?;
+            (None, false, Some(health))
+        }
+    };
     let profile = snapshot.effective.color_profile;
     let curve = ColorCurve::new(
         profile.warm_kelvin.unwrap_or(0),
@@ -161,6 +180,7 @@ pub fn run(
         stop: stop_receiver,
         states: states.clone(),
         dry_run,
+        diagnostics: duration.is_some(),
     };
     std::thread::scope(|scope| {
         let gateway = scope.spawn(move || {
@@ -173,6 +193,7 @@ pub fn run(
                     jobs,
                     report,
                     states,
+                    duration.is_some(),
                 );
             }
         });
@@ -180,21 +201,57 @@ pub fn run(
             .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, move || crate::matter::serve(fabric, matter))
             .map_err(|_| "could not start Matter service")?;
-        let deadline = std::time::Instant::now() + duration;
+        let deadline = duration.map(|duration| std::time::Instant::now() + duration);
         let mut online = std::collections::BTreeSet::new();
-        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-            match reports.recv_timeout(remaining) {
-                Ok(lamp) => {
-                    if online.insert(lamp) && online.len() == expected_lamps + expected_wheels {
-                        println!("Native trial devices ready");
+        let mut ever_ready = false;
+        let mut health_failed = false;
+        loop {
+            let timeout = match deadline {
+                Some(deadline) => {
+                    match deadline.checked_duration_since(std::time::Instant::now()) {
+                        Some(remaining) => remaining.min(Duration::from_secs(30)),
+                        None => break,
                     }
                 }
-                Err(_) => break,
+                None => Duration::from_secs(30),
+            };
+            match reports.recv_timeout(timeout) {
+                Ok((id, connected)) => {
+                    if connected {
+                        online.insert(id.clone());
+                    } else {
+                        online.remove(&id);
+                    }
+                    if let Some(health) = health.as_mut() {
+                        health.update(&id, connected);
+                    }
+                    if !ever_ready && online.len() == expected_lamps + expected_wheels {
+                        ever_ready = true;
+                        println!("Native lighting devices ready");
+                        if duration.is_some() {
+                            println!("Native trial devices ready");
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(health) = health.as_ref()
+                && health.flush().is_err()
+            {
+                health_failed = true;
+                break;
             }
         }
         let _ = stop.send(());
         worker.join().map_err(|_| "Matter service panicked")??;
         gateway.join().map_err(|_| "TRÅDFRI worker panicked")?;
+        if health_failed {
+            return Err("could not update runtime health");
+        }
+        if duration.is_none() {
+            return Err("native workers exited");
+        }
         let wheels = online.iter().filter(|id| id.starts_with("wheel:")).count();
         let lamps = online.len() - wheels;
         println!("Lamp states confirmed: {lamps}/{expected_lamps}");
