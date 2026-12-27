@@ -1,0 +1,9 @@
+[package]
+name = "lighthome-embedded-matter-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Same crypto backend as the Linux controller; remove only OS dependencies.
+rs-matter = { version = "=0.5.1", default-features = false, features = ["alloc", "rustcrypto", "log"] }

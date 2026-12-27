@@ -1,5 +1,35 @@
 //! Single-lamp logic. Only a fresh, complete lamp observation enables commands.
-use std::collections::{BTreeMap, VecDeque};
+#![cfg_attr(all(feature = "embedded", not(test)), no_std)]
+
+extern crate alloc;
+use alloc::collections::{BTreeMap, VecDeque};
+
+// ESP-IDF provides these standard C math functions. Keep the desktop path
+// unchanged and share the actual color and wheel rules with the MCU.
+#[cfg(all(feature = "embedded", not(test)))]
+mod embedded_math {
+    unsafe extern "C" {
+        fn pow(x: f64, y: f64) -> f64;
+        fn round(x: f64) -> f64;
+    }
+
+    pub trait FloatMath {
+        fn powf(self, exponent: f64) -> f64;
+        fn round(self) -> f64;
+    }
+
+    impl FloatMath for f64 {
+        fn powf(self, exponent: f64) -> f64 {
+            unsafe { pow(self, exponent) }
+        }
+        fn round(self) -> f64 {
+            unsafe { round(self) }
+        }
+    }
+}
+
+#[cfg(all(feature = "embedded", not(test)))]
+use embedded_math::FloatMath as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -103,7 +133,7 @@ impl ColorCurve {
         } else {
             (middle, high, self.upper_fraction(fraction))
         };
-        std::array::from_fn(|i| {
+        core::array::from_fn(|i| {
             let start = f64::from(a[i]);
             (start + (f64::from(b[i]) - start) * t).round() as u8
         })
@@ -141,6 +171,13 @@ impl Controller {
 
     pub fn reset_wheel_source(&mut self, source: u16) {
         self.progress.retain(|(wheel, _), _| *wheel != source);
+    }
+
+    /// An explicitly rebound input is a new identity, after transport priming
+    /// has been discarded. Do not retain event numbers from the old binding.
+    pub fn rebind_wheel_source(&mut self, source: u16) {
+        self.reset_wheel_source(source);
+        self.seen.retain(|(wheel, _, _)| *wheel != source);
     }
 
     pub fn request_power(&mut self, on: bool) -> Option<Command> {
@@ -193,7 +230,10 @@ impl Controller {
     }
 
     fn rounded_level(&self) -> u8 {
-        (self.level_twentieths as f64 / 20.0).round_ties_even() as u8
+        // This value is always nonnegative; integer rounding preserves ties-to-even.
+        let whole = self.level_twentieths / 20;
+        let remainder = self.level_twentieths % 20;
+        (whole + i32::from(remainder > 10 || (remainder == 10 && whole % 2 != 0))) as u8
     }
 
     /// Feed live Matter Switch reports in order. Time is monotonic milliseconds.
@@ -295,7 +335,7 @@ mod tests {
                 );
                 ([255., 152., 57.], [255., 180., 119.], t)
             };
-            let old_rgb = std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * t).round() as u8);
+            let old_rgb = core::array::from_fn(|i| (a[i] + (b[i] - a[i]) * t).round() as u8);
             assert_eq!(curve.sunset(fraction), old_rgb);
         }
     }

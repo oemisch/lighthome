@@ -172,3 +172,9 @@ eight devices connected. Its first post-upgrade spot check measured
 `native/pi-install.sh upgrade "$EXPECTED_REVISION"` for a native-to-native
 upgrade. Use `native/pi-install.sh rollback-native` to restore the previous
 native release.
+
+## Embedded target experiment
+
+The [ESP32-C5 bench firmware](esp32/README.md) shares the Rust rules but uses
+a separate firmware build and Zigbee coordinator. It does not participate in
+the Pi installer or the deployed controller identity.

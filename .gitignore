@@ -17,3 +17,9 @@ pi_ed25519*
 known_hosts*
 /native/target/
 /native/tradfri/target/
+/native/esp32/build/
+/native/esp32/managed_components/
+/native/esp32/sdkconfig
+/native/esp32/sdkconfig.old
+/native/esp32/rules/target/
+/native/esp32/matter-probe/target/

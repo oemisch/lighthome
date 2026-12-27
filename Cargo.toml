@@ -3,3 +3,7 @@ name = "badlicht"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[features]
+# ESP-IDF links the shared rules against alloc and its C math library.
+embedded = []

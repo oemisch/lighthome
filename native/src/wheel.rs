@@ -9,8 +9,13 @@ use rs_matter::tlv::{FromTLV, TLVElement};
 use rs_matter::transport::Transport;
 use rs_matter::transport::exchange::Exchange;
 use rs_matter::transport::session::SessionMode;
-use std::num::NonZeroU8;
+use core::num::NonZeroU8;
+#[cfg(not(target_os = "none"))]
 use std::sync::OnceLock;
+
+// The same subscription parser is compiled into the bare-metal controller.
+#[cfg(target_os = "none")]
+macro_rules! eprintln { ($($arg:tt)*) => { let _ = core::format_args!($($arg)*); } }
 
 const SWITCH: u32 = 0x003b;
 const INITIAL_PRESS: u8 = EventId::InitialPress as u8;
@@ -31,6 +36,10 @@ pub struct WheelSubscription {
     pub max_interval: u16,
 }
 
+#[cfg(target_os = "none")]
+fn trace_enabled() -> bool { false }
+
+#[cfg(not(target_os = "none"))]
 fn trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("LIGHTHOME_TRACE_WHEELS").is_some())

@@ -1,0 +1,53 @@
+name: Embedded prototype
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'native/esp32/**'
+      - 'src/lib.rs'
+      - 'Cargo.toml'
+      - '.github/workflows/embedded.yml'
+  pull_request:
+    paths:
+      - 'native/esp32/**'
+      - 'src/lib.rs'
+      - 'Cargo.toml'
+      - '.github/workflows/embedded.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  host-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: native/esp32/test-host.sh
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s native/esp32/tests -p test_lab_transfer.py
+  c5-firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Rust bare-metal target
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target riscv32imac-unknown-none-elf
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build firmware (no flash)
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          native/esp32/build.sh
+      - name: Compile the Matter target feasibility probe
+        shell: bash
+        run: |
+          cargo build --locked --release --target riscv32imac-unknown-none-elf \
+            --target-dir target/esp32-matter-probe \
+            --manifest-path native/esp32/matter-probe/Cargo.toml

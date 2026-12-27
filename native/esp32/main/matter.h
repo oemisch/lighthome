@@ -1,0 +1,23 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#define LH_CERT_MAX 400
+typedef struct {
+    uint64_t local_node, peer_node;
+    uint32_t scope;
+    uint16_t endpoint, vendor, port, root_len, noc_len, icac_len;
+    uint8_t action; // 0 read, 1 off, 2 on
+    uint8_t address[16], key[32], ipk[16];
+    uint8_t root[LH_CERT_MAX], noc[LH_CERT_MAX], icac[LH_CERT_MAX];
+    uint64_t target_node;
+    uint16_t target_port,target_endpoint;
+    uint8_t target_position,target_profile; // 0 none, 1 white, 2 level, 3 outlet
+    uint8_t target_address[16];
+} lh_matter_request_t;
+void lh_matter_register_console(void);
+_Static_assert(sizeof(lh_matter_request_t) == 1336, "Matter ABI size");
+_Static_assert(offsetof(lh_matter_request_t, root) == 97, "Matter ABI layout");
+bool lh_matter_route_busy(void);
+int lh_matter_net_test(int fd, uint16_t port);
+int lh_matter_run(const lh_matter_request_t *request, int fd);
