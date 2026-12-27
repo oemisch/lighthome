@@ -1,6 +1,6 @@
 # LightHome
 
-- Keep device rules in Rust and protocol integration in Node.js. Use the supported library APIs for Matter and TRÅDFRI. Keep the libraries' cryptographic and attestation defaults.
+- Keep device rules in Rust. Build native transport replacements under `native/` and retain the deployed Node.js entry points until the native service passes physical tests. Use the supported library APIs for Matter and TRÅDFRI. Keep the libraries' cryptographic and attestation defaults.
 - Preserve device pairings while updating the application. Use fresh setup codes only through a hidden terminal prompt. Never put access codes in arguments, files, tests, or logs.
 - Validate a candidate with the agent CLI, inspect the plan, and apply against the expected configuration revision. Keep service restart separate.
 - Run Rust tests and the Node integration tests before activating a release. Keep automated and physical test results separate.

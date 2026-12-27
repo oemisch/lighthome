@@ -1,0 +1,123 @@
+# Native LightHome
+
+This directory contains the Rust Matter controller and the work toward a native
+TRÅDFRI transport. See the [migration plan](migration.html) for the service
+cutover.
+
+## Build and test
+
+```sh
+cargo build --manifest-path native/Cargo.toml --release --locked
+LIGHTHOME_NATIVE="$PWD/native/target/release/lighthome-native" \
+    node --test native/export-fabric.test.mjs
+```
+
+The test creates synthetic credentials and binds a simulated Matter light to
+IPv6 loopback. Node.js is used to export a legacy fabric and to provide the
+test peer. The native executable runs separately.
+
+For a Pi running 64-bit Linux, the Matter executable can also be cross-compiled.
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    cargo build --manifest-path native/Cargo.toml --release --locked \
+    --target aarch64-unknown-linux-musl
+```
+
+## Controller commands
+
+Use a synthetic or offline fabric snapshot and supply a new state file
+under a private directory. The exporter passes operational credentials
+through the pipe. The native import creates a private file and refuses to
+overwrite an existing path. Keep that file outside Git and protect it as
+you would the original fabric store.
+
+```sh
+set -o pipefail
+node native/export-fabric.mjs /path/to/offline-fabric \
+    | lighthome-native import-fabric /path/to/private/fabric.json
+lighthome-native read-power /path/to/private/fabric.json fixture-lamp '[::1]:5540' 1
+lighthome-native set-power /path/to/private/fabric.json fixture-lamp '[::1]:5540' 1 off
+```
+
+Use a single running controller per operational identity. Both commands take a
+numeric socket address, perform a CASE handshake and read the On/Off attribute.
+The write command reads back the state after the device acknowledges the command.
+Physical devices, discovery, subscriptions, reconnection and service operation
+are follow-up work.
+
+## TRÅDFRI
+
+The adapter in `tradfri/` uses libcoap 3 (4.3.1 or later) with a standard
+DTLS backend. Packaged builds use OpenSSL by default. Set
+`LIGHTHOME_LIBCOAP_BACKEND=gnutls` to select the packaged GnuTLS backend,
+whose standard cipher list includes AES-128-CCM-8 for TinyDTLS peers.
+Both builds retain the backend's DTLS defaults. `LIBCOAP_DIR` can point to
+an existing CMake installation with its chosen DTLS backend and generic
+`libcoap-3` library.
+
+Run `cargo test --manifest-path native/tradfri/Cargo.toml --locked` with
+the development library and pkg-config installed. The library loads the
+existing private credentials and provides inventory, state reads and device
+commands. The adapter passed an OpenSSL DTLS loopback test that read and
+changed a simulated light.
+
+## Native service trial
+
+Build with `--features service` to include both transports. The trial executable
+loads the effective configuration produced by the existing agent CLI and checks
+its revision. It resolves operational Matter addresses through the Pi's Avahi
+service, observes lamp power and brightness, subscribes to BILRESA Switch events,
+and polls the TRÅDFRI gateway. Both transports use the existing Rust color and
+dimmer rules. The trial accepts a duration from 1 to 3600 seconds.
+
+```sh
+native/pi-trial.sh stage
+native/pi-trial.sh build gnutls
+native/pi-trial.sh trial "$EXPECTED_REVISION" 45 observe
+```
+
+The trial stops the legacy controller before importing its Matter identity and
+restores the legacy service on exit. All temporary fabric state stays in a
+private directory on the Pi. Observe mode disables lamp writes. Active mode
+allows the native rules to respond to brightness and wheel events. Node.js is
+used for the legacy config snapshot and one-time fabric export. The timed
+native process runs the two transports without Node.js.
+
+## Verification
+
+The standalone ARM64 command imported a synthetic matter.js fabric, authenticated
+to a simulated light, read its initial on state, and switched it off with a readback
+on the Raspberry Pi 3B+. The commands reported about 5.6 MiB peak RSS. The full
+service trial records sampled PSS to evaluate the 10 MiB target.
+
+The native TRÅDFRI worker passed a synthetic DTLS read, temperature write and
+readback, and a wheel-driven brightness change. All current test and trial
+results are scoped to the exercised devices and features.
+
+
+### Existing pairings on the Raspberry Pi 3B+
+
+A 45-second observe trial using the distro libcoap GnuTLS backend read all six
+enabled lamp and outlet states and established both BILRESA subscriptions. The
+native process and its sampled process tree each peaked at 5,077 KiB PSS
+(4.96 MiB), with zero SwapPss in one-second samples. The legacy service measured
+147,536 KiB PSS (144.1 MiB) immediately before the trial, with zero SwapPss.
+Node.js was used only during preparation. The legacy service resumed afterward.
+
+The OpenSSL backend reached the two Matter lamps and both remotes, but the
+physical TRÅDFRI gateway rejected its DTLS handshake. GnuTLS worked with its
+distribution defaults and the existing gateway credentials. The successful
+trial disabled writes and received no wheel events. Confirm physical dimming,
+group commands and longer-running reconnect behavior before switching the
+installed service to the native implementation.
+
+A follow-up 75-second active trial used urgent Switch event subscriptions,
+matching the legacy Matter client. The user confirmed that the physical
+dimmer changed its assigned light. The native service decoded and routed 16
+wheel events, received 16 command acknowledgements and reported no failed
+wheel commands. All six enabled lamp and outlet states and both subscriptions
+were confirmed. Peak one-second samples were 5,173 KiB PSS for the native
+process and 7,629 KiB for its process tree, with zero SwapPss. The native trial
+exited successfully and the legacy service resumed.

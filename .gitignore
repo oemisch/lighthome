@@ -15,3 +15,5 @@ badlicht-fabric/
 tradfri-gateway.json
 pi_ed25519*
 known_hosts*
+/native/target/
+/native/tradfri/target/
