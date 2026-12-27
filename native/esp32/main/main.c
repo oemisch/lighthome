@@ -9,6 +9,7 @@
 #include "zigbee.h"
 #include "wifi.h"
 #include "matter.h"
+#include "config.h"
 
 #include "rules.h"
 
@@ -67,6 +68,7 @@ void app_main(void)
     lh_zigbee_register_console();
     lh_wifi_register_console();
     lh_matter_register_console();
+    lh_config_register_console();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     // Radio never starts or opens a join window automatically.
     ESP_LOGI("lighthome", "Bench firmware ready; use zigbee-start to create/resume a lab network");

@@ -18,7 +18,7 @@ _Noreturn void lh_abort(void) { abort(); }
 _Noreturn void rust_eh_personality(void) { abort(); }
 
 static uint64_t now;
-static void (*alarms[3])(uint8_t);
+static void (*alarms[16])(uint8_t);
 #define alarm_callback alarms[0]
 static uint16_t short_address = 0x1234;
 static bool mapped = true;
@@ -37,7 +37,7 @@ static lh_command_t last_write;
 int64_t esp_timer_get_time(void) { return (int64_t)now * 1000; }
 void esp_zb_scheduler_alarm(void (*cb)(uint8_t), uint8_t param, uint32_t time)
 {
-    assert(param < 3 && time == 100);
+    assert(param < 16 && time == 100);
     alarms[param] = cb;
 }
 static void tick_at(unsigned slot,uint64_t advance)
@@ -257,6 +257,26 @@ int main(void)
     assert(!lh_watch_route_alive(1));
     assert(writes==baseline_writes+3);
     lh_watch_stop();tick_at(0,100);
+    // A managed slot beyond the original three supports stable address lookup,
+    // a confirmed baseline and guarded write, without a local bench engine.
+    lh_managed_reading_t snapshot;
+    assert(lh_watch_managed_configure(10,ieee,1,2));
+    tick_at(10,100);power(1);tick_at(10,100);level(100);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.valid && !snapshot.busy);
+    uint64_t stamp=snapshot.stamp;
+    assert(!lh_watch_managed_send(10,stamp-1,(lh_command_t){.kind=LH_LEVEL,.value=125}));
+    assert(lh_watch_managed_send(10,stamp,(lh_command_t){.kind=LH_LEVEL,.value=125}));
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.busy);
+    assert(!lh_watch_managed_send(10,stamp,(lh_command_t){.kind=LH_POWER,.value=0}));
+    tick_at(10,500);power(1);tick_at(10,100);level(125);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.valid && !snapshot.busy && snapshot.level==125);
+    assert(snapshot.stamp>stamp);
+    assert(lh_watch_managed_send(10,snapshot.stamp,(lh_command_t){.kind=LH_LEVEL,.value=150}));
+    tick_at(10,500);power(1);tick_at(10,100);level(125);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && !snapshot.valid);
+    lh_watch_managed_stop();tick_at(10,100);
+    assert(!lh_watch_active());
+    puts("Managed Zigbee lane: guarded writes, readback and failed confirmation passed");
     puts("Zigbee watch mock: identity, baseline, Rust dim/color, readback, timeout, stop, multi-position routing, duplicate, burst, overflow and expiry passed");
     return 0;
 }

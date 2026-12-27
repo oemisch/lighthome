@@ -16,7 +16,8 @@
 #define SETTLE_MS 500
 #define WHEEL_MAX_AGE_MS 3000
 #define QUEUE_CAPACITY 32
-#define WATCH_COUNT 3
+#define WATCH_COUNT 16
+#define BENCH_COUNT 3
 
 typedef enum { PROFILE_OUTLET, PROFILE_LEVEL, PROFILE_WHITE } profile_t;
 typedef enum { PHASE_IDLE, PHASE_POWER, PHASE_LEVEL, PHASE_COLOR } phase_t;
@@ -29,6 +30,7 @@ typedef struct {
 
 typedef struct {
     bool network_ready;
+    bool managed;
     bool scheduled;
     bool active;
     bool reconfigure;
@@ -49,12 +51,13 @@ typedef struct {
     uint16_t wheel;
     lh_command_t expected, command;
     lh_engine_t *engine;
-    input_t queue[QUEUE_CAPACITY];
+    input_t *queue;
     unsigned head, length;
     uint64_t last_number;
     bool seen_number;
 } watch_t;
 static watch_t watches[WATCH_COUNT];
+static input_t bench_queues[BENCH_COUNT][QUEUE_CAPACITY];
 static uint8_t route_mask;
 
 static void clear_route(void)
@@ -199,6 +202,7 @@ static void complete_observation(watch_t *w)
     w->fresh_at = now;
     w->baseline = true;
     w->emitted = false;
+    if (w->managed) return; // the unified Rust dispatcher owns the rules
     lh_engine_observe_white(w->engine, 0, w->on, w->level, w->mired,
                             w->min, w->max, now, capture, w);
     // If the Rust observation generated a color command, defer a queued synthetic
@@ -271,11 +275,11 @@ static void tick(uint8_t index)
     uint64_t now = millis();
     if (w->reconfigure) {
         if (w->engine) lh_engine_free(w->engine);
-        w->engine = lh_engine_new(MAX_AGE_MS);
+        w->engine = w->managed ? NULL : lh_engine_new(MAX_AGE_MS);
         w->reconfigure = false;
         bool outlet = w->profile == PROFILE_OUTLET;
-        if (!w->engine || !lh_engine_lamp(w->engine, 0, true, outlet) ||
-            !lh_engine_wheel(w->engine, 0, outlet ? 0 : 1, 1, 0, 0, 0, 0)) {
+        if (!w->managed && (!w->engine || !lh_engine_lamp(w->engine, 0, true, outlet) ||
+            !lh_engine_wheel(w->engine, 0, outlet ? 0 : 1, 1, 0, 0, 0, 0))) {
             w->active = false;
             ESP_LOGE(TAG, "Could not initialize Rust dispatcher");
         }
@@ -319,7 +323,8 @@ void lh_watch_network_ready(bool ready)
 
 bool lh_watch_configure_at(unsigned position, uint16_t short_address, uint8_t endpoint, const char *profile)
 {
-    if (position<1 || position>WATCH_COUNT || route_mask) return false;
+    if (position<1 || position>BENCH_COUNT || route_mask) return false;
+    for (unsigned i=0;i<WATCH_COUNT;i++) if (watches[i].active && watches[i].managed) return false;
     unsigned index=position-1;
     watch_t *w=&watches[index];
     esp_zb_ieee_addr_t ieee;
@@ -336,6 +341,8 @@ bool lh_watch_configure_at(unsigned position, uint16_t short_address, uint8_t en
     memcpy(w->ieee, ieee, sizeof(ieee));
     w->endpoint = endpoint;
     w->profile = selected;
+    w->managed=false;
+    w->queue=bench_queues[index];
     w->active = true;
     w->reconfigure = true;
     w->waiting = false;
@@ -387,7 +394,7 @@ bool lh_watch_route_begin(uint8_t mask)
     for (unsigned i=0;i<WATCH_COUNT;++i) {
         if (!(mask & (1u<<i))) continue;
         watch_t *w=&watches[i];
-        if (!w->active || !w->baseline || w->reconfigure || w->confirm || w->wheel ||
+        if (!w->active || w->managed || !w->baseline || w->reconfigure || w->confirm || w->wheel ||
             now-w->fresh_at>MAX_AGE_MS || !w->engine) return false;
     }
     for (unsigned i=0;i<WATCH_COUNT;++i) {
@@ -511,4 +518,53 @@ static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message
 void lh_watch_read_response(const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
 {
     for (unsigned i=0;i<WATCH_COUNT;++i) read_response(&watches[i],response);
+}
+
+
+// Generalized lanes: the persistent topology selects stable IEEE identities;
+// the Matter task only observes complete readbacks and supplies Rust commands.
+bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,uint8_t profile)
+{
+    if(slot>=WATCH_COUNT || !endpoint || endpoint>240 || profile<1 || profile>3 || route_mask) return false;
+    watch_t *w=&watches[slot];
+    if(!w->network_ready) return false;
+    if(w->active) return w->managed && w->endpoint==endpoint && !memcmp(w->ieee,ieee,8);
+    for(unsigned i=0;i<WATCH_COUNT;i++){
+        if(watches[i].active && (!watches[i].managed ||
+            (i!=slot && watches[i].endpoint==endpoint && !memcmp(watches[i].ieee,ieee,8))))return false;
+    }
+    memcpy(w->ieee,ieee,8);
+    w->endpoint=endpoint;
+    w->profile=profile==1?PROFILE_WHITE:profile==2?PROFILE_LEVEL:PROFILE_OUTLET;
+    w->managed=true;w->active=true;w->reconfigure=true;
+    w->baseline=false;w->waiting=false;w->confirm=false;w->wheel=0;w->length=0;
+    w->queue=NULL;
+    if(!w->scheduled){w->scheduled=true;esp_zb_scheduler_alarm(tick,slot,TICK_MS);}
+    return true;
+}
+bool lh_watch_managed_snapshot(unsigned slot,lh_managed_reading_t *out)
+{
+    if(slot>=WATCH_COUNT || !out) return false;
+    watch_t *w=&watches[slot];
+    if(!w->active || !w->managed || !w->network_ready) return false;
+    bool valid=w->baseline && millis()-w->fresh_at<=MAX_AGE_MS;
+    bool busy=w->waiting||w->confirm||w->reconfigure||w->phase!=PHASE_IDLE;
+    *out=(lh_managed_reading_t){.stamp=w->fresh_at,.mired=w->mired,.min=w->min,.max=w->max,
+        .on=w->on,.level=w->level,.valid=valid,.busy=busy};
+    return true;
+}
+bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command)
+{
+    if(slot>=WATCH_COUNT)return false;
+    watch_t *w=&watches[slot];
+    if(!w->active || !w->managed || !w->baseline || w->confirm || w->waiting ||
+       w->phase!=PHASE_IDLE || w->fresh_at!=stamp || millis()-stamp>MAX_AGE_MS) return false;
+    if(!dispatch(w,command)){reset_observation(w,"Managed write rejected");return false;}
+    return true;
+}
+void lh_watch_managed_stop(void)
+{
+    for(unsigned i=0;i<WATCH_COUNT;i++) if(watches[i].managed){
+        watches[i].active=false;watches[i].waiting=false;watches[i].baseline=false;
+    }
 }

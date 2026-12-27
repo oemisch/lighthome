@@ -17,6 +17,7 @@
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zigbee_watch.h"
+#include "matter.h"
 
 #define EP LH_ZIGBEE_ENDPOINT
 #define TAG "lh-zigbee"
@@ -260,6 +261,7 @@ static int power_command(int argc, char **argv)
 
 static int watch_command(int argc, char **argv)
 {
+    if(lh_matter_route_busy()) return 1;
     unsigned long address, endpoint, position=1;
     if ((argc != 4 && argc != 5) || !number(argv[1], 1, 0xfff7, &address) ||
         !number(argv[2], 1, 240, &endpoint) ||
@@ -273,7 +275,7 @@ static int watch_command(int argc, char **argv)
 static int unwatch_command(int argc, char **argv)
 {
     (void)argv;
-    if (argc != 1 || !lock_ready()) return 1;
+    if (argc != 1 || lh_matter_route_busy() || !lock_ready()) return 1;
     lh_watch_stop();
     esp_zb_lock_release();
     puts("Watch stopped");
@@ -358,6 +360,28 @@ void lh_zigbee_route_end(void)
     // Wait for the lock so no queued action survives job teardown.
     if (esp_zb_lock_acquire(portMAX_DELAY)) {
         lh_watch_route_end();
+        esp_zb_lock_release();
+    }
+}
+
+bool lh_zigbee_managed_configure(unsigned slot,const uint8_t *ieee,uint8_t endpoint,uint8_t profile){
+    if(!route_lock())return false;
+    bool ok=lh_watch_managed_configure(slot,ieee,endpoint,profile);
+    esp_zb_lock_release();return ok;
+}
+bool lh_zigbee_managed_snapshot(unsigned slot,lh_managed_reading_t *out){
+    if(!route_lock())return false;
+    bool ok=lh_watch_managed_snapshot(slot,out);
+    esp_zb_lock_release();return ok;
+}
+bool lh_zigbee_managed_send(unsigned slot,uint64_t stamp,lh_command_t cmd){
+    if(!route_lock())return false;
+    bool ok=lh_watch_managed_send(slot,stamp,cmd);
+    esp_zb_lock_release();return ok;
+}
+void lh_zigbee_managed_stop(void){
+    if(atomic_load(&started)&&esp_zb_lock_acquire(portMAX_DELAY)){
+        lh_watch_managed_stop();
         esp_zb_lock_release();
     }
 }

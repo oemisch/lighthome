@@ -84,7 +84,7 @@ def main():
     parser.add_argument("ipv6")
     parser.add_argument("role")
     parser.add_argument("endpoint", type=int)
-    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "up", "down", "toggle", "route"))
+    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "up", "down", "toggle", "route", "managed"))
     parser.add_argument("--port", type=int, default=5540)
     parser.add_argument("--target-role")
     parser.add_argument("--target-ipv6")
@@ -94,7 +94,9 @@ def main():
     parser.add_argument("--target-profile", choices=("white","level","outlet"), default="white")
     args = parser.parse_args()
     address = unicast(args.ipv6)
-    if ((args.action != "route" and not 1 <= args.endpoint <= 65535)
+    detached = args.action in ("route", "managed")
+    if ((args.action not in ("route","managed") and not 1 <= args.endpoint <= 65535)
+            or (args.action == "managed" and not 1 <= args.endpoint < 2**64)
             or not 1 <= args.port <= 65535 or sys.stdin.isatty()):
         parser.error("use an IPv6 unicast address (no %scope), valid endpoint/port, and a pipe")
     raw = sys.stdin.buffer.read(64 * 1024 + 1)
@@ -117,7 +119,8 @@ def main():
         port.reset_input_buffer()
         port.write(b"\r")
         wait_for(port, b"lighthome> ")
-        command = f"matter-power {address} {args.port} {peer} {args.endpoint} {args.action} {node} {vendor}{target}\r"
+        command = (f"matter-run {args.endpoint} {node} {vendor}\r" if args.action == "managed" else
+                   f"matter-power {address} {args.port} {peer} {args.endpoint} {args.action} {node} {vendor}{target}\r")
         port.write(command.encode("ascii"))
         prompts_done=False
         try:
@@ -143,7 +146,7 @@ def main():
                     print("Matter route ready",flush=True)
                     return 0
                 if pending.endswith(b"lighthome> "):
-                    if args.action!="route": return 0 if success else 1
+                    if not detached: return 0 if success else 1
                     pending.clear()
                 if char not in (b"\r", b"\n"):
                     if len(pending) > 1024:
@@ -151,7 +154,10 @@ def main():
                     continue
                 line = pending.decode("ascii", errors="ignore").strip()
                 pending.clear()
-                if args.action=="route":
+                if args.action=="managed" and re.fullmatch(r"Matter controller started lamps=\d+ wheels=\d+ \(connecting\)",line):
+                    print(line,flush=True)
+                    return 0
+                if detached:
                     failed=re.search(r"Matter route failed \(stage (-?\d+)\)",line)
                     if failed:
                         print("Matter route failed (stage "+failed.group(1)+")",flush=True)
@@ -169,7 +175,7 @@ def main():
         except Exception:
             # For a detached route, explicitly tell the operator how to stop
             # it rather than sending raw input into its now-idle console.
-            if args.action!="route" or not prompts_done: port.write(b"\x03")
+            if not detached or not prompts_done: port.write(b"\x03")
             else: print("If the route started, use matter-status / matter-stop on the board.",file=sys.stderr)
             raise
 

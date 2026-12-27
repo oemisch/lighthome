@@ -1,6 +1,8 @@
 //! Single-task, outbound-only Matter bench controller. No PASE window,
 //! attestation override, household configuration, or persistent secrets.
 use alloc::{boxed::Box, collections::VecDeque};
+#[path="managed.rs"]
+mod managed;
 use core::num::NonZeroU8;
 use core::{cell::{Cell,RefCell}, convert::Infallible, future::Future, net::{Ipv6Addr, SocketAddr, SocketAddrV6}, task::{Context, Poll, Waker}};
 use embassy_time::{Duration, Timer};
@@ -160,7 +162,7 @@ pub extern "C" fn lh_matter_net_test(fd: i32, port: u16) -> i32 {
 pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 {
     let Some(r) = (unsafe { request.as_ref() }) else { return -1 };
     let (Some(root),Some(noc),Some(icac)) = (r.root.get(..r.root_len as usize),r.noc.get(..r.noc_len as usize),r.icac.get(..r.icac_len as usize)) else { return -1 };
-    if root.is_empty() || noc.is_empty() || r.action>8 || r.local_node==r.peer_node { return -1; }
+    if root.is_empty() || noc.is_empty() || r.action>9 || r.local_node==r.peer_node { return -1; }
     let secret=CanonPkcSecretKeyRef::new(&r.key);
     let crypto=default_crypto(EspRng,secret);
     let details=BasicInfoConfig::new();
@@ -178,6 +180,7 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     let ip=Ipv6Addr::from(r.address);
     let addr=SocketAddr::V6(SocketAddrV6::new(ip,r.port,0,if ip.is_unicast_link_local(){r.scope}else{0}));
     let transaction=async {
+        if r.action==9 {return managed::run(matter,&crypto,index,r).await;}
         let exchange=Exchange::initiate_plaintext(matter.transport(),&crypto,Address::Udp(addr)).await.map_err(|_|-3)?;
         CaseInitiator::perform(matter,exchange,&crypto,index,r.peer_node,None).await.map_err(|_|-4)?;
         let session=matter.transport().with_sessions(|sessions| sessions.iter()
@@ -226,7 +229,10 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     };
     let result=block_on(async {
         let deadline=async {
-            if r.action==8 {
+            if r.action==9 {
+                while !unsafe{lh_matter_route_stopping()} {Timer::after_millis(100).await;}
+                4
+            } else if r.action==8 {
                 // Stop also works during CASE/subscription setup. Keep the
                 // lab controller RAM-only and bound a run to one hour.
                 let until=embassy_time::Instant::now()+Duration::from_secs(3600);

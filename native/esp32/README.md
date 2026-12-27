@@ -320,11 +320,90 @@ not yet supported by this adapter.
    watches. A lost session must be explicitly rerun; no silent automatic
    re-subscription, command retry or pairing changes.
 
-The previous read-only `watch` action remains available. Persistent protected
-fabric storage, production on-board commissioning with attestation, mDNS,
-automatic reconnect, multiple simultaneous remotes, group fan-out and
-production config/rollback still need implementation. No physical result
-is claimed by the host simulation.
+The previous read-only `watch` action remains available. The managed controller
+below is the next, separate prototype; it does not change the bench commands.
+
+## Managed multi-remote topology (experimental)
+
+**First flash the new partition table on the unpaired ESP32-C5 test board.**
+The existing factory app and Zigbee storage offsets are unchanged; a 64 KiB
+NVS partition called `lh_config` stores only the topology and its revision.
+Never erase the Pi, TRÅDFRI gateway, or an existing Zigbee network for this
+test. No secrets belong in the topology.
+
+The synthetic [topology example](examples/topology.example.json) illustrates
+two independent BILRESA wheels, three output positions per wheel, and mixed
+Zigbee/Matter lamp groups. Limits are 16 lamp endpoints, eight wheels and 12
+distinct Matter nodes, **software limits, not verified radio/heap capacity**.
+A lamp has a unique ID, transport-specific stable identity, endpoint and
+`white`, `level` or `outlet` profile; `enabled: false` disables a target.
+Zigbee IEEE IDs are 16 hex digits in human-readable MSB-first order. Matter
+node IDs are decimal strings, with explicit IPv6 addresses and optional port
+(default 5540). Each wheel has exactly three positions with independent
+`dim` and `power` target lists. Empty lists are ignored; outlets cannot dim.
+Group power is all-off if any enabled member is on, otherwise all-on, and
+requires fresh observations of every member. White lamps use the shared
+dim-to-warm curve; optional top-level `colorProfile` overrides the factory curve.
+
+1. Provision **only test devices** on the isolated lab fabric/network as
+   described above. Start Wi-Fi and the Zigbee coordinator, close joining
+   and stop any bench watches (`zigbee-unwatch`) before managed mode.
+2. Copy the example outside Git and replace synthetic IDs/addresses with
+   lab device identities. Read `config-show`; create a single-line JSON
+   candidate (maximum 8192 bytes) on the Mac:
+
+   ```sh
+   python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",",":")))' < /path/to/private-topology.json
+   ```
+
+3. Run `config-plan` on the board and supply that single line at its hidden
+   prompt (paste slowly or send in chunks; no secrets). Review the base
+   revision, changed flag, device counts, `diff.colorProfile`, effective color values and full
+   candidate. `config-cancel` discards it. If changed, run
+   `config-apply EXPECTED_REVISION` with the displayed base; a stale plan is
+   rejected. Read `config-show` to verify the new revision. Updating config
+   never starts/restarts the controller. To roll back, plan the previous JSON
+   and apply against the new revision; no automatic revision rewind.
+4. Start routing separately: `matter-run REVISION LOCAL_NODE VENDOR_ID`,
+   using the committed revision and the **lab** controller identity. Supply
+   the same five fabric fields through hidden prompts as in the bench test.
+   Alternatively, with the Mac lab controller stopped, the existing
+   secret-safe pipe supports the managed action (the IPv6 and role arguments
+   select/validate an exported lab peer only, while the endpoint argument is
+   the committed topology revision):
+
+   ```sh
+   node native/export-fabric.mjs "$LAB/badlicht-fabric" | \
+     python native/esp32/lab-transfer.py --offline-lab-fabric \
+       /dev/cu.usbmodemXXXX fd00::20 living-room-wheel 1 managed
+   ```
+
+   Use actual lab peer role and address, serial device and revision. The
+   started message means configuration loaded, **not all peers connected**.
+   `matter-status` shows fresh lamp and subscribed wheel bitmasks (bits
+   correspond to zero-based JSON array indexes); `zigbee-watch-status`
+   shows coordinator watches. Use `matter-stop`, wait until stopped, then
+   edit configuration or stop Wi-Fi.
+5. Exercise two wheels, every position, shared and mixed groups, rapid turns,
+   external lamp changes and a lamp being switched off at the wall. Restore
+   power, then verify fresh reads and new inputs work without replaying old
+   commands. Disable/re-enable Wi-Fi at the test AP and check subscription
+   recovery. Reboot and confirm `config-show` retained its revision and JSON;
+   re-enter Wi-Fi/fabric credentials before starting again.
+
+The managed mode independently retries CASE, subscriptions and fresh reads
+with bounded exponential retry delays (1–30 s), requests Wi-Fi reconnection
+and resolves Zigbee IEEE IDs to their current short addresses. Reports from
+old subscriptions, old/overflowed input and unconfirmed writes are discarded.
+Groups use confirmed state; cross-protocol writes are not atomic and partial
+delivery is possible if a peer fails during fan-out. A failure is not blindly
+retried as a lamp command. Matter addresses are explicit: if a Thread device
+gets a new operational IPv6 address, update the topology. Automatic mDNS
+rediscovery, on-board commissioning/attestation, secure persistent Wi-Fi and
+fabric credentials, unattended post-reboot startup, and running without an
+external Thread border router remain work items. Do not copy the live Pi's
+fabric identity or burn security eFuses for this experiment. No physical
+result is claimed by the host simulation.
 
 ## Milestones / go-no-go
 
@@ -334,12 +413,13 @@ is claimed by the host simulation.
 | ESP-IDF C5 cross-build and link | Passed (ESP-IDF 5.5.1, actual C5 RISC-V ELF and binary) |
 | Boot and heap/PSRAM measurement | Pending board |
 | New lab Zigbee network and OnOff read/write | SDK adapter compiled; hardware tests pending |
-| Zigbee stable identity, level/white polling, writes, Rust dispatch | Three independent position lanes compiled and mock-tested; physical pending |
+| Zigbee stable identity, level/white polling, writes, Rust dispatch | 16 managed slots compiled; bench and managed mock tests passed; physical pending |
 | Wi-Fi, IPv6, CASE reads/writes and white-rule commands | Cross-built and linked; temporary lab fabric and explicit IPv6; hardware pending |
 | On-board commissioning, protected fabric persistence, mDNS | Pending; lab commissioning uses existing Mac controller |
-| Matter wheel subscriptions with urgent events | Shared parser + read-only watch + background route linked; hardware and reconnect pending |
-| BILRESA → Zigbee and Matter position routing | Cross-protocol bench adapter linked; mock multi-position/queue tests passed; physical pending |
-| Configuration, authenticated local administration, persistence and update/rollback | Pending |
+| Matter wheel subscriptions with urgent events | Shared parser + multi-peer resubscription linked; physical reconnect pending |
+| BILRESA → Zigbee and Matter position routing | Managed multi-remote/group dispatch linked; rule and mock tests passed; physical pending |
+| Revision-checked topology config and NVS | Linked; parser tested; reboot/power-loss testing pending |
+| Authenticated network administration and update/rollback | Pending |
 | Concurrent radio stress, restart and prolonged physical test | Pending |
 | Migrate devices and retire the Pi/gateway | Not authorized yet |
 
@@ -347,9 +427,9 @@ Use a transport task/queue per protocol, a single rules dispatcher, and stable
 slot mappings based on IEEE address + endpoint or Matter node + endpoint.
 Do not act on partial observations, historical wheel events, stale state, or
 failed command readbacks. Refresh observations and invalidate on disconnect.
-The manual bench controls are not yet a production configuration, and the watch uses polling rather than unsolicited attribute reports. RGB and custom profiles are not yet exposed by this adapter.
+The manual bench controls are not yet a production configuration, and the watch uses polling rather than unsolicited attribute reports. RGB transport is not yet exposed; custom white curves are available in managed mode.
 
-Config migration will use an agent CLI plan against an expected revision, with
+Config migration uses a separate embedded console plan against an expected revision, with
 unrelated settings and the optional top-level `colorProfile` preserved. No
 household IDs or access codes belong in the repository. Provisioning must use
 hidden input and protected storage, with no logging, arguments or copied codes.
@@ -387,6 +467,10 @@ passes physical tests. Keep the Pi and gateway available for rollback.
 - Native Linux service test build on this Mac is blocked by missing
   pkg-config/libcoap development dependencies; embedded shared wheel code
   compiled and linked on C5, but this is not a native-service test pass.
+- Managed topology: ten Rust tests passing, 100 Rust/C ABI self-tests, Zigbee
+  mock including slot 10, guarded write and mismatched readback, and four
+  Python lab-transfer tests. Full firmware linked for C5; runtime heap,
+  multi-peer CASE, reboot/NVS and recovery still require hardware testing.
 - Physical results: none. No board, Pi, gateway or pairings were changed.
 
 Reference documentation:

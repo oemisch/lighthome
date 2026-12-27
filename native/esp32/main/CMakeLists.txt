@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "zigbee.c" "zigbee_watch.c" "wifi.c" "matter.c"
+idf_component_register(SRCS "main.c" "zigbee.c" "zigbee_watch.c" "wifi.c" "matter.c" "config.c"
                        INCLUDE_DIRS "."
                        REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip espressif__esp-zigbee-lib)
 
@@ -15,7 +15,7 @@ add_custom_command(
             --target "${RUST_TARGET}" --target-dir "${RUST_BUILD}"
             --release --locked --features matter-firmware
     DEPENDS "${RULES_DIR}/Cargo.toml" "${RULES_DIR}/Cargo.lock"
-            "${RULES_DIR}/src/lib.rs" "${RULES_DIR}/src/ffi.rs" "${RULES_DIR}/src/matter.rs" "${REPO_ROOT}/src/lib.rs"
+            "${RULES_DIR}/src/lib.rs" "${RULES_DIR}/src/ffi.rs" "${RULES_DIR}/src/matter.rs" "${RULES_DIR}/src/config.rs" "${RULES_DIR}/src/managed.rs" "${REPO_ROOT}/src/lib.rs"
             "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}/native/src/wheel.rs"
     VERBATIM)
 add_custom_target(lighthome_rust_build DEPENDS "${RUST_ARCHIVE}")

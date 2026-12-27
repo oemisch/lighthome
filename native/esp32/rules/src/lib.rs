@@ -4,6 +4,7 @@
 
 extern crate alloc;
 mod ffi;
+pub mod config;
 #[cfg(feature = "matter-firmware")]
 mod matter;
 #[cfg(feature = "matter-firmware")]
@@ -34,6 +35,7 @@ struct Lamp {
     config: LampConfig,
     controller: Controller,
     observed_at: Option<u64>,
+    observed_on: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +53,7 @@ pub struct Engine {
     wheels: [Option<[Position; 3]>; MAX_WHEELS],
     curve: ColorCurve,
     max_age_ms: u64,
+    last_group_power: [Option<u64>;MAX_WHEELS],
 }
 
 impl Engine {
@@ -61,6 +64,7 @@ impl Engine {
             wheels: [None; MAX_WHEELS],
             curve: ColorCurve::default(),
             max_age_ms,
+            last_group_power: [None;MAX_WHEELS],
         }
     }
 
@@ -81,6 +85,7 @@ impl Engine {
             config,
             controller,
             observed_at: None,
+            observed_on: false,
         });
         true
     }
@@ -104,6 +109,7 @@ impl Engine {
             }
         }
         self.wheels[slot] = Some(positions);
+        self.last_group_power[slot]=None;
         for lamp in self.lamps.iter_mut().flatten() {
             lamp.controller.rebind_wheel_source(slot as u16);
         }
@@ -148,12 +154,26 @@ impl Engine {
             lamp.controller.disconnect();
         }
         lamp.observed_at = Some(now_ms);
+        lamp.observed_on = on;
         let (level, profile) = if lamp.config.on_off_only {
             (if on { 254 } else { 0 }, ColorProfile::BrightnessOnly)
         } else {
             (level, profile)
         };
         lamp.controller.observe_with_profile(on, level, profile)
+    }
+
+    /// Enabled targets for readiness checking before dispatch. A group never
+    /// guesses a missing member's power state.
+    pub fn targets(&self,source:usize,endpoint:u16)->Targets {
+        if !(1..=9).contains(&endpoint) {return 0;}
+        let Some(Some(positions))=self.wheels.get(source) else{return 0;};
+        let p=positions[usize::from((endpoint-1)/3)];
+        let power=endpoint%3==0;
+        let mask=if power{p.power}else{p.dim};
+        self.lamps.iter().enumerate().fold(0,|bits,(slot,l)|{
+            if mask&(1<<slot)!=0 && l.as_ref().is_some_and(|l|l.config.enabled && (power||!l.config.on_off_only)){bits|(1<<slot)}else{bits}
+        })
     }
 
     /// Call from a single owner task. The transport must queue commands without blocking.
@@ -175,6 +195,22 @@ impl Engine {
         let position = positions[usize::from((event.endpoint - 1) / 3)];
         let power = event.endpoint % 3 == 0;
         let mask = if power { position.power } else { position.dim };
+        let enabled=self.targets(event.source,event.endpoint);
+        if power && enabled.count_ones()>1 {
+            if event.kind!=6 || event.count!=1 ||
+                self.last_group_power[event.source].is_some_and(|n|event.number<=n) {return;}
+            self.last_group_power[event.source]=Some(event.number);
+            let fresh=|l:&Lamp|l.observed_at.is_some_and(|prior|dispatch_ms>=prior && dispatch_ms-prior<=self.max_age_ms);
+            if self.lamps.iter().enumerate().any(|(i,l)|enabled&(1<<i)!=0 && !l.as_ref().is_some_and(fresh)) {return;}
+            // Match the native service: any on means all off; all off means all on.
+            let on=!self.lamps.iter().enumerate().any(|(i,l)|enabled&(1<<i)!=0 && l.as_ref().is_some_and(|l|l.observed_on));
+            for (i,lamp) in self.lamps.iter_mut().enumerate() {
+                if enabled&(1<<i)!=0 {
+                    if let Some(cmd)=lamp.as_mut().and_then(|l|l.controller.request_power(on)){emit(i,cmd);}
+                }
+            }
+            return;
+        }
         for (slot, entry) in self.lamps.iter_mut().enumerate() {
             if mask & (1 << slot) == 0 {
                 continue;
@@ -338,7 +374,7 @@ mod tests {
         engine.event(event(3, 2, 2), |slot, cmd| commands.push((slot, cmd)));
         assert_eq!(
             commands,
-            [(0, Command::Power(false)), (1, Command::Power(true))]
+            [(0, Command::Power(true)), (1, Command::Power(true))]
         );
         commands.clear();
         engine.event(event(3, 3, 101), |slot, cmd| commands.push((slot, cmd)));
@@ -418,6 +454,25 @@ mod tests {
         assert!(engine.configure_wheel(0,[Position{dim:1,power:1};3]));
         engine.event(event(1,1,4),|slot,cmd|commands.push((slot,cmd)));
         assert_eq!(commands.len(),2);
+    }
+
+    #[test]
+    fn grouped_power_requires_all_fresh_and_uses_any_on_semantics() {
+        let mut engine=fixture();
+        engine.observe(0,true,120,ColorProfile::BrightnessOnly,10);
+        let mut commands=Vec::new();
+        engine.event(event(3,10,11),|i,c|commands.push((i,c)));
+        assert!(commands.is_empty());
+        engine.observe(1,false,0,ColorProfile::BrightnessOnly,12);
+        engine.event(event(3,11,13),|i,c|commands.push((i,c)));
+        assert_eq!(commands,[(0,Command::Power(false)),(1,Command::Power(false))]);
+        commands.clear();
+        engine.event(event(3,11,14),|i,c|commands.push((i,c)));
+        assert!(commands.is_empty());
+        engine.observe(0,false,120,ColorProfile::BrightnessOnly,15);
+        engine.observe(1,false,0,ColorProfile::BrightnessOnly,15);
+        engine.event(event(3,12,16),|i,c|commands.push((i,c)));
+        assert_eq!(commands,[(0,Command::Power(true)),(1,Command::Power(true))]);
     }
 
 }

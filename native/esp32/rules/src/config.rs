@@ -1,0 +1,198 @@
+//! Strict, credential-free topology. The flash format is the original JSON
+//! plus a separate monotonically increasing revision in the NVS record.
+use alloc::{string::String, vec::Vec};
+use core::net::Ipv6Addr;
+use serde::{Deserialize,Serialize};
+use crate::{ColorCurve, Engine, LampConfig, Position, MAX_LAMPS, MAX_WHEELS};
+
+pub const MAX_CONFIG_BYTES: usize = 8192;
+pub const MAX_MATTER_PEERS: usize = 12; // reserve session table capacity for CASE setup
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum Profile { White, Level, Outlet }
+impl Profile { pub fn wire(self)->u8 { match self {Self::White=>1,Self::Level=>2,Self::Outlet=>3} } }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatterPeer { pub node:u64, pub ip:Ipv6Addr, pub port:u16 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer { Zigbee([u8;8]), Matter(MatterPeer) }
+
+#[derive(Clone, Debug)]
+pub struct Lamp { pub id:String, pub peer:Peer, pub endpoint:u16, pub profile:Profile, pub enabled:bool }
+#[derive(Clone)]
+pub struct Wheel { pub id:String, pub peer:MatterPeer, pub positions:[Position;3] }
+pub struct Config { pub lamps:Vec<Lamp>, pub wheels:Vec<Wheel>, pub curve:ColorCurve }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+struct RawConfig { lamps:Vec<RawLamp>, wheels:Vec<RawWheel>, #[serde(default)] color_profile:RawCurve }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+struct RawLamp { id:String, peer:RawPeer, endpoint:u16, profile:Profile, #[serde(default="yes")] enabled:bool }
+fn yes()->bool {true}
+#[derive(Deserialize)]
+#[serde(tag="type",rename_all="lowercase",deny_unknown_fields)]
+enum RawPeer {
+    Zigbee { ieee:String },
+    Matter { node:String, address:String, #[serde(default="default_port")] port:u16 },
+}
+fn default_port()->u16 {5540}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+struct RawWheel { id:String, node:String,address:String,#[serde(default="default_port")]port:u16,positions:[RawPosition;3] }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPosition { #[serde(default)] dim:Vec<String>,#[serde(default)] power:Vec<String> }
+
+#[derive(Deserialize,Serialize)]
+#[serde(default,deny_unknown_fields,rename_all="camelCase")]
+struct RawCurve { warm_kelvin:Option<u16>,bright_kelvin:u16,gamma:f64,rgb_split:f64,rgb:[[u8;3];3] }
+impl Default for RawCurve {
+    fn default()->Self {Self {warm_kelvin:None,bright_kelvin:3000,gamma:1.2,rgb_split:0.4,
+        rgb:[[255,104,18],[255,152,57],[255,180,119]]}}
+}
+
+fn valid_id(id:&str)->bool {
+    !id.is_empty() && id.len()<=40 && id.as_bytes()[0].is_ascii_lowercase() &&
+    id.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')
+}
+fn matter(node:&str,ip:&str,port:u16)->Result<MatterPeer,&'static str>{
+    if node.is_empty() || !node.bytes().all(|b|b.is_ascii_digit()) {return Err("invalid Matter node");}
+    let node:u64=node.parse().map_err(|_|"invalid Matter node")?;
+    let ip:Ipv6Addr=ip.parse().map_err(|_|"invalid IPv6 address")?;
+    if node==0 || node>0xffffffefffffffff || port==0 || ip.is_unspecified() ||
+        ip.is_multicast() || ip.is_loopback() || ip.to_ipv4_mapped().is_some() {return Err("invalid Matter peer");}
+    Ok(MatterPeer{node,ip,port})
+}
+fn ieee(s:&str)->Result<[u8;8],&'static str>{
+    if s.len()!=16 || !s.is_ascii(){return Err("invalid IEEE address");}
+    let mut result=[0;8];
+    // Human-readable IEEE is MSB-first; ESP Zigbee SDK uses LSB-first bytes.
+    for i in 0..8 {result[7-i]=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|"invalid IEEE address")?;}
+    if result==[0;8] || result==[255;8] {return Err("invalid IEEE address");}
+    Ok(result)
+}
+impl Config {
+    pub fn parse(bytes:&[u8])->Result<Self,&'static str>{
+        if bytes.is_empty() || bytes.len()>MAX_CONFIG_BYTES {return Err("configuration size");}
+        let raw:RawConfig=serde_json::from_slice(bytes).map_err(|_|"invalid topology JSON")?;
+        if raw.lamps.len()>MAX_LAMPS || raw.wheels.len()>MAX_WHEELS {return Err("too many lamp or wheel slots");}
+        let c=raw.color_profile;
+        if c.warm_kelvin==Some(0) {return Err("invalid colorProfile");}
+        let curve=ColorCurve::new(c.warm_kelvin.unwrap_or(0),c.bright_kelvin,c.gamma,c.rgb_split,c.rgb)
+            .ok_or("invalid colorProfile")?;
+        let mut lamps:Vec<Lamp>=Vec::new();
+        let mut peers:Vec<MatterPeer>=Vec::new();
+        let mut add_peer=|peer:MatterPeer|->Result<(),&'static str>{
+            if let Some(other)=peers.iter().find(|p|p.node==peer.node) {
+                if *other!=peer {return Err("conflicting Matter addresses for one node");}
+            } else {
+                if peers.len()>=MAX_MATTER_PEERS {return Err("Matter session capacity");}
+                peers.push(peer);
+            }
+            Ok(())
+        };
+        for raw in raw.lamps {
+            if !valid_id(&raw.id) || lamps.iter().any(|l|l.id==raw.id) {return Err("invalid or duplicate lamp id");}
+            let peer=match raw.peer {
+                RawPeer::Zigbee{ieee:address}=>Peer::Zigbee(ieee(&address)?),
+                RawPeer::Matter{node,address,port}=>{let p=matter(&node,&address,port)?;add_peer(p)?;Peer::Matter(p)}
+            };
+            if raw.endpoint==0 || raw.endpoint==65535 || (matches!(peer,Peer::Zigbee(_)) && raw.endpoint>240) ||
+                lamps.iter().any(|l|l.peer==peer && l.endpoint==raw.endpoint) {return Err("invalid or duplicate lamp endpoint");}
+            lamps.push(Lamp{id:raw.id,peer,endpoint:raw.endpoint,profile:raw.profile,enabled:raw.enabled});
+        }
+        let mut wheels:Vec<Wheel>=Vec::new();
+        for raw in raw.wheels {
+            if !valid_id(&raw.id) || lamps.iter().any(|l|l.id==raw.id) ||
+                wheels.iter().any(|w|w.id==raw.id) {return Err("invalid or duplicate wheel id");}
+            let peer=matter(&raw.node,&raw.address,raw.port)?;
+            if wheels.iter().any(|w|w.peer.node==peer.node) ||
+               lamps.iter().any(|l|matches!(l.peer,Peer::Matter(p) if p.node==peer.node)) {return Err("duplicate wheel or lamp node");}
+            add_peer(peer)?;
+            let mask=|ids:Vec<String>,dim:bool|->Result<u16,&'static str>{
+                let mut result=0;
+                for id in ids {
+                    let i=lamps.iter().position(|l|l.id==id).ok_or("unknown lamp target")?;
+                    if dim && lamps[i].profile==Profile::Outlet {return Err("outlet cannot dim");}
+                    if result & (1<<i)!=0 {return Err("duplicate target");}
+                    result|=1<<i;
+                }
+                Ok(result)
+            };
+            let mut positions=[Position::default();3];
+            for (i,p) in raw.positions.into_iter().enumerate(){positions[i]=Position{dim:mask(p.dim,true)?,power:mask(p.power,false)?};}
+            wheels.push(Wheel{id:raw.id,peer,positions});
+        }
+        Ok(Self{lamps,wheels,curve})
+    }
+    pub fn engine(&self,max_age:u64)->Engine {
+        let mut engine=Engine::new(max_age);
+        engine.set_curve(self.curve);
+        for (i,lamp) in self.lamps.iter().enumerate() {
+            assert!(engine.configure_lamp(i,LampConfig{enabled:lamp.enabled,on_off_only:lamp.profile==Profile::Outlet}));
+        }
+        for (i,wheel) in self.wheels.iter().enumerate(){assert!(engine.configure_wheel(i,wheel.positions));}
+        engine
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_validate(bytes:*const u8,len:usize)->bool{
+    if bytes.is_null() || len>MAX_CONFIG_BYTES {return false;}
+    Config::parse(unsafe{core::slice::from_raw_parts(bytes,len)}).is_ok()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_summary(bytes:*const u8,len:usize,lamps:*mut u8,wheels:*mut u8)->bool {
+    if bytes.is_null()||lamps.is_null()||wheels.is_null()||len>MAX_CONFIG_BYTES{return false;}
+    let Ok(config)=Config::parse(unsafe{core::slice::from_raw_parts(bytes,len)}) else{return false;};
+    unsafe{*lamps=config.lamps.len() as u8;*wheels=config.wheels.len() as u8;};
+    true
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_color_changed(old:*const u8,old_len:usize,new:*const u8,new_len:usize)->bool{
+    if new.is_null()||new_len>MAX_CONFIG_BYTES{return true;}
+    let Ok(new)=Config::parse(unsafe{core::slice::from_raw_parts(new,new_len)})else{return true;};
+    let old_curve=if old.is_null()||old_len==0||old_len>MAX_CONFIG_BYTES{ColorCurve::default()}
+        else{Config::parse(unsafe{core::slice::from_raw_parts(old,old_len)}).map(|c|c.curve).unwrap_or_default()};
+    old_curve!=new.curve
+}
+/// Effective factory/custom values for plan inspection (null warmKelvin means
+/// each lamp's warmest supported temperature).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_effective_color(bytes:*const u8,len:usize,out:*mut u8,cap:usize)->usize{
+    if bytes.is_null()||out.is_null()||len>MAX_CONFIG_BYTES{return 0;}
+    let data=unsafe{core::slice::from_raw_parts(bytes,len)};
+    if Config::parse(data).is_err(){return 0;}
+    let Ok(raw)=serde_json::from_slice::<RawConfig>(data)else{return 0;};
+    let Ok(json)=serde_json::to_vec(&raw.color_profile)else{return 0;};
+    if json.len()>cap{return 0;}
+    unsafe{core::ptr::copy_nonoverlapping(json.as_ptr(),out,json.len());}
+    json.len()
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    const SAMPLE:&[u8]=include_bytes!("../../examples/topology.example.json");
+    #[test]fn example_valid(){let c=Config::parse(SAMPLE).unwrap();assert_eq!(c.lamps.len(),3);assert_eq!(c.wheels.len(),2);assert_eq!(c.wheels[0].positions[0].power,7);assert_eq!(c.lamps[0].peer,Peer::Zigbee([8,7,6,5,4,3,2,1]));}
+    #[test]fn effective_color_defaults_and_reset(){
+        let text=core::str::from_utf8(SAMPLE).unwrap();
+        let custom=text.replacen("\"lamps\"","\"colorProfile\":{\"gamma\":2.0},\"lamps\"",1);
+        let mut out=[0u8;512];
+        let n=unsafe{lh_config_effective_color(SAMPLE.as_ptr(),SAMPLE.len(),out.as_mut_ptr(),out.len())};
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("\"gamma\":1.2"));
+        assert!(unsafe{lh_config_color_changed(SAMPLE.as_ptr(),SAMPLE.len(),custom.as_ptr(),custom.len())});
+        assert!(unsafe{lh_config_color_changed(custom.as_ptr(),custom.len(),SAMPLE.as_ptr(),SAMPLE.len())});
+    }
+    #[test]fn rejects_invalid_topology(){
+        let text=core::str::from_utf8(SAMPLE).unwrap();
+        for bad in [
+            text.replace("0102030405060708","0000000000000000"),
+            text.replace("\"outlet\"","\"white\"").replace("\"switch-outlet\"","\"reading-lamp\""),
+            text.replace("\"reading-lamp\", \"accent-lamp\"","\"unknown\""),
+            text.replace("fd00::10","ff02::1"),
+            text.replace("\"node\": \"101\"","\"node\": \"0\""),
+            text.replace("\"dim\": [\"reading-lamp\", \"accent-lamp\"]","\"dim\": [\"switch-outlet\"]"),
+            text.replacen("\"lamps\"","\"password\": \"synthetic\", \"lamps\"",1),
+        ] {assert!(Config::parse(bad.as_bytes()).is_err(),"{bad}");}
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "lamps": [
+    {"id": "reading-lamp", "peer": {"type": "zigbee", "ieee": "0102030405060708"}, "endpoint": 1, "profile": "white"},
+    {"id": "accent-lamp", "peer": {"type": "matter", "node": "101", "address": "fd00::10"}, "endpoint": 1, "profile": "white"},
+    {"id": "switch-outlet", "peer": {"type": "zigbee", "ieee": "1112131415161718"}, "endpoint": 1, "profile": "outlet"}
+  ],
+  "wheels": [
+    {"id": "wheel-one", "node": "201", "address": "fd00::20", "positions": [
+      {"dim": ["reading-lamp", "accent-lamp"], "power": ["reading-lamp", "accent-lamp", "switch-outlet"]},
+      {"dim": ["accent-lamp"], "power": ["accent-lamp"]},
+      {}
+    ]},
+    {"id": "wheel-two", "node": "202", "address": "fd00::21", "positions": [
+      {"dim": ["reading-lamp"], "power": ["reading-lamp"]},
+      {"power": ["switch-outlet"]},
+      {}
+    ]}
+  ]
+}

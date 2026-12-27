@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include "esp_console.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -12,7 +13,7 @@
 #include "freertos/task.h"
 
 static esp_netif_t *station;
-static bool started;
+static atomic_bool started, associated;
 
 void lh_wipe(void *ptr, size_t len) {
     volatile unsigned char *p = ptr;
@@ -46,15 +47,22 @@ bool lh_hidden_input(const char *prompt, char *out, size_t capacity) {
 }
 
 static void connected(void *arg, esp_event_base_t base, int32_t event, void *data) {
-    (void)arg; (void)base; (void)event; (void)data;
-    esp_netif_create_ip6_linklocal(station);
+    (void)arg; (void)base; (void)data;
+    if (event==WIFI_EVENT_STA_CONNECTED) {
+        esp_netif_create_ip6_linklocal(station);
+        atomic_store(&associated,true);
+    } else if (event==WIFI_EVENT_STA_DISCONNECTED || event==WIFI_EVENT_STA_STOP) {
+        atomic_store(&associated,false);
+    }
 }
 
 bool lh_wifi_ready(void) {
     esp_ip6_addr_t address;
-    return started && esp_netif_is_netif_up(station) &&
+    return started && associated && esp_netif_is_netif_up(station) &&
            esp_netif_get_ip6_linklocal(station, &address) == ESP_OK;
 }
+
+void lh_wifi_reconnect(void) { if (started && !lh_wifi_ready()) (void)esp_wifi_connect(); }
 
 unsigned lh_wifi_scope(void) {
     return station ? esp_netif_get_netif_impl_index(station) : 0;
@@ -97,7 +105,7 @@ static int wifi_start(int argc, char **argv) {
         wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
         init.nvs_enable = 0;
         ESP_ERROR_CHECK(esp_wifi_init(&init));
-        ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, connected, NULL));
+        ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, connected, NULL));
     }
     if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
         esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
@@ -123,10 +131,10 @@ static int wifi_stop(int argc, char **argv) {
     if (argc != 1 || !started || lh_matter_route_busy()) return 1;
     esp_wifi_disconnect();
     if (esp_wifi_stop() != ESP_OK) return 1;
-    started = false;
+    started = false;associated=false;
     // Deinitialize the station to release its RAM-only configuration.
     if (esp_wifi_deinit() != ESP_OK) return 1;
-    ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, connected));
+    ESP_ERROR_CHECK(esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, connected));
     esp_netif_destroy_default_wifi(station);
     station = NULL;
     return 0;
