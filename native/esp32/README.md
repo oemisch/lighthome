@@ -8,9 +8,10 @@ with a spare factory-new test lamp.
 
 ## Architecture
 
-- **Board:** Waveshare ESP32-C5 Wi-Fi 6 kit. Firmware assumes at least 16 MiB
-  flash. Check the fitted module's marking before flashing and measure PSRAM
-  on first boot. The N16R4 variant has 4 MiB PSRAM.
+- **Board:** Waveshare ESP32-C5-WIFI6-KIT-N32R8-U (SKU 34455), with 32 MiB flash,
+  8 MiB PSRAM and an external dual-band antenna. The bench images currently use
+  a 16 MiB flash layout, which fits within this board's flash. Confirm the
+  fitted module before flashing and measure PSRAM on first boot.
 - **Platform:** ESP-IDF 5.5.x and its ESP Zigbee SDK 1.6 APIs. Use the vendor
   network stack, commissioning and persistent Zigbee storage, not a bespoke
   encryption implementation. Rust is built as a `no_std` RISC-V static library;
@@ -1008,8 +1009,8 @@ Historical checkpoints below (sizes/test counts are not current):
 
 Reference documentation:
 
-- [Waveshare C5 kit](https://www.waveshare.com/product/esp32-c5-wifi6-kit-n16r4.htm)
-- [Waveshare N16R4 flash and PSRAM specifications](https://www.youtube.com/watch?v=7o0C0Hxesls)
+- [Waveshare C5 kit variants](https://docs.waveshare.com/ESP32-C5-WIFI6-KIT)
+- [BerryBase N32R8-U board specifications](https://www.berrybase.de/detail/01a0f32c797a7352b47667c2fc9150e5)
 - [ESP32-C5 radio coexistence](https://docs.espressif.com/projects/esp-idf/en/latest/esp32c5/api-guides/coexist.html)
 - [ESP Zigbee SDK 1.x on C5](https://docs.espressif.com/projects/esp-zigbee-sdk/en/release-v1.0/esp32c5/developing.html)
 - [Zigbee SDK release notes](https://github.com/espressif/esp-zigbee-sdk/blob/main/RELEASE_NOTES.md)

@@ -13,10 +13,11 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
 
 ## 1. Flash and identify the board
 
-- [ ] Verify the actual ESP32-C5 module, flash capacity (build assumes 16 MiB),
-  fitted PSRAM variant (4 MiB for N16R4), USB data cable and serial device. Use the
-  SDK's read-only board/flash identification before flashing. Disconnect
-  unrelated USB serial boards.
+- [ ] Confirm the Waveshare ESP32-C5-WIFI6-KIT-N32R8-U (SKU 34455) and fit its
+  external dual-band antenna before radio tests. With a USB data cable on
+  the native USB port, identify the serial device and check for 32 MiB flash
+  using the SDK's read-only board/flash identification. Disconnect unrelated
+  USB serial boards. The firmware console uses native USB Serial/JTAG.
 - [ ] Build at the repository root with `native/esp32/build-local.sh`.
   Verify the firmware binary, ELF and partition table in
   `native/esp32/build/firmware/`. The build runs `verify-flash-plan.py` to
@@ -36,10 +37,12 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
 
   This writes the current partition table and firmware to the ESP only.
   Do not use `erase_flash`; do not run it against an existing controller.
-- [ ] Confirm `rules_self_test=0`, `status` reports the correct PSRAM, and
+- [ ] Confirm `rules_self_test=0`, `status` reports 8 MiB of PSRAM, and
   `boot-status` shows no armed record. `matter-status` should show stopped;
   `zigbee-status` should report `zigbee_started=0 network_ready=0`.
   Fresh boards must not create a network or open joining on boot.
+  ESP-IDF may warn that the physical flash is larger than the image header
+  and continue using the bench image's configured 16 MiB capacity.
 - [ ] Note initial internal free heap and largest contiguous block, total/free
   PSRAM, and firmware version. Observe for unexpected boot loops or watchdogs.
 
