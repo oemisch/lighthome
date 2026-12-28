@@ -23,3 +23,5 @@ known_hosts*
 /native/esp32/sdkconfig.old
 /native/esp32/rules/target/
 /native/esp32/matter-probe/target/
+/ios/.build/
+/ios/LightHome.xcodeproj/**/xcuserdata/

@@ -1,0 +1,386 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		451AC1B6DCB4326701FD2386 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 84309171AA3DABAB5EF54145 /* Assets.xcassets */; };
+		76DD8CE9F982777A4F8B12F0 /* MobileSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E209E89DF70171C705C8F0B /* MobileSession.swift */; };
+		8C1E4E4F4AF27E51A1A08408 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F9029C75E10BBF5FFBB5612 /* Connection.swift */; };
+		CF429206B1814C88A50A3432 /* MatterPairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF429206B1814C88A50A3433 /* MatterPairingView.swift */; };
+		CF429206B1814C88A50A3430 /* AddDeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF429206B1814C88A50A3431 /* AddDeviceView.swift */; };
+		9C1414E8724D3715255451A9 /* DeviceAndColorViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A54B779500008BC14522FD1 /* DeviceAndColorViews.swift */; };
+		A222462789967E593562295A /* HomeOverview.swift in Sources */ = {isa = PBXBuildFile; fileRef = D88DAC764ABF6049C1DA2131 /* HomeOverview.swift */; };
+		CA38179393F31F65E4917688 /* IOSSSHClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4B2A05BBDE42C7C382675C8 /* IOSSSHClient.swift */; };
+		DC69ACD8F0D7430686365D0B /* LightHomeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */; };
+		ECB241558E97EB99141D2DA5 /* Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DB911738FC4EA7045CADBF3 /* Configuration.swift */; };
+		FFC83D4EA0B56F173ADF862A /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 6E82C15E39FDB63E9AB28956 /* Citadel */; };
+		2FDC55CE0000000000000000 /* ESPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000100 /* ESPClient.swift */; };
+		2FDC55CE0000000000000001 /* ESPPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000101 /* ESPPairing.swift */; };
+		2FDC55CE0000000000000002 /* ESPConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000102 /* ESPConnectionView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		CF429206B1814C88A50A3433 /* MatterPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MatterPairingView.swift; sourceTree = "<group>"; };
+		CF429206B1814C88A50A3431 /* AddDeviceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddDeviceView.swift; sourceTree = "<group>"; };
+		2A54B779500008BC14522FD1 /* DeviceAndColorViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAndColorViews.swift; sourceTree = "<group>"; };
+		3E209E89DF70171C705C8F0B /* MobileSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileSession.swift; sourceTree = "<group>"; };
+		83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LightHomeApp.swift; sourceTree = "<group>"; };
+		84309171AA3DABAB5EF54145 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		8DB911738FC4EA7045CADBF3 /* Configuration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Configuration.swift; sourceTree = "<group>"; };
+		9F9029C75E10BBF5FFBB5612 /* Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connection.swift; sourceTree = "<group>"; };
+		A4B2A05BBDE42C7C382675C8 /* IOSSSHClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSSHClient.swift; sourceTree = "<group>"; };
+		BFF5616A39506820D3D82CB2 /* LightHome.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = LightHome.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D88DAC764ABF6049C1DA2131 /* HomeOverview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverview.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000100 /* ESPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPClient.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000101 /* ESPPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPPairing.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000102 /* ESPConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPConnectionView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F007E1FEB6F9CDBBA5119D71 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FFC83D4EA0B56F173ADF862A /* Citadel in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		09B3B156932D2F8BFDB8CCBC /* LightHome */ = {
+			isa = PBXGroup;
+			children = (
+				8DB911738FC4EA7045CADBF3 /* Configuration.swift */,
+				CF429206B1814C88A50A3433 /* MatterPairingView.swift */,
+				CF429206B1814C88A50A3431 /* AddDeviceView.swift */,
+				2A54B779500008BC14522FD1 /* DeviceAndColorViews.swift */,
+			);
+			name = LightHome;
+			path = ../macos/Sources/LightHome;
+			sourceTree = "<group>";
+		};
+		4E4C670160810B90003BC41E = {
+			isa = PBXGroup;
+			children = (
+				84309171AA3DABAB5EF54145 /* Assets.xcassets */,
+				09B3B156932D2F8BFDB8CCBC /* LightHome */,
+				53DA514B20AD5288326007AC /* Sources */,
+				AB2BF80C167592DD334E464A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		53DA514B20AD5288326007AC /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				9F9029C75E10BBF5FFBB5612 /* Connection.swift */,
+				D88DAC764ABF6049C1DA2131 /* HomeOverview.swift */,
+				A4B2A05BBDE42C7C382675C8 /* IOSSSHClient.swift */,
+				83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */,
+				2FDC55CE0000000000000100 /* ESPClient.swift */,
+				2FDC55CE0000000000000101 /* ESPPairing.swift */,
+				2FDC55CE0000000000000102 /* ESPConnectionView.swift */,
+				3E209E89DF70171C705C8F0B /* MobileSession.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AB2BF80C167592DD334E464A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BFF5616A39506820D3D82CB2 /* LightHome.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0DE9A8DA466A9786B9710179 /* LightHome */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 079EEF1C64474E053A3DAF1F /* Build configuration list for PBXNativeTarget "LightHome" */;
+			buildPhases = (
+				C06111622FFF8333FD2A815C /* Sources */,
+				BD3381518A2C0BC5165FA63C /* Resources */,
+				F007E1FEB6F9CDBBA5119D71 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LightHome;
+			packageProductDependencies = (
+				6E82C15E39FDB63E9AB28956 /* Citadel */,
+			);
+			productName = LightHome;
+			productReference = BFF5616A39506820D3D82CB2 /* LightHome.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A8842A43E39E79588D0BBCA2 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = C04FA915AAD80B8269F7D827 /* Build configuration list for PBXProject "LightHome" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 4E4C670160810B90003BC41E;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				1871D7275ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "Citadel" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AB2BF80C167592DD334E464A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				0DE9A8DA466A9786B9710179 /* LightHome */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		BD3381518A2C0BC5165FA63C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				451AC1B6DCB4326701FD2386 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C06111622FFF8333FD2A815C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				ECB241558E97EB99141D2DA5 /* Configuration.swift in Sources */,
+				8C1E4E4F4AF27E51A1A08408 /* Connection.swift in Sources */,
+				CF429206B1814C88A50A3432 /* MatterPairingView.swift in Sources */,
+				CF429206B1814C88A50A3430 /* AddDeviceView.swift in Sources */,
+				9C1414E8724D3715255451A9 /* DeviceAndColorViews.swift in Sources */,
+				A222462789967E593562295A /* HomeOverview.swift in Sources */,
+				CA38179393F31F65E4917688 /* IOSSSHClient.swift in Sources */,
+				DC69ACD8F0D7430686365D0B /* LightHomeApp.swift in Sources */,
+				2FDC55CE0000000000000000 /* ESPClient.swift in Sources */,
+				2FDC55CE0000000000000001 /* ESPPairing.swift in Sources */,
+				2FDC55CE0000000000000002 /* ESPConnectionView.swift in Sources */,
+				76DD8CE9F982777A4F8B12F0 /* MobileSession.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1ACC46C3F4E2A62AEBF02DE8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.lighthome.ios;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		2738AB3E6A4C9EDD92723AED /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		4D96011F9C02B9B8E529D198 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		6398296F3A467BF8F9641653 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.lighthome.ios;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		079EEF1C64474E053A3DAF1F /* Build configuration list for PBXNativeTarget "LightHome" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6398296F3A467BF8F9641653 /* Debug */,
+				1ACC46C3F4E2A62AEBF02DE8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C04FA915AAD80B8269F7D827 /* Build configuration list for PBXProject "LightHome" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4D96011F9C02B9B8E529D198 /* Debug */,
+				2738AB3E6A4C9EDD92723AED /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		1871D7275ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "Citadel" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/orlandos-nl/Citadel.git";
+			requirement = {
+				kind = exactVersion;
+				version = 0.12.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		6E82C15E39FDB63E9AB28956 /* Citadel */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1871D7275ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "Citadel" */;
+			productName = Citadel;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A8842A43E39E79588D0BBCA2 /* Project object */;
+}
