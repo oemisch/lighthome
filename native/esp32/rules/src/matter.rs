@@ -3,6 +3,8 @@
 use alloc::{boxed::Box, collections::VecDeque};
 #[path="managed.rs"]
 mod managed;
+#[path="discovery.rs"]
+mod discovery;
 use core::num::NonZeroU8;
 use core::{cell::{Cell,RefCell}, convert::Infallible, future::Future, net::{Ipv6Addr, SocketAddr, SocketAddrV6}, task::{Context, Poll, Waker}};
 use embassy_time::{Duration, Timer};
@@ -11,9 +13,10 @@ use embassy_time_queue_utils::Queue;
 use rand_core::{TryCryptoRng, TryRng};
 use rs_matter::{
     Matter, attest::DeviceAttestation, basic_info::BasicInfoConfig,
-    crypto::{CanonAeadKeyRef, CanonPkcPublicKeyRef, CanonPkcSecretKeyRef, Crypto, default_crypto},
+    crypto::{CanonAeadKeyRef, CanonPkcPublicKeyRef, CanonPkcSecretKeyRef, Crypto, CryptoSensitive, PublicKey as _, SigningSecretKey as _, default_crypto},
+    cert::{CertRef,MAX_CERT_ASN1_LEN},
     dm::clusters::app::{on_off::OnOffClient as _, level_control::{self,LevelControlClient as _}, color_control::{self,ColorControlClient as _}},
-    tlv::Nullable,
+    tlv::{Nullable,TLVElement},
     error::{Error, ErrorCode}, pairing::{BasicCommData, Spake2pVerifierPassword},
     sc::case::CaseInitiator,
     transport::{exchange::Exchange, network::{Address, NetworkReceive, NetworkSend, NoNetwork}, session::SessionMode},
@@ -158,6 +161,48 @@ pub extern "C" fn lh_matter_net_test(fd: i32, port: u16) -> i32 {
     }
 }
 
+fn validate_local_identity<C:Crypto>(matter:&Matter<'_>,crypto:&C,r:&Request,root:&[u8],noc:&[u8],icac:&[u8])->Result<(),Error>{
+    let leaf=CertRef::new(TLVElement::new(noc));
+    let root=CertRef::new(TLVElement::new(root));
+    if leaf.get_node_id()?!=r.local_node{return Err(ErrorCode::InvalidData.into());}
+    let private=crypto.secret_key(CanonPkcSecretKeyRef::new(&r.key))?;
+    let public=private.pub_key()?;
+    let mut canonical=CryptoSensitive::<65>::new();
+    public.write_canon(&mut canonical)?;
+    if canonical.access().as_slice()!=leaf.pubkey()?{return Err(ErrorCode::InvalidData.into());}
+    // Use the library's own certificate verifier and last-known UTC policy.
+    let now=matter.with_state(|s|s.rtc.utc_time());
+    let mut buf=[0;MAX_CERT_ASN1_LEN];
+    let verifier=leaf.verify_chain_start(crypto,now);
+    if icac.is_empty(){verifier.add_cert(&root,&mut buf)?.finalise(&mut buf)}
+    else {
+        let intermediate=CertRef::new(TLVElement::new(icac));
+        if let Ok(id)=intermediate.get_fabric_id(){if leaf.get_fabric_id()?!=id{
+            return Err(ErrorCode::InvalidData.into());
+        }}
+        verifier.add_cert(&intermediate,&mut buf)?.add_cert(&root,&mut buf)?.finalise(&mut buf)
+    }
+}
+/// Validate the same library fabric import used by the runtime, without
+/// opening a network socket or commissioning devices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_matter_validate_identity_impl(request:*const Request)->bool {
+    let Some(r)=(unsafe{request.as_ref()}) else{return false;};
+    let (Some(root),Some(noc),Some(icac))=(r.root.get(..r.root_len as usize),r.noc.get(..r.noc_len as usize),r.icac.get(..r.icac_len as usize))else{return false;};
+    if root.is_empty()||noc.is_empty()||r.local_node==0||r.local_node>0xffffffefffffffff||r.vendor==0{return false;}
+    let secret=CanonPkcSecretKeyRef::new(&r.key);
+    let crypto=default_crypto(EspRng,secret);
+    let details=BasicInfoConfig::new();
+    let mut storage=Box::<Matter>::new_uninit();
+    storage.init_with(Matter::init(&details,BasicCommData{
+        password:Spake2pVerifierPassword::new(),discriminator:0,
+    }.into(),&ControllerOnly,0));
+    let storage=unsafe{storage.assume_init()};
+    if validate_local_identity(&storage,&crypto,r,root,noc,icac).is_err(){return false;}
+    storage.with_state(|state|state.fabrics.add(&crypto,secret,root,noc,icac,Some(CanonAeadKeyRef::new(&r.ipk)),r.vendor,r.local_node)
+        .is_ok_and(|f| f.node_id()==r.local_node))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 {
     let Some(r) = (unsafe { request.as_ref() }) else { return -1 };
@@ -172,6 +217,7 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     }.into(),&ControllerOnly,0));
     let storage=unsafe { storage.assume_init() };
     let matter=&*storage;
+    if r.action==9 && validate_local_identity(matter,&crypto,r,root,noc,icac).is_err(){return -2;}
     let index=match matter.with_state(|state| {
         let f=state.fabrics.add(&crypto,secret,root,noc,icac,Some(CanonAeadKeyRef::new(&r.ipk)),r.vendor,r.local_node)?;
         if f.node_id()!=r.local_node { return Err(ErrorCode::InvalidData.into()); }

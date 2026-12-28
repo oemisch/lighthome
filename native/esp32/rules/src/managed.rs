@@ -70,9 +70,15 @@ async fn connection<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,peer:
         Timer::after_millis(50).await;
     }
     let _guard=Connecting{nodes:connecting,node:peer.node};
-    match select(connect_peer(matter,crypto,index,peer.node,addr(peer,scope)),Timer::after_secs(8)).await {
-        Either::First(Ok(id))=>Some(id),_=>None,
+    let resolved=super::discovery::resolve(matter,index,peer.node).await;
+    let candidates=crate::discovery_policy::candidates(resolved,(!peer.ip.is_unspecified()).then(||addr(peer,scope)),scope);
+    for address in candidates {
+        if !unsafe{lh_wifi_ready()}{break;}
+        match select(connect_peer(matter,crypto,index,peer.node,address),Timer::after_secs(8)).await {
+            Either::First(Ok(id))=>return Some(id),_=>forget(matter,index,peer.node),
+        }
     }
+    None
 }
 async fn lamp_read<C:Crypto>(matter:&Matter<'_>,crypto:&C,session:u32,lamp:&Lamp)->Option<Reading>{
     match select(read_lamp(matter,crypto,session,lamp.endpoint,lamp.profile.wire()),Timer::after_secs(5)).await{
@@ -282,6 +288,7 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
     for (i,wheel) in config.wheels.iter().enumerate(){
         tasks.push(Box::pin(wheel_lane(matter,crypto,index,wheel.peer,r.scope,&states[i],&connecting)));
     }
+    tasks.push(Box::pin(super::discovery::run(matter,crypto)));
     tasks.push(Box::pin(receive(matter,crypto,index,&config,&states,&queue)));
     tasks.push(Box::pin(dispatch_loop(&config,&states,&lanes,&queue)));
     tasks.push(Box::pin(async{

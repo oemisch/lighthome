@@ -75,6 +75,20 @@ done:
     return result;
 }
 
+bool lh_matter_prompt_identity(lh_matter_request_t *r) {
+    int n;
+    puts("Use ONLY a separately commissioned lab fabric. Never import the running Pi's identity.");
+    if (prompt_hex("Lab controller private key (hex)",r->key,32,32)<0 ||
+        prompt_hex("Lab fabric IPK (hex)",r->ipk,16,16)<0) return false;
+    if ((n=prompt_hex("Lab RCAC (Matter TLV hex)",r->root,LH_CERT_MAX,1))<0) return false;
+    r->root_len=n;
+    if ((n=prompt_hex("Lab controller NOC (Matter TLV hex)",r->noc,LH_CERT_MAX,1))<0) return false;
+    r->noc_len=n;
+    if ((n=prompt_hex("Lab ICAC (Matter TLV hex or empty)",r->icac,LH_CERT_MAX,0))<0) return false;
+    r->icac_len=n;
+    return true;
+}
+
 static bool decimal(const char *s, uint64_t max, uint64_t *out) {
     if (!*s) return false;
     for (const char *p=s; *p; ++p) if (*p<'0' || *p>'9') return false;
@@ -91,11 +105,21 @@ bool lh_matter_route_continue(void) { return !atomic_load(&stop_requested) && lh
 bool lh_matter_route_stopping(void) { return atomic_load(&stop_requested); }
 void lh_matter_route_ready(void) { puts("Matter route ready"); }
 
-static atomic_uint ready_lamps, ready_wheels;
+static atomic_uint ready_lamps, ready_wheels, managed_stack_remaining;
+static int64_t last_stack_measure;
+static atomic_bool mdns_joined;
+static atomic_int mdns_error;
 void lh_matter_managed_health(uint16_t lamps,uint8_t wheels) {
     atomic_store(&ready_lamps,lamps);atomic_store(&ready_wheels,wheels);
+    int64_t now=esp_timer_get_time();
+    if (!last_stack_measure || now-last_stack_measure>=5000000LL) {
+        last_stack_measure=now;
+        atomic_store(&managed_stack_remaining,uxTaskGetStackHighWaterMark(NULL));
+    }
 }
 void lh_matter_managed_started(uint8_t lamps,uint8_t wheels) {
+    last_stack_measure=0;
+    atomic_store(&managed_stack_remaining,0);
     printf("Matter controller started lamps=%u wheels=%u (connecting)\n",lamps,wheels);
 }
 static int open_udp(void) {
@@ -105,6 +129,42 @@ static int open_udp(void) {
     if (bind(fd,(struct sockaddr *)&addr,sizeof(addr))<0) {close(fd);return -1;}
     return fd;
 }
+// Use a single IPv6 mDNS multicast socket on the station interface; the
+// rs-matter built-in resolver owns DNS parsing, matching, retries and ranking.
+int lh_mdns_open(unsigned scope) {
+    atomic_store(&mdns_joined,false);
+    if (!scope||scope>255){atomic_store(&mdns_error,EINVAL);return -1;}
+    int fd=socket(AF_INET6,SOCK_DGRAM,IPPROTO_UDP);
+    if(fd<0){atomic_store(&mdns_error,errno);return -1;}
+    int yes=1;uint8_t hops=255,interface=(uint8_t)scope;
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(5353)};
+    struct ipv6_mreq group={.ipv6mr_interface=scope};
+    if(inet_pton(AF_INET6,"ff02::fb",&group.ipv6mr_multiaddr)!=1 ||
+       setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes))<0 ||
+       setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes))<0 ||
+       bind(fd,(struct sockaddr*)&addr,sizeof(addr))<0 ||
+       setsockopt(fd,IPPROTO_IPV6,IPV6_MULTICAST_IF,&interface,sizeof(interface))<0 ||
+       setsockopt(fd,IPPROTO_IPV6,IPV6_MULTICAST_HOPS,&hops,sizeof(hops))<0 ||
+       setsockopt(fd,IPPROTO_IPV6,IPV6_JOIN_GROUP,&group,sizeof(group))<0){atomic_store(&mdns_error,errno);close(fd);return -1;}
+    atomic_store(&mdns_error,0);atomic_store(&mdns_joined,true);
+    return fd;
+}
+void lh_mdns_close(int fd){atomic_store(&mdns_joined,false);if(fd>=0)close(fd);}
+
+extern bool lh_matter_validate_identity_impl(const lh_matter_request_t *r);
+typedef struct {const lh_matter_request_t *request;SemaphoreHandle_t done;bool valid;} validation_t;
+static void validate_task(void *ptr){
+    validation_t *v=ptr;v->valid=lh_matter_validate_identity_impl(v->request);
+    xSemaphoreGive(v->done);vTaskDelete(NULL);
+}
+bool lh_matter_validate_identity(const lh_matter_request_t *r) {
+    validation_t v={.request=r,.done=xSemaphoreCreateBinary()};
+    if(!v.done)return false;
+    bool started=xTaskCreate(validate_task,"fabric-check",64*1024,&v,5,NULL)==pdPASS;
+    if(started)xSemaphoreTake(v.done,portMAX_DELAY);
+    vSemaphoreDelete(v.done);
+    return started&&v.valid;
+}
 typedef struct {
     lh_matter_request_t request;
     SemaphoreHandle_t done;
@@ -112,16 +172,20 @@ typedef struct {
 } job_t;
 static void run_task(void *arg) {
     job_t *job=arg;
-    job->result=lh_matter_run(&job->request,job->fd);
+    if (job->request.action==9 && job->fd<0) {
+        job->result=-10; // enter the same retry path even if the AP is down
+    } else job->result=lh_matter_run(&job->request,job->fd);
     if (job->request.action==9) {
         unsigned delay=1;
         while (job->result==-10 && !atomic_load(&stop_requested)) {
             lh_matter_managed_health(0,0);
             if (job->fd>=0) close(job->fd);
             job->fd=-1;
+            bool was_ready=lh_wifi_ready();
+            if (!was_ready) lh_wifi_reconnect();
             for (unsigned i=0;i<delay && !atomic_load(&stop_requested);i++) {
-                if (!lh_wifi_ready()) lh_wifi_reconnect();
                 vTaskDelay(pdMS_TO_TICKS(1000));
+                if (!was_ready && lh_wifi_ready()) break;
             }
             if (atomic_load(&stop_requested)) {job->result=4;break;}
             if (delay<30) delay=delay>15?30:delay*2;
@@ -129,8 +193,11 @@ static void run_task(void *arg) {
             job->fd=open_udp();
             if (job->fd<0) continue;
             job->request.scope=lh_wifi_scope();
+            int64_t began=esp_timer_get_time();
             job->result=lh_matter_run(&job->request,job->fd);
+            if (esp_timer_get_time()-began>30000000LL) delay=1;
         }
+        if (atomic_load(&stop_requested)) job->result=4;
     }
     printf("Matter task stack remaining=%u bytes\n", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     if (job->request.action>=8) {
@@ -146,6 +213,18 @@ static void run_task(void *arg) {
     vTaskDelete(NULL);
 }
 
+bool lh_matter_start_saved(const lh_matter_request_t *request) {
+    if (!request || request->action!=9 || atomic_exchange(&routing,true)) return false;
+    job_t *job=calloc(1,sizeof(*job));
+    if (!job) {atomic_store(&routing,false);return false;}
+    job->request=*request;job->fd=-1;
+    atomic_store(&stop_requested,false);atomic_store(&route_result,0);
+    if (xTaskCreate(run_task,"matter-route",64*1024,job,5,NULL)!=pdPASS) {
+        lh_wipe(job,sizeof(*job));free(job);atomic_store(&routing,false);return false;
+    }
+    return true;
+}
+
 static int run(int argc, char **argv) {
     bool managed=argc>0 && !strcmp(argv[0],"matter-run");
     if ((managed && argc!=4) || (!managed && argc != 8 && argc != 14) || !lh_wifi_ready() || lh_matter_route_busy()) {
@@ -157,7 +236,7 @@ static int run(int argc, char **argv) {
     if (!job) return 1;
     lh_matter_request_t *r=&job->request;
     uint64_t number;
-    int result=1,n;
+    int result=1;
     job->fd=-1;
     if (managed) {
         if (!decimal(argv[1],UINT64_MAX,&r->target_node) ||
@@ -212,15 +291,7 @@ static int run(int argc, char **argv) {
     } else if (argc!=8 || !r->endpoint) goto done;
     }
     r->scope=lh_wifi_scope();
-    puts("Use ONLY a separately commissioned lab fabric. Never import the running Pi's identity.");
-    if (prompt_hex("Lab controller private key (hex)",r->key,32,32)<0 ||
-        prompt_hex("Lab fabric IPK (hex)",r->ipk,16,16)<0) goto done;
-    if ((n=prompt_hex("Lab RCAC (Matter TLV hex)",r->root,LH_CERT_MAX,1))<0) goto done;
-    r->root_len=n;
-    if ((n=prompt_hex("Lab controller NOC (Matter TLV hex)",r->noc,LH_CERT_MAX,1))<0) goto done;
-    r->noc_len=n;
-    if ((n=prompt_hex("Lab ICAC (Matter TLV hex or empty)",r->icac,LH_CERT_MAX,0))<0) goto done;
-    r->icac_len=n;
+    if (!lh_matter_prompt_identity(r)) goto done;
     if (!lh_wifi_ready()) goto done;
     job->fd=open_udp();
     if (job->fd<0) goto done;
@@ -284,6 +355,7 @@ static int route_status(int argc,char **argv) {
            lh_matter_route_busy(),atomic_load(&stop_requested),atomic_load(&route_result));
     printf("Managed fresh lamp mask=0x%04x subscribed wheel mask=0x%02x\n",
            atomic_load(&ready_lamps),atomic_load(&ready_wheels));
+    printf("mDNS socket_joined=%d last_error=%d managed_stack_remaining=%u\n",atomic_load(&mdns_joined),atomic_load(&mdns_error),atomic_load(&managed_stack_remaining));
     return 0;
 }
 void lh_matter_register_console(void) {

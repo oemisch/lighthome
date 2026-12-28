@@ -23,6 +23,7 @@
 #define TAG "lh-zigbee"
 static atomic_bool started;
 static atomic_bool ready;
+static bool resume_only;
 
 static void finish_network(void)
 {
@@ -52,6 +53,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
         if (esp_zb_bdb_is_factory_new()) {
+            if (resume_only) {ESP_LOGW(TAG,"No saved Zigbee network; automatic formation disabled");break;}
             ESP_ERROR_CHECK(esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_FORMATION));
         } else {
             finish_network();
@@ -123,9 +125,10 @@ static void zigbee_task(void *arg)
     vTaskDelete(NULL);
 }
 
-esp_err_t lh_zigbee_start(void)
+static esp_err_t zigbee_start(bool resume)
 {
     if (atomic_exchange(&started, true)) return ESP_ERR_INVALID_STATE;
+    resume_only=resume;
     esp_zb_platform_config_t platform = {
         .radio_config = {.radio_mode = ZB_RADIO_MODE_NATIVE},
         .host_config = {.host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE},
@@ -141,6 +144,9 @@ esp_err_t lh_zigbee_start(void)
     }
     return ESP_OK;
 }
+
+esp_err_t lh_zigbee_start(void) {return zigbee_start(false);}
+esp_err_t lh_zigbee_resume(void) {return zigbee_start(true);}
 
 static int start_command(int argc, char **argv)
 {

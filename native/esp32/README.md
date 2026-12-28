@@ -13,7 +13,8 @@ with a spare factory-new test lamp.
 - **Platform:** ESP-IDF 5.5.x and its ESP Zigbee SDK 1.6 APIs. Use the vendor
   network stack, commissioning and persistent Zigbee storage, not a bespoke
   encryption implementation. Rust is built as a `no_std` RISC-V static library;
-  its allocations use the ESP-IDF heap and its float math uses C libm.
+  its allocations use the ESP-IDF heap (large Rust allocations prefer PSRAM,
+  with internal fallback) and its float math uses C libm.
 - **Rules:** the same `badlicht::Controller` as Linux, including adaptive white,
   RGB, wheel accumulation, and duplicate handling. A bounded dispatcher
   supports 16 lamp and 8 wheel slots, split dim/power groups, disabled targets,
@@ -37,7 +38,8 @@ with a spare factory-new test lamp.
   yet supported with production attestation; a computer prepares the separate
   lab fabric. The existing external Thread border router supplies the IPv6
   route to Thread lamps/remotes. Native Thread and Zigbee on this one radio is
-  not assumed. Wi-Fi and the Matter controller start only on explicit request.
+  not assumed. Fresh boards start only on explicit request; an authenticated
+  opt-in vault can resume the saved topology after power loss.
 
 ```text
                   ESP32-C5
@@ -100,6 +102,8 @@ Run the host tests independently of ESP-IDF:
 
 ```sh
 native/esp32/test-host.sh
+native/esp32/test-vault-host.sh # OpenSSL development headers required
+cargo test --locked --manifest-path native/esp32/rules/Cargo.toml --features discovery-tests
 cargo test --locked
 cargo build --locked
 BADLICHT_BINARY="$PWD/target/debug/badlicht" npm test
@@ -116,6 +120,9 @@ build separately compiles and links against the actual installed RISC-V SDK.
 
 ## First board session (only after the build passes)
 
+Use the [first-board acceptance checklist](FIRST_BOARD.md) for staged verification
+and migration go/no-go criteria.
+
 Confirm this is the newly purchased C5, not another connected device. The
 following command flashes the ESP itself; never use `erase_flash` to update it.
 
@@ -124,10 +131,12 @@ cd native/esp32
 idf.py -B build/firmware -p /dev/cu.usbmodemXXXX flash monitor
 ```
 
-The default build starts a USB serial console; it does not start the radio.
+A fresh or unarmed board starts a USB serial console without starting the radio.
 Expected boot result is `rules_self_test=0`. Use:
 
-1. `status` — report free internal heap, largest block, PSRAM size and free PSRAM.
+1. `status` — report free internal heap, largest block, PSRAM size and free PSRAM
+   plus minimum-free heap watermarks. Managed `matter-status` reports its last
+   measured task-stack high-water mark.
 2. `rules-test` — repeat the synthetic on-device rule test.
 3. `zigbee-start` — explicitly create/resume the independent lab network.
 4. Wait for the coordinator-ready message. `zigbee-join` opens a 60-second
@@ -172,7 +181,7 @@ your Mac with its unchanged library defaults, then stop that controller
 before handing its **new lab identity** to the board. No simultaneous use of
 the same fabric identity, and never use the live Pi's fabric. The lab copy
 exists only in ESP RAM for one request; repeated requests re-import it.
-The board does not log the setup code, private key or IPK, or write them to NVS.
+Bench commands do not log the setup code, private key or IPK, or write them to NVS. The optional boot vault below stores only authenticated ciphertext.
 
 1. With the new C5 on USB, start `wifi-start` at its console. SSID and WPA2/WPA3
    password are entered in hidden prompts (disable terminal local echo).
@@ -338,8 +347,8 @@ distinct Matter nodes, **software limits, not verified radio/heap capacity**.
 A lamp has a unique ID, transport-specific stable identity, endpoint and
 `white`, `level` or `outlet` profile; `enabled: false` disables a target.
 Zigbee IEEE IDs are 16 hex digits in human-readable MSB-first order. Matter
-node IDs are decimal strings, with explicit IPv6 addresses and optional port
-(default 5540). Each wheel has exactly three positions with independent
+node IDs are decimal strings. The IPv6 `address` is optional (a fallback
+if DNS-SD fails); optional `port` (default 5540) applies to that hint. Each wheel has exactly three positions with independent
 `dim` and `power` target lists. Empty lists are ignored; outlets cannot dim.
 Group power is all-off if any enabled member is on, otherwise all-on, and
 requires fresh observations of every member. White lamps use the shared
@@ -356,8 +365,15 @@ dim-to-warm curve; optional top-level `colorProfile` overrides the factory curve
    python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",",":")))' < /path/to/private-topology.json
    ```
 
-3. Run `config-plan` on the board and supply that single line at its hidden
-   prompt (paste slowly or send in chunks; no secrets). Review the base
+   Or close the serial monitor and use the plan-only transfer helper (it
+   verifies the board echoed the exact compact candidate, and never applies):
+
+   ```sh
+   python native/esp32/topology-transfer.py /dev/cu.usbmodemXXXX /path/to/private-topology.json
+   ```
+
+3. If not using the helper, run `config-plan` on the board and supply that
+   single line at its hidden prompt (paste slowly or send in chunks; no secrets). Review the base
    revision, changed flag, device counts, `diff.colorProfile`, effective color values and full
    candidate. `config-cancel` discards it. If changed, run
    `config-apply EXPECTED_REVISION` with the displayed base; a stale plan is
@@ -389,7 +405,8 @@ dim-to-warm curve; optional top-level `colorProfile` overrides the factory curve
    power, then verify fresh reads and new inputs work without replaying old
    commands. Disable/re-enable Wi-Fi at the test AP and check subscription
    recovery. Reboot and confirm `config-show` retained its revision and JSON;
-   re-enter Wi-Fi/fabric credentials before starting again.
+   re-enter Wi-Fi/fabric credentials before starting again, unless the opt-in
+   boot vault below is armed.
 
 The managed mode independently retries CASE, subscriptions and fresh reads
 with bounded exponential retry delays (1–30 s), requests Wi-Fi reconnection
@@ -397,13 +414,95 @@ and resolves Zigbee IEEE IDs to their current short addresses. Reports from
 old subscriptions, old/overflowed input and unconfirmed writes are discarded.
 Groups use confirmed state; cross-protocol writes are not atomic and partial
 delivery is possible if a peer fails during fan-out. A failure is not blindly
-retried as a lamp command. Matter addresses are explicit: if a Thread device
-gets a new operational IPv6 address, update the topology. Automatic mDNS
-rediscovery, on-board commissioning/attestation, secure persistent Wi-Fi and
-fabric credentials, unattended post-reboot startup, and running without an
+retried as a lamp command. The controller now queries rs-matter's built-in
+operational mDNS resolver for the authenticated fabric's compressed ID and the
+configured node ID on each new CASE connection. It tries ranked discovered
+IPv6 addresses, then the optional configured hint. A discovery answer alone
+never authenticates a device; CASE still validates the expected node and
+fabric with the library's original cryptographic defaults. The single IPv6
+mDNS socket is rejoined after Wi-Fi disconnect; `matter-status` reports its
+join status and last socket error. A discovery-only topology can omit every
+Matter `address`. Physical Thread border-router DNS-SD proxy behavior is not
+yet verified.
+
+## Opt-in encrypted boot recovery (after the baseline hardware tests)
+
+The new `lh_vault` NVS partition (64 KiB at 0x650000) is separate from the
+topology and existing Zigbee SDK partitions. No existing offset moved.
+The ESP stores a versioned **AES-256-GCM authenticated ciphertext** of the
+already-connected RAM-only Wi-Fi credentials, isolated lab fabric identity
+and authorized topology revision. The key is derived with the C5's hardware
+HMAC-SHA256 peripheral from a dedicated HMAC_UP eFuse root with a
+LightHome-specific domain separator. Nonces use ESP hardware random while
+Wi-Fi is active. The active Wi-Fi configuration remains RAM-only and the
+firmware does not log/export credentials. The plan retains only ciphertext;
+plaintext is wiped after use. The normal Matter library validates the
+imported certificate chain and verifies the private key corresponds to the
+NOC using its existing verification and UTC policy.
+
+**A fresh board has no vault key.** `boot-status` reports availability,
+protected HMAC key, flash encryption, secure boot, record state and whether
+the record matches the current topology revision. No firmware code burns
+eFuses, selects factory reset, enables secure boot or flash encryption.
+Provisioning an eFuse is irreversible; inspect the received board, do the
+normal lab hardware tests first, and separately approve/review the one-time
+dedicated-key provisioning procedure before enabling credential persistence.
+Exactly one already-programmed read- and write-protected HMAC_UP key is
+required; missing or ambiguous keys fail closed. There is no plaintext fallback.
+
+This protects the vault against raw flash disclosure/tampering, but not against
+arbitrary firmware execution on an unlocked board or physical flash rollback.
+Zigbee keys are still handled by the vendor SDK in its existing storage.
+For a production physical-access threat model, secure boot, flash encryption,
+debug restrictions, external-RAM protection and Zigbee-storage compatibility must be verified before
+real household migration. Core dumps are disabled in this build. Normal board
+tests do not require permanently changing any security fuse.
+
+After the protected key exists, and Wi-Fi is connected, run `vault-self-test`
+for a synthetic hardware crypto smoke test (no persistent writes).
+
+1. Boot the isolated test network, connect the board using `wifi-start`,
+   stop the managed controller (`matter-stop`, then wait for stopped status).
+   Review `config-show`; the topology revision must be the one you tested.
+2. Run `boot-plan REVISION LOCAL_NODE VENDOR_ID` and provide the lab fabric
+   through hidden prompts (the already-connected lab Wi-Fi configuration is
+   captured, not re-entered). Alternatively, pipe the isolated lab identity
+   directly to the board using the helper, with the Mac lab controller stopped:
+
+   ```sh
+   node native/export-fabric.mjs "$LAB/badlicht-fabric" | \
+     python native/esp32/lab-transfer.py --offline-lab-fabric \
+       /dev/cu.usbmodemXXXX fd00::20 living-room-wheel 1 boot-plan
+   ```
+
+   The address and role select a lab peer in the export; the numeric field
+   is the current topology revision. The helper does not print credentials.
+3. Review the revision, Zigbee resume flag, and validation status; then run
+   `boot-apply REVISION` separately. The plan expires after five minutes
+   and can be canceled via `boot-cancel`. `boot-status` should report
+   `record=1 armed=1`. Applying does not restart the service.
+4. Power-cycle the board. It should start Wi-Fi, resume an existing Zigbee
+   network without forming or opening joining, reconnect to operational
+   Matter nodes, rebuild fresh baselines, and resubscribe to remotes. If
+   the AP is still down, the detached controller retries until it returns
+   or `matter-stop` is requested. No old wheel input is replayed.
+5. Test another power cycle with the AP off, restore it, then test each remote.
+   Reboot a test lamp at a different IPv6 address with no address hint in
+   the configured topology; it should rediscover the same authenticated node.
+   Measure `status`, `matter-status`, and `zigbee-watch-status` before
+   and after reconnection; compare peak RAM/latency under load.
+6. Changing topology via config-plan/apply deliberately disarms the previous
+   boot revision. To retain the same encrypted identity, stop the controller,
+   start Wi-Fi if required, run `boot-rebind-plan NEW_REVISION` then
+   `boot-apply NEW_REVISION`. Use a new boot-plan to change Wi-Fi/fabric
+   credentials. `boot-disable` removes the encrypted record without altering
+   the active controller, topology or Zigbee pairing state (not physical
+   flash sanitization). Reboot after disabling to verify inert startup.
+
+On-board Matter commissioning with production attestation, a final production
+security profile, authenticated network administration and running without an
 external Thread border router remain work items. Do not copy the live Pi's
-fabric identity or burn security eFuses for this experiment. No physical
-result is claimed by the host simulation.
+fabric identity. Physical tests are required before migrating any real lamps.
 
 ## Milestones / go-no-go
 
@@ -415,7 +514,9 @@ result is claimed by the host simulation.
 | New lab Zigbee network and OnOff read/write | SDK adapter compiled; hardware tests pending |
 | Zigbee stable identity, level/white polling, writes, Rust dispatch | 16 managed slots compiled; bench and managed mock tests passed; physical pending |
 | Wi-Fi, IPv6, CASE reads/writes and white-rule commands | Cross-built and linked; temporary lab fabric and explicit IPv6; hardware pending |
-| On-board commissioning, protected fabric persistence, mDNS | Pending; lab commissioning uses existing Mac controller |
+| Operational Matter DNS-SD | Built-in resolver linked; host packet/identity and address policy tests pass; hardware pending |
+| Device-key-protected boot vault and recovery | Cross-built; host authenticated envelope/revision/offline boot tests pass; hardware key provisioning and reboot pending |
+| On-board commissioning and production security profile | Pending; lab commissioning uses existing Mac controller |
 | Matter wheel subscriptions with urgent events | Shared parser + multi-peer resubscription linked; physical reconnect pending |
 | BILRESA → Zigbee and Matter position routing | Managed multi-remote/group dispatch linked; rule and mock tests passed; physical pending |
 | Revision-checked topology config and NVS | Linked; parser tested; reboot/power-loss testing pending |
@@ -467,10 +568,14 @@ passes physical tests. Keep the Pi and gateway available for rollback.
 - Native Linux service test build on this Mac is blocked by missing
   pkg-config/libcoap development dependencies; embedded shared wheel code
   compiled and linked on C5, but this is not a native-service test pass.
-- Managed topology: ten Rust tests passing, 100 Rust/C ABI self-tests, Zigbee
+- Managed topology: ten Rust tests passing at that checkpoint, 100 Rust/C ABI self-tests, Zigbee
   mock including slot 10, guarded write and mismatched readback, and four
   Python lab-transfer tests. Full firmware linked for C5; runtime heap,
   multi-peer CASE, reboot/NVS and recovery still require hardware testing.
+- Boot/discovery milestone: 13 embedded Rust tests with discovery-tests feature,
+  including synthetic DNS-SD answers, and independent AES-GCM vault host test
+  with mocked eFuse/NVS/radios. Actual ESP hardware HMAC, Mbed TLS, persistence
+  and AP/Thread outage recovery require the board.
 - Physical results: none. No board, Pi, gateway or pairings were changed.
 
 Reference documentation:

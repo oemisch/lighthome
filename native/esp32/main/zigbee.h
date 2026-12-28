@@ -1,6 +1,7 @@
 #pragma once
 #include "esp_err.h"
 esp_err_t lh_zigbee_start(void);
+esp_err_t lh_zigbee_resume(void);
 void lh_zigbee_register_console(void);
 
 #include <stdbool.h>

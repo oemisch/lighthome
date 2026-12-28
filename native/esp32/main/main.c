@@ -10,6 +10,7 @@
 #include "wifi.h"
 #include "matter.h"
 #include "config.h"
+#include "vault.h"
 
 #include "rules.h"
 
@@ -18,6 +19,13 @@
 void *lh_alloc(size_t size, size_t align)
 {
     if (align < sizeof(void *)) align = sizeof(void *);
+    // Large Rust state/futures have no DMA or ISR requirements. Prefer the
+    // board's 8 MiB PSRAM, leaving contiguous internal RAM for radio drivers
+    // and the Matter FreeRTOS stack. Retain the checked internal fallback.
+    if (size >= 256) {
+        void *external=heap_caps_aligned_alloc(align,size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(external)return external;
+    }
     return heap_caps_aligned_alloc(align, size, MALLOC_CAP_8BIT);
 }
 
@@ -28,10 +36,12 @@ static int status(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    printf("internal_free=%zu internal_largest=%zu psram_total=%zu psram_free=%zu\n",
+    printf("internal_free=%zu internal_largest=%zu psram_total=%zu psram_free=%zu internal_min_free=%zu psram_min_free=%zu\n",
            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-           esp_psram_get_size(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+           esp_psram_get_size(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+           heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+           heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
     return 0;
 }
 
@@ -69,7 +79,9 @@ void app_main(void)
     lh_wifi_register_console();
     lh_matter_register_console();
     lh_config_register_console();
+    lh_vault_register_console();
+    lh_vault_autostart();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
-    // Radio never starts or opens a join window automatically.
-    ESP_LOGI("lighthome", "Bench firmware ready; use zigbee-start to create/resume a lab network");
+    // An authenticated, revision-matched boot record can start radios; joining stays closed.
+    ESP_LOGI("lighthome", "Firmware ready; boot-status and matter-status show recovery state");
 }

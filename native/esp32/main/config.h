@@ -10,3 +10,4 @@ bool lh_config_validate(const uint8_t *data,size_t len);
 bool lh_config_summary(const uint8_t *data,size_t len,uint8_t *lamps,uint8_t *wheels);
 bool lh_config_color_changed(const uint8_t *old,size_t old_len,const uint8_t *next,size_t next_len);
 size_t lh_config_effective_color(const uint8_t *data,size_t len,uint8_t *out,size_t cap);
+bool lh_config_boot_valid(const uint8_t *data,size_t len,uint64_t local,bool *zigbee);

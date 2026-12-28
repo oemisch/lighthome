@@ -76,6 +76,19 @@ def route_target(raw, wheel_peer, zigbee_mask, role, address, port, endpoint, po
     return f" {unicast(address)} {port} {target} {endpoint} {position} {profile}"
 
 
+def command_for(action, address, port, peer, endpoint, node, vendor, target=""):
+    """Build public console arguments only; boot-plan/matter-run use a revision."""
+    if action in ("managed", "boot-plan"):
+        command = "matter-run" if action == "managed" else "boot-plan"
+        return f"{command} {endpoint} {node} {vendor}\r"
+    return f"matter-power {address} {port} {peer} {endpoint} {action} {node} {vendor}{target}\r"
+
+
+def matching_boot_plan(line, revision):
+    match = re.fullmatch(r"boot plan revision=(\d+) zigbee_resume=[01] credentials=validated; apply explicitly to arm next boot \(no restart\)", line)
+    return bool(match and int(match.group(1)) == revision)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline-lab-fabric", action="store_true", required=True,
@@ -84,7 +97,7 @@ def main():
     parser.add_argument("ipv6")
     parser.add_argument("role")
     parser.add_argument("endpoint", type=int)
-    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "up", "down", "toggle", "route", "managed"))
+    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "up", "down", "toggle", "route", "managed", "boot-plan"))
     parser.add_argument("--port", type=int, default=5540)
     parser.add_argument("--target-role")
     parser.add_argument("--target-ipv6")
@@ -95,8 +108,8 @@ def main():
     args = parser.parse_args()
     address = unicast(args.ipv6)
     detached = args.action in ("route", "managed")
-    if ((args.action not in ("route","managed") and not 1 <= args.endpoint <= 65535)
-            or (args.action == "managed" and not 1 <= args.endpoint < 2**64)
+    if ((args.action not in ("route","managed","boot-plan") and not 1 <= args.endpoint <= 65535)
+            or (args.action in ("managed","boot-plan") and not 1 <= args.endpoint < 2**64)
             or not 1 <= args.port <= 65535 or sys.stdin.isatty()):
         parser.error("use an IPv6 unicast address (no %scope), valid endpoint/port, and a pipe")
     raw = sys.stdin.buffer.read(64 * 1024 + 1)
@@ -119,8 +132,7 @@ def main():
         port.reset_input_buffer()
         port.write(b"\r")
         wait_for(port, b"lighthome> ")
-        command = (f"matter-run {args.endpoint} {node} {vendor}\r" if args.action == "managed" else
-                   f"matter-power {address} {args.port} {peer} {args.endpoint} {args.action} {node} {vendor}{target}\r")
+        command = command_for(args.action,address,args.port,peer,args.endpoint,node,vendor,target)
         port.write(command.encode("ascii"))
         prompts_done=False
         try:
@@ -154,6 +166,9 @@ def main():
                     continue
                 line = pending.decode("ascii", errors="ignore").strip()
                 pending.clear()
+                if args.action=="boot-plan" and matching_boot_plan(line,args.endpoint):
+                    print(line,flush=True)
+                    success=True
                 if args.action=="managed" and re.fullmatch(r"Matter controller started lamps=\d+ wheels=\d+ \(connecting\)",line):
                     print(line,flush=True)
                     return 0

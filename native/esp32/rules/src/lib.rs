@@ -5,6 +5,8 @@
 extern crate alloc;
 mod ffi;
 pub mod config;
+#[cfg(any(test,feature="matter-firmware"))]
+mod discovery_policy;
 #[cfg(feature = "matter-firmware")]
 mod matter;
 #[cfg(feature = "matter-firmware")]

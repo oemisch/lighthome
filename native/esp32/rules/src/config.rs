@@ -34,12 +34,12 @@ fn yes()->bool {true}
 #[serde(tag="type",rename_all="lowercase",deny_unknown_fields)]
 enum RawPeer {
     Zigbee { ieee:String },
-    Matter { node:String, address:String, #[serde(default="default_port")] port:u16 },
+    Matter { node:String, #[serde(default)] address:Option<String>, #[serde(default="default_port")] port:u16 },
 }
 fn default_port()->u16 {5540}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
-struct RawWheel { id:String, node:String,address:String,#[serde(default="default_port")]port:u16,positions:[RawPosition;3] }
+struct RawWheel { id:String, node:String,#[serde(default)]address:Option<String>,#[serde(default="default_port")]port:u16,positions:[RawPosition;3] }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPosition { #[serde(default)] dim:Vec<String>,#[serde(default)] power:Vec<String> }
@@ -56,11 +56,11 @@ fn valid_id(id:&str)->bool {
     !id.is_empty() && id.len()<=40 && id.as_bytes()[0].is_ascii_lowercase() &&
     id.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')
 }
-fn matter(node:&str,ip:&str,port:u16)->Result<MatterPeer,&'static str>{
+fn matter(node:&str,ip:Option<&str>,port:u16)->Result<MatterPeer,&'static str>{
     if node.is_empty() || !node.bytes().all(|b|b.is_ascii_digit()) {return Err("invalid Matter node");}
     let node:u64=node.parse().map_err(|_|"invalid Matter node")?;
-    let ip:Ipv6Addr=ip.parse().map_err(|_|"invalid IPv6 address")?;
-    if node==0 || node>0xffffffefffffffff || port==0 || ip.is_unspecified() ||
+    let ip:Ipv6Addr=match ip {Some(ip)=>{let p:Ipv6Addr=ip.parse().map_err(|_|"invalid IPv6 address")?;if p.is_unspecified(){return Err("invalid IPv6 address");}p},None=>Ipv6Addr::UNSPECIFIED};
+    if node==0 || node>0xffffffefffffffff || port==0 ||
         ip.is_multicast() || ip.is_loopback() || ip.to_ipv4_mapped().is_some() {return Err("invalid Matter peer");}
     Ok(MatterPeer{node,ip,port})
 }
@@ -96,7 +96,7 @@ impl Config {
             if !valid_id(&raw.id) || lamps.iter().any(|l|l.id==raw.id) {return Err("invalid or duplicate lamp id");}
             let peer=match raw.peer {
                 RawPeer::Zigbee{ieee:address}=>Peer::Zigbee(ieee(&address)?),
-                RawPeer::Matter{node,address,port}=>{let p=matter(&node,&address,port)?;add_peer(p)?;Peer::Matter(p)}
+                RawPeer::Matter{node,address,port}=>{let p=matter(&node,address.as_deref(),port)?;add_peer(p)?;Peer::Matter(p)}
             };
             if raw.endpoint==0 || raw.endpoint==65535 || (matches!(peer,Peer::Zigbee(_)) && raw.endpoint>240) ||
                 lamps.iter().any(|l|l.peer==peer && l.endpoint==raw.endpoint) {return Err("invalid or duplicate lamp endpoint");}
@@ -106,7 +106,7 @@ impl Config {
         for raw in raw.wheels {
             if !valid_id(&raw.id) || lamps.iter().any(|l|l.id==raw.id) ||
                 wheels.iter().any(|w|w.id==raw.id) {return Err("invalid or duplicate wheel id");}
-            let peer=matter(&raw.node,&raw.address,raw.port)?;
+            let peer=matter(&raw.node,raw.address.as_deref(),raw.port)?;
             if wheels.iter().any(|w|w.peer.node==peer.node) ||
                lamps.iter().any(|l|matches!(l.peer,Peer::Matter(p) if p.node==peer.node)) {return Err("duplicate wheel or lamp node");}
             add_peer(peer)?;
@@ -169,6 +169,15 @@ pub unsafe extern "C" fn lh_config_effective_color(bytes:*const u8,len:usize,out
     unsafe{core::ptr::copy_nonoverlapping(json.as_ptr(),out,json.len());}
     json.len()
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_boot_valid(data:*const u8,len:usize,local:u64,zigbee:*mut bool)->bool {
+    if data.is_null() || zigbee.is_null() || len>MAX_CONFIG_BYTES || local==0 {return false;}
+    let Ok(config)=Config::parse(unsafe{core::slice::from_raw_parts(data,len)}) else{return false;};
+    if config.wheels.is_empty() || !config.lamps.iter().any(|l|l.enabled) ||
+        config.wheels.iter().any(|w|w.peer.node==local) ||
+        config.lamps.iter().any(|l|matches!(l.peer,Peer::Matter(p) if p.node==local)){return false;}
+    unsafe{*zigbee=config.lamps.iter().any(|l|l.enabled && matches!(l.peer,Peer::Zigbee(_)));}true
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -182,6 +191,18 @@ mod tests{
         assert!(core::str::from_utf8(&out[..n]).unwrap().contains("\"gamma\":1.2"));
         assert!(unsafe{lh_config_color_changed(SAMPLE.as_ptr(),SAMPLE.len(),custom.as_ptr(),custom.len())});
         assert!(unsafe{lh_config_color_changed(custom.as_ptr(),custom.len(),SAMPLE.as_ptr(),SAMPLE.len())});
+    }
+    #[test]fn discovery_only_and_boot_gate(){
+        let text=core::str::from_utf8(SAMPLE).unwrap();
+        let no_hint=text.replace(", \"address\": \"fd00::10\"","").replace(", \"address\": \"fd00::20\"","").replace(", \"address\": \"fd00::21\"","");
+        let c=Config::parse(no_hint.as_bytes()).unwrap();
+        assert!(c.wheels.iter().all(|w|w.peer.ip.is_unspecified()));
+        assert!(matches!(c.lamps[1].peer,Peer::Matter(p) if p.ip.is_unspecified()));
+        let mut zigbee=false;
+        assert!(unsafe{lh_config_boot_valid(no_hint.as_ptr(),no_hint.len(),1,&mut zigbee)});
+        assert!(zigbee);
+        assert!(!unsafe{lh_config_boot_valid(no_hint.as_ptr(),no_hint.len(),201,&mut zigbee)});
+        assert!(Config::parse(text.replace("fd00::10","::").as_bytes()).is_err());
     }
     #[test]fn rejects_invalid_topology(){
         let text=core::str::from_utf8(SAMPLE).unwrap();

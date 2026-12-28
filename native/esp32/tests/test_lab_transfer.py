@@ -41,6 +41,14 @@ class LabTransfer(unittest.TestCase):
         with self.assertRaises(KeyError):
             module.parse_export(json.dumps(self.make_export()), "missing")
 
+    def test_boot_plan_public_command_and_exact_revision(self):
+        self.assertEqual(module.command_for("boot-plan","fd00::20",5540,456,7,123,65521),"boot-plan 7 123 65521\r")
+        self.assertEqual(module.command_for("managed","fd00::20",5540,456,7,123,65521),"matter-run 7 123 65521\r")
+        line="boot plan revision=7 zigbee_resume=1 credentials=validated; apply explicitly to arm next boot (no restart)"
+        self.assertTrue(module.matching_boot_plan(line,7))
+        self.assertFalse(module.matching_boot_plan(line,8))
+        self.assertFalse(module.matching_boot_plan(line+" unexpected",7))
+
     def test_route_target_mappings(self):
         export=self.make_export()
         export["peers"]["lamp"]="789"
