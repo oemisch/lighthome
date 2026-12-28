@@ -19,10 +19,11 @@
   <p>The ESP32-C5 firmware is ready for isolated board testing. It has experimental local
     commissioning for factory-new Wi-Fi and Thread Matter accessories in the BLE profile,
     pairing for IP-reachable Matter accessories, and direct Zigbee joining. The mobile app
-    scans QR codes and currently pairs through the Pi over SSH. ESP administration is
-    available through the board's USB console.</p>
+    scans QR codes and currently pairs through the Pi over SSH. The ESP has an experimental
+    mutual-TLS pairing and registration API and a bridge for trusted SSH hosts.
+    See the <a href="MOBILE_PAIRING.md">mobile pairing guide</a> for the contract.</p>
 
-  <h2>Proposed mobile handoff</h2>
+  <h2>Mobile handoff</h2>
   <pre aria-label="Proposed flow from QR scan through routing">
 Scan Matter QR on phone
   ↓
@@ -37,9 +38,9 @@ Review topology plan → apply against revision and digest → start routing</pr
     <li>Give the app a separate ESP backend with authenticated controller identity and
       administrator authorization. Report supported commissioning modes and whether the
       controller needs a maintenance window. The serial workflow requires routing to stop
-      before commissioning. The existing repo policy requires fresh codes to enter through
-      a hidden terminal prompt. Approve an equivalent protected app-to-board ingress before
-      enabling QR submission over the network. Keep setup payloads and network material
+      before commissioning. The ESP's administration listener requires explicit activation
+      and mutual TLS. The SSH bridge preserves the hidden terminal prompt. Keep setup
+      payloads and network material
       out of arguments, persistent request state, diagnostics and app telemetry.</li>
     <li>Expose an operation ID and structured stage, result and cancellation status. Retrying
       a lost response should return the existing operation. Treat uncertain completion as

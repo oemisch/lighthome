@@ -1,8 +1,9 @@
 //! Strict, credential-free topology. The flash format is the original JSON
 //! plus a separate monotonically increasing revision in the NVS record.
-use alloc::{string::String, vec::Vec};
+use alloc::{string::{String, ToString}, vec::Vec};
 use core::net::Ipv6Addr;
 use serde::{Deserialize,Serialize};
+use serde_json::{json, value::{RawValue, to_raw_value}};
 use crate::{ColorCurve, Engine, LampConfig, Position, MAX_LAMPS, MAX_WHEELS};
 
 pub const MAX_CONFIG_BYTES: usize = 8192;
@@ -45,6 +46,80 @@ struct RawWheel { id:String, node:String,#[serde(default)]address:Option<String>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPosition { #[serde(default)] dim:Vec<String>,#[serde(default)] power:Vec<String> }
+
+// Keep existing JSON entries, groups, and color values verbatim when appending one lamp.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistrationTopology<'a> {
+    #[serde(borrow)]
+    lamps: Vec<&'a RawValue>,
+    #[serde(borrow)]
+    wheels: &'a RawValue,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    color_profile: Option<&'a RawValue>,
+}
+
+fn append_matter_lamp(
+    current: &[u8], node: u64, endpoint: u16, profile: u8, id: &str,
+) -> Option<Vec<u8>> {
+    let profile = match profile {
+        1 => "white",
+        2 => "level",
+        3 => "outlet",
+        _ => return None,
+    };
+    if !valid_id(id) || node == 0 || node > 0xffffffefffffffff || endpoint == 0 || endpoint == u16::MAX {
+        return None;
+    }
+    let current = if current.is_empty() { br#"{"lamps":[],"wheels":[]}"# } else { current };
+    let config = Config::parse(current).ok()?;
+    if config.lamps.len() >= MAX_LAMPS {
+        return None;
+    }
+
+    let mut peer = json!({"type": "matter", "node": node.to_string()});
+    if let Some(existing) = config.lamps.iter().find_map(|lamp| match lamp.peer {
+        Peer::Matter(peer) if peer.node == node => Some(peer),
+        _ => None,
+    }) {
+        if !existing.ip.is_unspecified() {
+            peer["address"] = json!(existing.ip.to_string());
+        }
+        if existing.port != default_port() {
+            peer["port"] = json!(existing.port);
+        }
+    }
+    let lamp = to_raw_value(&json!({"id": id, "peer": peer, "endpoint": endpoint, "profile": profile})).ok()?;
+    let mut document = serde_json::from_slice::<RegistrationTopology>(current).ok()?;
+    document.lamps.push(&lamp);
+    let candidate = serde_json::to_vec(&document).ok()?;
+    Config::parse(&candidate).ok()?;
+    Some(candidate)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_append_matter_lamp(
+    old: *const u8, old_len: usize, node: u64, endpoint: u16, profile: u8,
+    id: *const u8, id_len: usize, out: *mut u8, cap: usize,
+) -> usize {
+    if old_len > MAX_CONFIG_BYTES || (old_len > 0 && old.is_null()) ||
+        id.is_null() || id_len == 0 || id_len > 40 || out.is_null()
+    {
+        return 0;
+    }
+    let old = if old_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(old, old_len) } };
+    let Ok(id) = core::str::from_utf8(unsafe { core::slice::from_raw_parts(id, id_len) }) else {
+        return 0;
+    };
+    let Some(candidate) = append_matter_lamp(old, node, endpoint, profile, id) else {
+        return 0;
+    };
+    if candidate.len() > cap {
+        return 0;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(candidate.as_ptr(), out, candidate.len()) };
+    candidate.len()
+}
 
 #[derive(Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields,rename_all="camelCase")]
@@ -207,6 +282,35 @@ pub unsafe extern "C" fn lh_config_owned_peers_valid(data:*const u8,len:usize,lo
 mod tests{
     use super::*;
     const SAMPLE:&[u8]=include_bytes!("../../examples/topology.example.json");
+    #[test]
+    fn registration_preserves_existing_topology() {
+        let source = br#"{"lamps":[{"id":"desk","peer":{"type":"matter","node":"42","address":"fd00::10","port":5580},"endpoint":1,"profile":"white","enabled":false}],"wheels":[{"id":"wheel","node":"89","positions":[{"dim":["desk"]},{},{}]}],"colorProfile":{ "gamma": 1.7000000000000001 }}"#;
+        let registered = append_matter_lamp(source, 42, 2, 2, "desk-secondary").unwrap();
+        let text = core::str::from_utf8(&registered).unwrap();
+        assert!(text.contains(r#""colorProfile":{ "gamma": 1.7000000000000001 }"#));
+        assert!(text.contains(r#""positions":[{"dim":["desk"]},{},{}]"#));
+        let config = Config::parse(&registered).unwrap();
+        assert_eq!(config.lamps.len(), 2);
+        assert!(!config.lamps[0].enabled);
+        assert_eq!(config.lamps[0].peer, config.lamps[1].peer);
+        assert_eq!(config.lamps[1].endpoint, 2);
+        assert_eq!(config.lamps[1].profile, Profile::Level);
+        assert_eq!(config.wheels[0].positions[0].dim, 1);
+        assert!(append_matter_lamp(source, 42, 1, 2, "duplicate-endpoint").is_none());
+        assert!(append_matter_lamp(source, 89, 1, 1, "wheel-conflict").is_none());
+        assert!(append_matter_lamp(source, 43, 1, 1, "desk").is_none());
+    }
+
+    #[test]
+    fn registration_can_create_a_first_lamp() {
+        let first = append_matter_lamp(&[], 3, 1, 3, "office-outlet").unwrap();
+        let config = Config::parse(&first).unwrap();
+        assert_eq!(config.lamps[0].profile, Profile::Outlet);
+        assert!(config.wheels.is_empty());
+        assert!(append_matter_lamp(&[], 3, 0, 3, "office-outlet").is_none());
+        assert!(append_matter_lamp(&[], 3, 1, 4, "office-outlet").is_none());
+        assert!(append_matter_lamp(&[], 3, 1, 3, "Bad Id").is_none());
+    }
     #[test]fn example_valid(){let c=Config::parse(SAMPLE).unwrap();assert_eq!(c.lamps.len(),3);assert_eq!(c.wheels.len(),2);assert_eq!(c.wheels[0].positions[0].power,7);assert_eq!(c.lamps[0].peer,Peer::Zigbee([8,7,6,5,4,3,2,1]));}
     #[test]fn effective_color_defaults_and_reset(){
         let text=core::str::from_utf8(SAMPLE).unwrap();

@@ -1,4 +1,4 @@
-set(lighthome_sources main.c zigbee.c zigbee_watch.c wifi.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c)
+set(lighthome_sources main.c zigbee.c zigbee_watch.c wifi.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c mobile_https.c mobile_api.c)
 set(lighthome_rust_features matter-firmware)
 if(CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE)
     list(APPEND lighthome_sources matter_ble.c)
@@ -6,7 +6,7 @@ if(CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE)
 endif()
 idf_component_register(SRCS ${lighthome_sources}
                        INCLUDE_DIRS "."
-                       REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip efuse mbedtls esp_http_client bootloader_support espressif__esp-zigbee-lib
+                       REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip efuse mbedtls esp_http_client esp_https_server bootloader_support espressif__esp-zigbee-lib
                        PRIV_REQUIRES bt)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)

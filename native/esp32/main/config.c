@@ -4,9 +4,11 @@
 #include "config.h"
 #include "wifi.h"
 #include "matter.h"
+#include "vault.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <inttypes.h>
 #include "esp_console.h"
@@ -24,6 +26,22 @@ static uint8_t *candidate;
 static size_t candidate_len;
 static uint64_t candidate_base;
 static int64_t staged_at;
+static uint64_t registration_node;
+static uint16_t registration_endpoint;
+static uint8_t registration_profile;
+static atomic_flag config_owner = ATOMIC_FLAG_INIT;
+
+size_t lh_config_append_matter_lamp(
+    const uint8_t *old, size_t old_len, uint64_t node, uint16_t endpoint,
+    uint8_t profile, const uint8_t *id, size_t id_len, uint8_t *out, size_t cap);
+
+static bool acquire_config(void) {
+    return !atomic_flag_test_and_set_explicit(&config_owner, memory_order_acquire);
+}
+
+static void release_config(void) {
+    atomic_flag_clear_explicit(&config_owner, memory_order_release);
+}
 
 static void put_revision(uint8_t *record,uint64_t revision) {
     memcpy(record,"LHC1",4);
@@ -66,6 +84,7 @@ static void discard(void) {
     // the staging buffer. Nothing is written before validated apply.
     if(candidate){lh_wipe(candidate,LH_CONFIG_MAX+1);free(candidate);}
     candidate=NULL;candidate_len=0;candidate_base=0;staged_at=0;
+    registration_node=0;registration_endpoint=0;registration_profile=0;
 }
 static int64_t plan_remaining_us(void){
     if(!candidate)return 0;
@@ -103,8 +122,9 @@ static int show(int argc,char **argv) {
     } else puts("Configuration storage unavailable or invalid; not erased.");
     free(current);return n<0;
 }
-static int plan(int argc,char **argv) {
+static int plan_locked(int argc,char **argv) {
     (void)argv;
+    if (registration_node && plan_live()) return 1;
     discard();
     if (argc!=1 || !available || lh_matter_route_busy()) return 1;
     uint8_t *current=malloc(LH_CONFIG_MAX);
@@ -134,24 +154,28 @@ static int plan(int argc,char **argv) {
 failed:
     free(current);discard();puts("Configuration rejected; existing revision unchanged.");return 1;
 }
-static int apply(int argc,char **argv) {
-    uint64_t expected;char digest[65];
-    if (argc!=3 || !available || !plan_live() || lh_matter_route_busy() ||
-        !parse_revision(argv[1],&expected) || expected!=candidate_base || expected==UINT64_MAX ||
-        !plan_digest(digest) || strcmp(argv[2],digest)!=0) {
-        discard();puts("Topology plan stale or unavailable; replan.");return 1;
-    }
+
+static int plan(int argc,char **argv) {
+    if (!acquire_config()) return 1;
+    int result=plan_locked(argc,argv);
+    release_config();
+    return result;
+}
+
+// The caller owns both the config guard and the routing maintenance lease.
+static lh_config_registration_result_t commit_candidate(uint64_t expected) {
     uint8_t *old=malloc(LH_CONFIG_MAX);
-    if (!old){discard();return 1;}
+    if (!old) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
     uint64_t actual;
     int n=lh_config_load(old,LH_CONFIG_MAX,&actual);
     free(old);
-    if (n<0 || actual!=expected || !plan_live() || !lh_config_validate(candidate,candidate_len)) {
-        discard();puts("Stale or invalid topology plan; replan.");return 1;
-    }
+    if (n<0) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    if (actual!=expected) return LH_CONFIG_REGISTRATION_STALE_REVISION;
+    if (!plan_live() || !lh_config_validate(candidate,candidate_len))
+        return LH_CONFIG_REGISTRATION_STALE_PLAN;
     size_t len=HEADER+candidate_len;
     uint8_t *record=malloc(len);
-    if (!record){discard();return 1;}
+    if (!record) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
     put_revision(record,expected+1);
     memcpy(record+HEADER,candidate,candidate_len);
     nvs_handle_t handle;
@@ -162,12 +186,43 @@ static int apply(int argc,char **argv) {
         nvs_close(handle);
     }
     free(record);
+    return err==ESP_OK ? LH_CONFIG_REGISTRATION_OK : LH_CONFIG_REGISTRATION_COMMIT_FAILED;
+}
+
+static bool matches_plan(uint64_t expected,const char *digest) {
+    char actual[65];
+    return available && plan_live() && expected==candidate_base && expected!=UINT64_MAX &&
+        digest && plan_digest(actual) && strcmp(digest,actual)==0;
+}
+
+static int apply_locked(int argc,char **argv) {
+    if (registration_node) return 1;
+    uint64_t expected;
+    if (argc!=3 || !parse_revision(argv[1],&expected) || !matches_plan(expected,argv[2]) ||
+        !lh_matter_maintenance_begin()) {
+        discard();puts("Topology plan stale or unavailable; replan.");return 1;
+    }
+    lh_config_registration_result_t result=commit_candidate(expected);
+    lh_matter_maintenance_end();
     discard();
-    if(err!=ESP_OK) {puts("Commit failed; inspect stored revision.");return 1;}
+    if (result==LH_CONFIG_REGISTRATION_COMMIT_FAILED) {
+        puts("Commit failed; inspect stored revision.");return 1;
+    }
+    if (result!=LH_CONFIG_REGISTRATION_OK) {
+        puts("Stale or invalid topology plan; replan.");return 1;
+    }
     printf("config applied revision=%" PRIu64 "; controller remains stopped\n",expected+1);
     return 0;
 }
-static int plan_status(int argc,char **argv){
+
+static int apply(int argc,char **argv) {
+    if (!acquire_config()) return 1;
+    int result=apply_locked(argc,argv);
+    release_config();
+    return result;
+}
+
+static int plan_status_locked(int argc,char **argv){
     (void)argv;if(argc!=1)return 1;
     if(!candidate){puts("config_plan=none");return 0;}
     int64_t remaining=plan_remaining_us();char digest[65];
@@ -176,7 +231,102 @@ static int plan_status(int argc,char **argv){
     return 0;
 }
 
-static int cancel(int argc,char **argv){(void)argv;if(argc!=1)return 1;discard();return 0;}
+static int plan_status(int argc,char **argv) {
+    if (!acquire_config()) return 1;
+    int result=plan_status_locked(argc,argv);
+    release_config();
+    return result;
+}
+
+static int cancel(int argc,char **argv) {
+    (void)argv;
+    if (argc!=1 || !acquire_config()) return 1;
+    discard();
+    release_config();
+    return 0;
+}
+
+static lh_config_registration_result_t registration_plan_locked(
+    uint64_t expected, uint64_t node, uint16_t endpoint, uint8_t profile,
+    const char *id, char digest[65]) {
+    if (!available) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    if (lh_matter_route_busy() || (candidate && !registration_node && plan_live()))
+        return LH_CONFIG_REGISTRATION_BUSY;
+    if (!node || !id || !digest || expected==UINT64_MAX)
+        return LH_CONFIG_REGISTRATION_INVALID;
+    size_t id_len=strnlen(id,41);
+    if (!id_len || id_len>40) return LH_CONFIG_REGISTRATION_INVALID;
+    if (!lh_vault_peer_confirmed(node)) return LH_CONFIG_REGISTRATION_NOT_CONFIRMED;
+
+    uint8_t *current=malloc(LH_CONFIG_MAX);
+    if (!current) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    uint64_t actual;
+    int n=lh_config_load(current,LH_CONFIG_MAX,&actual);
+    if (n<0 || actual!=expected) {
+        free(current);
+        return n<0 ? LH_CONFIG_REGISTRATION_UNAVAILABLE : LH_CONFIG_REGISTRATION_STALE_REVISION;
+    }
+
+    uint8_t *next=calloc(1,LH_CONFIG_MAX+1);
+    if (!next) {
+        free(current);
+        return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    }
+    size_t len=lh_config_append_matter_lamp(current,n,node,endpoint,profile,
+        (const uint8_t *)id,id_len,next,LH_CONFIG_MAX);
+    free(current);
+    if (!len) {
+        free(next);
+        return LH_CONFIG_REGISTRATION_INVALID;
+    }
+    discard();
+    candidate=next;
+    candidate_len=len;
+    candidate_base=expected;
+    registration_node=node;
+    registration_endpoint=endpoint;
+    registration_profile=profile;
+    staged_at=esp_timer_get_time();
+    if (!plan_digest(digest)) {
+        discard();
+        return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    }
+    return LH_CONFIG_REGISTRATION_OK;
+}
+
+lh_config_registration_result_t lh_config_registration_plan(
+    uint64_t expected,uint64_t node,uint16_t endpoint,uint8_t profile,const char *id,char digest[65]) {
+    if (digest) digest[0]='\0';
+    if (!acquire_config()) return LH_CONFIG_REGISTRATION_BUSY;
+    lh_config_registration_result_t result=registration_plan_locked(expected,node,endpoint,profile,id,digest);
+    release_config();
+    return result;
+}
+
+static lh_config_registration_result_t registration_apply_locked(
+    uint64_t expected,const char *digest,uint64_t node,uint16_t endpoint,uint8_t profile,uint64_t *new_revision) {
+    if (!available) return LH_CONFIG_REGISTRATION_UNAVAILABLE;
+    if (!new_revision) return LH_CONFIG_REGISTRATION_INVALID;
+    if (!registration_node || registration_node!=node || registration_endpoint!=endpoint ||
+        registration_profile!=profile || !matches_plan(expected,digest))
+        return LH_CONFIG_REGISTRATION_STALE_PLAN;
+    if (!lh_matter_maintenance_begin()) return LH_CONFIG_REGISTRATION_BUSY;
+    lh_config_registration_result_t result=lh_vault_peer_confirmed(node)
+        ? commit_candidate(expected) : LH_CONFIG_REGISTRATION_NOT_CONFIRMED;
+    lh_matter_maintenance_end();
+    discard();
+    if (result==LH_CONFIG_REGISTRATION_OK) *new_revision=expected+1;
+    return result;
+}
+
+lh_config_registration_result_t lh_config_registration_apply(
+    uint64_t expected,const char *digest,uint64_t node,uint16_t endpoint,uint8_t profile,uint64_t *new_revision) {
+    if (!acquire_config()) return LH_CONFIG_REGISTRATION_BUSY;
+    lh_config_registration_result_t result=registration_apply_locked(expected,digest,node,endpoint,profile,new_revision);
+    release_config();
+    return result;
+}
+
 void lh_config_register_console(void) {
     available=nvs_flash_init_partition(PART)==ESP_OK;
     if (!available) puts("Topology partition unavailable; bench mode still available. No erase attempted.");

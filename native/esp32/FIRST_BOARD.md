@@ -208,6 +208,23 @@ board with Wi-Fi active and controller stopped:
 **Gate:** real production-device attestation, pairing, restart and recovery
 confirmed with spare devices; existing Pi/TRÅDFRI and pairings unchanged.
 
+### Mobile API and SSH bridge
+
+- [ ] Follow the [mobile pairing guide](MOBILE_PAIRING.md) on an isolated LAN.
+  Verify that the board refuses a missing or unauthorized client certificate
+  and that the client rejects an incorrect server identity. Check that the
+  API refuses requests after the trusted time lease expires and that
+  `mobile-stop` closes the listener.
+- [ ] Submit a spare Matter QR from a client, poll progress and inspect the
+  confirmed peer. Exercise the same path through the SSH bridge. Verify that
+  setup payloads are absent from command history, logs and public API results.
+  Drop the connection after submission and verify that the same recent ID
+  retrieves the prior operation. Test cancellation on another spare accessory.
+- [ ] Preview and apply a confirmed endpoint registration. Verify stale revisions,
+  expired inspection, unsupported profiles, and a mismatched digest are
+  rejected. Inspect the new topology revision before authorizing service start.
+  Check free heap and stack margin with both TLS and commissioning active.
+
 ## 7. Migration go/no-go (only after all applicable gates pass)
 
 Prepare a new topology from the existing setup without changing its live

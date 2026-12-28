@@ -864,12 +864,13 @@ fabric identity. Physical tests are required before migrating any real lamps.
 | Matter wheel subscriptions with urgent events | Shared parser + multi-peer resubscription linked; physical reconnect pending |
 | BILRESA → Zigbee and Matter position routing | Managed multi-remote/group dispatch linked; rule and mock tests passed; physical pending |
 | Revision- and digest-checked topology config and NVS | Linked; parser, plan expiration and NVS failure tests pass; reboot/power-loss testing pending |
-| Authenticated network administration and update/rollback | Pending |
+| Authenticated network pairing and registration | Experimental mTLS API and SSH host bridge; mobile app integration and physical acceptance pending |
+| Signed update and rollback | Pending |
 | Concurrent radio stress, restart and prolonged physical test | Pending |
 | Migrate devices and retire the Pi/gateway | Not authorized yet |
 
-The [ESP server readiness plan](SERVER_READINESS.html) describes the mobile
-handoff and the gates beyond first-board acceptance.
+The [mobile pairing guide](MOBILE_PAIRING.md) covers the API, provisioning and SSH
+bridge. The [ESP server readiness plan](SERVER_READINESS.html) tracks release gates.
 
 Use a transport task/queue per protocol, a single rules dispatcher, and stable
 slot mappings based on IEEE address + endpoint or Matter node + endpoint.

@@ -1,0 +1,2 @@
+#pragma once
+#define CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE 1

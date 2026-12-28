@@ -213,6 +213,45 @@ static bool same_owned(const owned_t *p,uint64_t local,const uint8_t *root,size_
     return root&&len>0&&len<=LH_CERT_MAX&&len==p->matter.root_len&&
         local==p->matter.local_node&&!memcmp(root,p->matter.root,len);
 }
+bool lh_vault_public_peers(uint64_t *local,lh_peer_ledger_t *ledger){
+    owned_t *p=calloc(1,sizeof(*p));
+    if(!p)return false;
+    bool ok=owned_load(p)==1;
+    if(ok){
+        *local=p->matter.local_node;
+        *ledger=p->peers;
+    }
+    lh_wipe(p,sizeof(*p));free(p);
+    return ok;
+}
+bool lh_vault_peer_confirmed(uint64_t node){
+    owned_t *p=calloc(1,sizeof(*p));
+    if(!p)return false;
+    lh_peer_entry_t entry;
+    bool ok=owned_load(p)==1&&lh_peer_ledger_lookup(&p->peers,p->matter.local_node,node,&entry)&&
+        entry.state==LH_PEER_CONFIRMED;
+    lh_wipe(p,sizeof(*p));free(p);
+    return ok;
+}
+bool lh_vault_mobile_pair(const lh_matter_mobile_request_t *request){
+    if(!lh_wifi_ready()||lh_matter_route_busy())return false;
+    owned_t *p=calloc(1,sizeof(*p));
+    if(!p)return false;
+    bool queued=false;
+    if(owned_load(p)==1){
+        lh_peer_entry_t entry;
+        bool allowed=request->node
+            ?lh_peer_ledger_lookup(&p->peers,p->matter.local_node,request->node,&entry)&&
+                entry.state==(request->mode==PAIR_INSPECT?LH_PEER_CONFIRMED:LH_PEER_COMPLETION_PENDING)
+            :p->peers.count<LH_PEER_CAP;
+        if(allowed){
+            p->matter.scope=lh_wifi_scope();
+            queued=lh_matter_pair_mobile(&p->matter,p->issuer,request);
+        }
+    }
+    lh_wipe(p,sizeof(*p));free(p);
+    return queued;
+}
 uint64_t lh_vault_peer_reserve(uint64_t local,const uint8_t *root,size_t len,uint16_t vid,uint16_t pid){
     owned_t *p=calloc(1,sizeof(*p));if(!p)return 0;
     uint64_t node=0;
@@ -261,6 +300,25 @@ static bool same_controller(const owned_t *owned,const lh_matter_request_t *r){
         p->vendor==r->vendor&&p->noc_len==r->noc_len&&p->icac_len==r->icac_len&&
         !memcmp(p->noc,r->noc,LH_CERT_MAX)&&!memcmp(p->icac,r->icac,LH_CERT_MAX)&&
         !memcmp(p->key,r->key,sizeof(p->key))&&!memcmp(p->ipk,r->ipk,sizeof(p->ipk));
+}
+bool lh_vault_mobile_registration_allowed(void){
+    credentials_t *saved=calloc(1,sizeof(*saved));
+    owned_t *owned=calloc(1,sizeof(*owned));
+    uint8_t *config=malloc(LH_CONFIG_MAX);
+    bool allowed=false;
+    if(saved&&owned&&config&&owned_load(owned)==1){
+        const int kind=load(saved);
+        if(kind==0||(kind==BOOT_OWNED&&same_controller(owned,&saved->matter))){
+            uint64_t revision;
+            const int len=lh_config_load(config,LH_CONFIG_MAX,&revision);
+            allowed=len==0||(len>0&&lh_config_owned_peers_valid(config,len,
+                owned->matter.local_node,&owned->peers));
+        }
+    }
+    if(saved){lh_wipe(saved,sizeof(*saved));free(saved);}
+    if(owned){lh_wipe(owned,sizeof(*owned));free(owned);}
+    free(config);
+    return allowed;
 }
 static bool topology(credentials_t *c,bool *zigbee,int kind,bool bind) {
     if(kind!=BOOT_OWNED&&kind!=BOOT_IMPORTED)return false; // legacy needs explicit reauthorization

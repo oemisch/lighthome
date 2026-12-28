@@ -29,3 +29,7 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I tests/mock_vault_sdk \
     tests/config_test.c main/hidden_input_reader.c "$target_dir/release/liblighthome_embedded.a" -lm -o "$target_dir/config-test"
 "$target_dir/config-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_mobile_sdk -I tests/mock_vault_sdk -I main \
+    tests/mobile_api_test.c main/mobile_api.c -o "$target_dir/mobile-api-test"
+"$target_dir/mobile-api-test"

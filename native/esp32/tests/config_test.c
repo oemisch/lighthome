@@ -10,6 +10,7 @@
 static uint8_t persisted[HEADER+LH_CONFIG_MAX],pending[HEADER+LH_CONFIG_MAX];
 static size_t persisted_len,pending_len;
 static bool init_ok=true,busy,fail_open,fail_read,changed_read_length,fail_set,fail_commit,commit_then_error;
+static uint64_t confirmed_peer;
 static unsigned set_calls,commit_calls,hidden_calls;
 static int64_t now_us=100;
 static const char *input;
@@ -25,6 +26,12 @@ _Noreturn void lh_abort(void){abort();}
 _Noreturn void rust_eh_personality(void){abort();}
 int64_t esp_timer_get_time(void){return now_us;}
 bool lh_matter_route_busy(void){return busy;}
+bool lh_matter_maintenance_begin(void){
+    if(busy)return false;
+    busy=true;return true;
+}
+void lh_matter_maintenance_end(void){assert(busy);busy=false;}
+bool lh_vault_peer_confirmed(uint64_t node){return node==confirmed_peer;}
 bool lh_hidden_input(const char *prompt,char *out,size_t cap){
     assert(!strcmp(prompt,"Candidate topology JSON (single line)"));hidden_calls++;
     if(!input)return false;
@@ -77,6 +84,58 @@ static int review(int argc,char **argv){
     if(candidate)assert(plan_digest(reviewed));
     return result;
 }
+
+static void check_registration(void){
+    char digest[65], other[65];
+    uint64_t next=0;
+    char *console_plan[]={"config-plan"};
+    char *console_apply[]={"config-apply","9",digest};
+    direct_record(9,second);
+    confirmed_peer=102;
+    const unsigned prior_sets=set_calls;
+
+    assert(lh_config_registration_plan(8,102,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_STALE_REVISION);
+    assert(lh_config_registration_plan(9,101,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_NOT_CONFIRMED);
+    assert(lh_config_registration_plan(9,102,1,1,"lab-lamp",digest)==LH_CONFIG_REGISTRATION_INVALID);
+    assert(lh_config_registration_plan(9,102,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_OK);
+    assert(strlen(digest)==64 && set_calls==prior_sets);
+    check_record(9,second);
+    assert(lh_config_registration_apply(9,digest,102,1,2,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
+    assert(apply(3,console_apply)==1); // console cannot apply a registration plan
+    busy=true;
+    assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_BUSY);
+    busy=false;
+    assert(lh_config_registration_plan(9,102,1,2,"desk-lamp",other)==LH_CONFIG_REGISTRATION_OK);
+    assert(strcmp(digest,other));
+    assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
+    confirmed_peer=0;
+    assert(lh_config_registration_apply(9,other,102,1,2,&next)==LH_CONFIG_REGISTRATION_NOT_CONFIRMED);
+    assert(set_calls==prior_sets && next==0);
+
+    confirmed_peer=102;
+    assert(lh_config_registration_plan(9,102,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_OK);
+    now_us+=CONFIG_PLAN_TTL_US;
+    assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
+    input=first;
+    assert(!review(1,console_plan));
+    assert(lh_config_registration_plan(9,102,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_BUSY);
+    assert(lh_config_registration_apply(9,reviewed,102,1,1,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
+    assert(candidate && !registration_node);
+    discard();
+
+    assert(lh_config_registration_plan(9,102,1,1,"desk-lamp",digest)==LH_CONFIG_REGISTRATION_OK);
+    assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_OK);
+    assert(next==10 && set_calls==prior_sets+1 && !busy);
+    uint8_t registered[LH_CONFIG_MAX+1];
+    int bytes=lh_config_load(registered,LH_CONFIG_MAX,&next);
+    assert(bytes>0 && next==10);
+    registered[bytes]=0;
+    const char *json=(const char *)registered;
+    assert(strstr(json,"\"id\":\"desk-lamp\"") && strstr(json,"\"node\":\"102\""));
+    assert(strstr(json,"\"colorProfile\":{\"gamma\":1.7}") && strstr(json,"\"enabled\":false"));
+    assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
+}
+
 int main(void){
     char *plan_args[]={"config-plan"};
     char *apply0[]={"config-apply","0",reviewed},*apply1[]={"config-apply","1",reviewed},*apply2[]={"config-apply","2",reviewed};
@@ -134,6 +193,7 @@ int main(void){
     assert(!review(1,plan_args));commit_then_error=true;assert(apply(3,apply2)==1&&!candidate);commit_then_error=false;
     check_record(3,second);assert(apply(3,apply2)==1);
     input=first;direct_record(UINT64_MAX,second);assert(!review(1,plan_args));assert(apply(3,maxrev)==1&&!candidate);check_record(UINT64_MAX,second);
-    puts("Topology NVS: real Rust validation, no-op, TTL, revision, digest, cancellation, corruption, failed/indeterminate commit passed");
+    check_registration();
+    puts("Topology NVS: validation, revisions, digest, TTL, failed commits and confirmed registration passed");
     return 0;
 }

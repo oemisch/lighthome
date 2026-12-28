@@ -1,4 +1,10 @@
 menu "LightHome"
+    config LIGHTHOME_MOBILE_ADMIN
+        bool
+        default y
+        depends on ESP_TLS_USING_MBEDTLS && MBEDTLS_TLS_SERVER
+        select ESP_HTTPS_SERVER_ENABLE
+
     config LIGHTHOME_EXPERIMENTAL_MATTER_BLE
         bool "Build the experimental Matter BLE commissioner transport"
         depends on BT_NIMBLE_ENABLED && BT_NIMBLE_ROLE_CENTRAL

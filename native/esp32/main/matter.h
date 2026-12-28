@@ -19,6 +19,8 @@ void lh_matter_register_console(void);
 _Static_assert(sizeof(lh_matter_request_t) == 1336, "Matter ABI size");
 _Static_assert(offsetof(lh_matter_request_t, root) == 97, "Matter ABI layout");
 bool lh_matter_route_busy(void);
+bool lh_matter_maintenance_begin(void);
+void lh_matter_maintenance_end(void);
 int lh_matter_net_test(int fd, uint16_t port);
 int lh_matter_run(const lh_matter_request_t *request, int fd);
 bool lh_matter_prompt_identity(lh_matter_request_t *r);
@@ -28,3 +30,28 @@ bool lh_matter_owned_fabric(lh_matter_request_t *r, uint8_t issuer[32], bool cre
 // Hidden-prompt board-owned operations. True means queued, not paired.
 // The worker copies all input before returning; caller can wipe its record.
 bool lh_matter_pair(const lh_matter_request_t *r,const uint8_t issuer[32],uint64_t recover,uint8_t mode);
+
+#define LH_MOBILE_ID_SIZE 33
+#define LH_MATTER_INVENTORY_MAX 32
+typedef enum {PAIR_IDLE, PAIR_RUNNING, PAIR_SUCCEEDED, PAIR_FAILED, PAIR_CANCELLED} lh_pair_state_t;
+typedef enum {PAIR_NETWORK, PAIR_WIFI, PAIR_THREAD, PAIR_INSPECT, PAIR_RECONCILE} lh_pair_mode_t;
+typedef struct {uint16_t endpoint; uint8_t flags, profile;} lh_matter_endpoint_t;
+typedef struct {
+    lh_pair_state_t state;
+    uint8_t mode, stage, trust_step, endpoint_count;
+    bool cancel_requested;
+    uint64_t node;
+    int64_t finished_at;
+    lh_matter_endpoint_t endpoints[LH_MATTER_INVENTORY_MAX];
+} lh_matter_operation_t;
+typedef struct {
+    const char *id, *qr;
+    const uint8_t *network, *password;
+    size_t network_len, password_len;
+    uint64_t node;
+    lh_pair_mode_t mode;
+} lh_matter_mobile_request_t;
+bool lh_matter_pair_mobile(const lh_matter_request_t *r,const uint8_t issuer[32],
+                           const lh_matter_mobile_request_t *request);
+bool lh_matter_operation(const char *id,lh_matter_operation_t *out);
+bool lh_matter_cancel_operation(const char *id);

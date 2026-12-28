@@ -44,9 +44,14 @@ bool esp_flash_encryption_enabled(void){return false;}
 bool esp_secure_boot_enabled(void){return false;}
 void lh_wipe(void *p,size_t n){OPENSSL_cleanse(p,n);}
 bool lh_wifi_ready(void){return wifi;}
+unsigned lh_wifi_scope(void){return 1;}
 static unsigned pair_calls;static uint64_t pair_peer;static uint8_t pair_mode;
 bool lh_matter_pair(const lh_matter_request_t *r,const uint8_t issuer[32],uint64_t recover,uint8_t mode){
     assert(r->local_node==20&&issuer[0]==0x44);pair_calls++;pair_peer=recover;pair_mode=mode;radio_busy=true;return true;
+}
+bool lh_matter_pair_mobile(const lh_matter_request_t *r,const uint8_t issuer[32],const lh_matter_mobile_request_t *request){
+    assert(r->scope==1);
+    return lh_matter_pair(r,issuer,request->node,request->mode);
 }
 bool lh_matter_route_busy(void){return radio_busy;}
 bool lh_wifi_capture(lh_wifi_credentials_t *c){

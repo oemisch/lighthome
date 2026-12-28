@@ -1,0 +1,87 @@
+# ESP mobile and SSH pairing
+
+The board exposes the same API to a mobile client and to the SSH bridge. The
+ESP owns the Matter fabric and talks directly to the accessory. Registration
+adds a verified Matter lamp or outlet endpoint to the saved topology. It
+preserves existing assignments and `colorProfile`. Service start and boot
+authorization are separate operations.
+
+## Enable a bench session
+
+1. Follow [first-board acceptance](FIRST_BOARD.md) through Wi-Fi and protected
+   vault provisioning. Create the board-owned fabric. Stop Matter routing.
+   The BLE firmware is required for factory-new Wi-Fi and Thread accessories.
+2. Prepare a server certificate with a DNS or IP SAN matching the board address
+   that clients will use. Use a server leaf issued directly by the CA loaded on
+   the clients, or a pinned self-signed server leaf. Use a separate, dedicated
+   client CA and one clientAuth certificate per authorized app or SSH host.
+   Protect private keys and keep the CA keys offline. For mobile clients, store
+   the client private key in the platform key store and require server trust
+   and hostname verification. A device's Matter QR carries no admin authority.
+3. Set verified current UTC with `commission-time-set`. Run `mobile-start` on
+   the board's native USB console. Enter the server certificate, client CA
+   certificate, and server private key as separate compact DER-hex lines at
+   the hidden prompts, with terminal local echo disabled. Each DER input is
+   capped at 1536 bytes. The listener uses port 8443, stays in RAM, and serves
+   requests during the trusted clock's 20-minute validity window. Renew time
+   from the console as needed. Check `mobile-status` and use `mobile-stop`
+   to close access when finished.
+
+The server authenticates every connection with mutual TLS. Setup material
+goes in the HTTPS body, is copied into the existing commissioning job, and
+is wiped from application buffers. Client software should discard it after
+submission and omit it from arguments, logs, telemetry, and saved state.
+The listener is an explicitly enabled local administration service for the
+bench. Automatic provisioning, unattended clock, and client revocation
+beyond changing the dedicated client CA are outside this checkpoint.
+
+## API for the mobile client
+
+Use HTTPS on port 8443. POST bodies are flat UTF-8 JSON with
+`Content-Type: application/json`. Send printable characters as UTF-8 literals
+with normal quote, backslash, and slash escapes. UIDs and config revisions
+are decimal strings so they round-trip without JSON number precision loss.
+Generate a random 32-character lowercase hex operation ID for each start.
+
+| Method and path | Request or result |
+| --- | --- |
+| POST `/v1/pair` | `id`, `mode`, `qr`. Modes are `network`, `wifi` (also `ssid`, `password`), or `thread` (also `dataset`, the full Active Operational Dataset in hex). |
+| GET `/v1/operation?id=ID` | Operation state, mode, numeric commissioning stage and trust step, cancellation state, and peer node when available. |
+| POST `/v1/cancel` | `id`. Cancellation is cooperative. A durable success wins a late cancellation. |
+| GET `/v1/peers` | Board-owned public peer ledger with confirmed and pending node IDs. |
+| POST `/v1/reconcile` | `id`, `node`. For completion pending, wait at least three minutes from the failed attempt before using the existing node ID. |
+| POST `/v1/inspect` | `id`, `node`. Poll until an authenticated inventory succeeds. The result lists endpoint number, capability flags and strongest verified profile. |
+| GET `/v1/config` | Current `revision` and saved `topology`, or null for an empty board. |
+| POST `/v1/register/plan` | `revision`, `node`, integer `endpoint`, verified `profile`, role ID `name`, and the `inspection` operation ID. The response includes the planned role and digest. |
+| POST `/v1/register/apply` | Planned `revision`, `digest`. Returns the saved revision. |
+
+Show `running`, `succeeded`, `failed` and `cancelled` as distinct states.
+A queued response uses HTTP 202. A repeat with a recently seen operation ID
+returns the existing result. The eight latest operations are held in RAM.
+After a lost response, poll by ID and consult the durable peer ledger before
+resubmitting. For stage meanings, see [commissioning diagnostics](README.md#isolated-on-network-commissioning-experimental).
+Thread commissioning requires a reachable external border router.
+
+Register only an endpoint with a verified `white`, `level` or `outlet`
+profile. The inspection is valid for five minutes. Review the proposed role
+and apply the returned digest and revision explicitly. The current workflow
+uses the board-owned fabric and rejects imported boot identities. After
+registration, retain the saved peer and configure groups and boot separately.
+
+## Agent access over SSH
+
+Install the project's Python bridge on a trusted host with network access to
+the board. Use normal SSH host-key verification. Keep that host's dedicated
+client certificate and owner-only private key outside Git. The bridge
+validates the ESP certificate and DNS or IP SAN.
+
+```sh
+ssh -t trusted-host 'python3 /path/to/ssh-pairing.py --host esp.example --trust /path/to/board-ca.pem --cert /path/to/admin.pem --key /path/to/admin.key pair wifi'
+```
+
+Provide the scanned QR and network material only at the hidden terminal
+prompts. The bridge prints the public operation ID before prompting. Use
+`status ID`, `inspect NODE`, `config`, `plan REV NODE ENDPOINT PROFILE NAME INSPECTION`
+and `apply REV DIGEST` with the same connection options. These public commands
+also work over noninteractive SSH. The board does not run SSH. Both the app
+and bridge use the board's authenticated HTTPS API.
