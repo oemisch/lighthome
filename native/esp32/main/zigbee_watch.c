@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     bool network_ready;
     bool managed;
+    bool probe; // stopped-controller, read-only inventory lane
     bool scheduled;
     bool active;
     bool reconfigure;
@@ -108,7 +109,7 @@ static void capture(uint8_t slot, lh_command_t command, void *context)
 static bool dispatch(watch_t *w, lh_command_t command)
 {
     uint16_t address;
-    if (!w->active || !w->network_ready || !resolve(w,&address)) return false;
+    if (!w->active || w->probe || !w->network_ready || !resolve(w,&address)) return false;
     esp_zb_zcl_basic_cmd_t basic = {0};
     basic.dst_addr_u.addr_short = address;
     basic.dst_endpoint = w->endpoint;
@@ -341,7 +342,7 @@ bool lh_watch_configure_at(unsigned position, uint16_t short_address, uint8_t en
     memcpy(w->ieee, ieee, sizeof(ieee));
     w->endpoint = endpoint;
     w->profile = selected;
-    w->managed=false;
+    w->managed=false;w->probe=false;
     w->queue=bench_queues[index];
     w->active = true;
     w->reconfigure = true;
@@ -379,7 +380,7 @@ bool lh_watch_wheel(uint16_t endpoint)
 {
     if (endpoint<1 || endpoint>9 || route_mask) return false;
     watch_t *w=&watches[(endpoint-1)/3];
-    if (!w->active || !w->baseline || w->reconfigure || w->wheel ||
+    if (!w->active || w->managed || !w->baseline || w->reconfigure || w->wheel ||
         w->confirm || millis()-w->fresh_at>MAX_AGE_MS ||
         (w->profile==PROFILE_OUTLET && endpoint%3!=0)) return false;
     // Synthetic input uses wheel source zero, whose configured position is 1.
@@ -527,16 +528,17 @@ bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endp
 {
     if(slot>=WATCH_COUNT || !endpoint || endpoint>240 || profile<1 || profile>3 || route_mask) return false;
     watch_t *w=&watches[slot];
+    profile_t selected=profile==1?PROFILE_WHITE:profile==2?PROFILE_LEVEL:PROFILE_OUTLET;
     if(!w->network_ready) return false;
-    if(w->active) return w->managed && w->endpoint==endpoint && !memcmp(w->ieee,ieee,8);
+    if(w->active) return w->managed && !w->probe && w->profile==selected && w->endpoint==endpoint && !memcmp(w->ieee,ieee,8);
     for(unsigned i=0;i<WATCH_COUNT;i++){
-        if(watches[i].active && (!watches[i].managed ||
+        if(watches[i].active && (!watches[i].managed || watches[i].probe ||
             (i!=slot && watches[i].endpoint==endpoint && !memcmp(watches[i].ieee,ieee,8))))return false;
     }
     memcpy(w->ieee,ieee,8);
     w->endpoint=endpoint;
-    w->profile=profile==1?PROFILE_WHITE:profile==2?PROFILE_LEVEL:PROFILE_OUTLET;
-    w->managed=true;w->active=true;w->reconfigure=true;
+    w->profile=selected;
+    w->probe=false;w->managed=true;w->active=true;w->reconfigure=true;
     w->baseline=false;w->waiting=false;w->confirm=false;w->wheel=0;w->length=0;
     w->queue=NULL;
     if(!w->scheduled){w->scheduled=true;esp_zb_scheduler_alarm(tick,slot,TICK_MS);}
@@ -557,7 +559,7 @@ bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command)
 {
     if(slot>=WATCH_COUNT)return false;
     watch_t *w=&watches[slot];
-    if(!w->active || !w->managed || !w->baseline || w->confirm || w->waiting ||
+    if(!w->active || !w->managed || w->probe || !w->baseline || w->confirm || w->waiting ||
        w->phase!=PHASE_IDLE || w->fresh_at!=stamp || millis()-stamp>MAX_AGE_MS) return false;
     if(!dispatch(w,command)){reset_observation(w,"Managed write rejected");return false;}
     return true;
@@ -567,4 +569,21 @@ void lh_watch_managed_stop(void)
     for(unsigned i=0;i<WATCH_COUNT;i++) if(watches[i].managed){
         watches[i].active=false;watches[i].waiting=false;watches[i].baseline=false;
     }
+}
+
+// One temporary read-only lane, using exactly the same identity, transaction
+// and complete-attribute validation as managed routing. It is not a bound
+// topology slot and cannot be adopted by a managed writer while active.
+#define PROBE_SLOT (WATCH_COUNT-1)
+bool lh_watch_probe_begin(const uint8_t ieee[8],uint8_t endpoint,uint8_t profile){
+    if(!ieee||lh_watch_active()||!lh_watch_managed_configure(PROBE_SLOT,ieee,endpoint,profile))return false;
+    watches[PROBE_SLOT].probe=true;
+    return true;
+}
+bool lh_watch_probe_snapshot(lh_managed_reading_t *out){
+    return watches[PROBE_SLOT].probe&&lh_watch_managed_snapshot(PROBE_SLOT,out);
+}
+void lh_watch_probe_end(void){
+    watch_t *w=&watches[PROBE_SLOT];
+    if(w->probe){w->active=false;w->waiting=false;w->baseline=false;w->probe=false;}
 }

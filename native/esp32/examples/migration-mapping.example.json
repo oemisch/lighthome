@@ -1,0 +1,8 @@
+{
+  "lamps": [
+    {"id":"reading-lamp","peer":{"type":"matter","node":"101"},"endpoint":1,"profile":"white"},
+    {"id":"accent-light","peer":{"type":"zigbee","ieee":"0102030405060708"},"endpoint":1,"profile":"white"},
+    {"id":"seasonal-outlet","peer":{"type":"zigbee","ieee":"1112131415161718"},"endpoint":1,"profile":"outlet"}
+  ],
+  "wheels": [{"id":"living-room-wheel","node":"201"}]
+}

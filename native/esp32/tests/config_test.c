@@ -1,0 +1,139 @@
+// Actual topology console/NVS code linked against the firmware Rust parser.
+// Independent in-memory NVS mock models old/new and indeterminate commits;
+// it never opens a device, filesystem database or actual configuration.
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../main/config.c"
+
+static uint8_t persisted[HEADER+LH_CONFIG_MAX],pending[HEADER+LH_CONFIG_MAX];
+static size_t persisted_len,pending_len;
+static bool init_ok=true,busy,fail_open,fail_read,changed_read_length,fail_set,fail_commit,commit_then_error;
+static unsigned set_calls,commit_calls,hidden_calls;
+static int64_t now_us=100;
+static const char *input;
+static const char first[]="{\"lamps\":[{\"id\":\"lab-lamp\",\"peer\":{\"type\":\"matter\",\"node\":\"101\"},\"endpoint\":1,\"profile\":\"white\"}],\"wheels\":[{\"id\":\"lab-wheel\",\"node\":\"201\",\"positions\":[{\"dim\":[\"lab-lamp\"],\"power\":[\"lab-lamp\"]},{},{}]}]}";
+static const char second[]="{\"lamps\":[{\"id\":\"lab-lamp\",\"peer\":{\"type\":\"matter\",\"node\":\"101\"},\"endpoint\":1,\"profile\":\"white\",\"enabled\":false}],\"wheels\":[{\"id\":\"lab-wheel\",\"node\":\"201\",\"positions\":[{\"dim\":[\"lab-lamp\"],\"power\":[\"lab-lamp\"]},{},{}]}],\"colorProfile\":{\"gamma\":1.7}}";
+
+void *lh_alloc(size_t size,size_t align){
+    void *result=NULL;if(align<sizeof(void*))align=sizeof(void*);
+    return posix_memalign(&result,align,size)==0?result:NULL;
+}
+void lh_free(void *ptr){free(ptr);}
+_Noreturn void lh_abort(void){abort();}
+_Noreturn void rust_eh_personality(void){abort();}
+int64_t esp_timer_get_time(void){return now_us;}
+bool lh_matter_route_busy(void){return busy;}
+bool lh_hidden_input(const char *prompt,char *out,size_t cap){
+    assert(!strcmp(prompt,"Candidate topology JSON (single line)"));hidden_calls++;
+    if(!input)return false;
+    assert(strlen(input)<cap);strcpy(out,input);return true;
+}
+esp_err_t esp_console_cmd_register(const esp_console_cmd_t *c){assert(c->func);return ESP_OK;}
+esp_err_t nvs_flash_init_partition(const char *p){assert(!strcmp(p,PART));return init_ok?ESP_OK:ESP_FAIL;}
+esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handle_t *h){
+    assert(!strcmp(p,PART)&&!strcmp(n,NS));
+    if(fail_open)return ESP_FAIL;
+    if(mode==NVS_READONLY&&!persisted_len)return ESP_ERR_NVS_NOT_FOUND;
+    *h=mode;pending_len=0;return ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
+    assert(h==NVS_READONLY&&!strcmp(k,KEY));
+    if(fail_read)return ESP_FAIL;
+    if(!persisted_len)return ESP_ERR_NVS_NOT_FOUND;
+    if(!out){*size=persisted_len;return ESP_OK;}
+    assert(*size>=persisted_len&&persisted_len<=sizeof(persisted));
+    memcpy(out,persisted,persisted_len);
+    *size=changed_read_length?persisted_len-1:persisted_len;
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
+    assert(h==NVS_READWRITE&&!strcmp(k,KEY));set_calls++;
+    assert(size<=sizeof(pending));
+    if(fail_set)return ESP_FAIL;
+    memcpy(pending,in,size);pending_len=size;return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h){
+    assert(h==NVS_READWRITE&&pending_len>HEADER);commit_calls++;
+    if(fail_commit)return ESP_FAIL;
+    memcpy(persisted,pending,pending_len);persisted_len=pending_len;
+    return commit_then_error?ESP_FAIL:ESP_OK;
+}
+void nvs_close(nvs_handle_t h){(void)h;pending_len=0;}
+
+static void check_record(uint64_t expected,const char *text){
+    uint8_t out[LH_CONFIG_MAX];uint64_t rev=UINT64_MAX;
+    int n=lh_config_load(out,sizeof(out),&rev);
+    if(!text){assert(n==0&&rev==0);return;}
+    assert(n==(int)strlen(text)&&rev==expected&&!memcmp(out,text,n));
+}
+static void direct_record(uint64_t rev,const char *text){
+    put_revision(persisted,rev);memcpy(persisted+HEADER,text,strlen(text));persisted_len=HEADER+strlen(text);
+}
+static char reviewed[65];
+static int review(int argc,char **argv){
+    int result=plan(argc,argv);
+    if(candidate)assert(plan_digest(reviewed));
+    return result;
+}
+int main(void){
+    char *plan_args[]={"config-plan"};
+    char *apply0[]={"config-apply","0",reviewed},*apply1[]={"config-apply","1",reviewed},*apply2[]={"config-apply","2",reviewed};
+    char *maxrev[]={"config-apply","18446744073709551615",reviewed};
+    char *status_args[]={"config-plan-status"},*cancel_args[]={"config-cancel"};
+    uint8_t hash[32];static const uint8_t expected_hash[32]={
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
+    assert(lh_plan_digest((const uint8_t*)"abc",3,hash)&&!memcmp(hash,expected_hash,32));
+    init_ok=false;lh_config_register_console();input=first;assert(review(1,plan_args)==1&&!hidden_calls&&!persisted_len);
+    init_ok=true;lh_config_register_console();check_record(0,NULL);
+    busy=true;assert(review(1,plan_args)==1&&!hidden_calls);busy=false;
+    input="{\"lamps\":[],\"wheels\":[],\"unknown\":true}";
+    assert(review(1,plan_args)==1&&!candidate&&!set_calls);
+    input=NULL;assert(review(1,plan_args)==1&&!candidate&&!set_calls);
+    input=first;assert(!review(1,plan_args)&&candidate&&candidate_base==0&&!set_calls&&!commit_calls);
+    assert(!plan_status(1,status_args)&&candidate);
+    assert(apply(3,apply1)==1&&!candidate&&!set_calls); // wrong reviewed revision
+    assert(!review(1,plan_args)&&!apply(3,apply0)&&!candidate&&set_calls==1&&commit_calls==1);
+    check_record(1,first);
+    assert(!review(1,plan_args)&&!candidate&&set_calls==1); // exact no-op
+    input=second;assert(!review(1,plan_args)&&candidate&&candidate_base==1);
+    // A replacement plan at the same revision cannot reuse a reviewed hash.
+    char saved[65];strcpy(saved,reviewed);
+    input="{\"lamps\":[],\"wheels\":[]}";
+    assert(!review(1,plan_args)&&candidate_base==1&&strcmp(saved,reviewed));
+    char *wrong_hash[]={"config-apply","1",saved};
+    assert(apply(3,wrong_hash)==1&&!candidate&&set_calls==1);
+    input=second;assert(!review(1,plan_args));
+    assert(apply(2,apply1)==1&&!candidate&&set_calls==1); // old revision-only form rejected
+    assert(!review(1,plan_args));busy=true;
+    assert(review(1,plan_args)==1&&!candidate);busy=false;
+    assert(!review(1,plan_args));
+    now_us+=CONFIG_PLAN_TTL_US-1;assert(plan_live());
+    now_us++;assert(!plan_live());assert(!plan_status(1,status_args)&&!candidate);
+    assert(apply(3,apply1)==1&&set_calls==1);check_record(1,first);
+    assert(!review(1,plan_args));now_us+=CONFIG_PLAN_TTL_US;
+    assert(apply(3,apply1)==1&&!candidate&&set_calls==1);
+    assert(!review(1,plan_args));now_us--;assert(apply(3,apply1)==1&&!candidate&&set_calls==1); // impossible backward monotonic time
+    assert(!review(1,plan_args)&&!cancel(1,cancel_args)&&!candidate&&set_calls==1);
+    assert(!review(1,plan_args));busy=true;assert(apply(3,apply1)==1&&!candidate&&set_calls==1);busy=false;
+    assert(!review(1,plan_args));direct_record(2,first);assert(apply(3,apply1)==1&&!candidate&&set_calls==1);check_record(2,first);
+    // Corruption, size changes and read failures must not erase or stage.
+    persisted[0]^=1;assert(review(1,plan_args)==1&&!candidate&&set_calls==1);persisted[0]^=1;
+    changed_read_length=true;assert(review(1,plan_args)==1&&!candidate);changed_read_length=false;
+    fail_read=true;assert(review(1,plan_args)==1&&!candidate);fail_read=false;
+    assert(!review(1,plan_args));candidate[0]='!';assert(apply(3,apply2)==1&&!candidate&&set_calls==1); // revalidate
+    assert(!review(1,plan_args));fail_open=true;assert(apply(3,apply2)==1&&!candidate);fail_open=false;
+    assert(!review(1,plan_args));fail_set=true;assert(apply(3,apply2)==1&&!candidate&&set_calls==2&&commit_calls==1);fail_set=false;
+    check_record(2,first);
+    assert(!review(1,plan_args));fail_commit=true;assert(apply(3,apply2)==1&&!candidate&&set_calls==3&&commit_calls==2);fail_commit=false;
+    check_record(2,first);
+    // A commit error does not promise that the old record is still present.
+    // A new plan must inspect the durable revision and cannot retry blindly.
+    assert(!review(1,plan_args));commit_then_error=true;assert(apply(3,apply2)==1&&!candidate);commit_then_error=false;
+    check_record(3,second);assert(apply(3,apply2)==1);
+    input=first;direct_record(UINT64_MAX,second);assert(!review(1,plan_args));assert(apply(3,maxrev)==1&&!candidate);check_record(UINT64_MAX,second);
+    puts("Topology NVS: real Rust validation, no-op, TTL, revision, digest, cancellation, corruption, failed/indeterminate commit passed");
+    return 0;
+}

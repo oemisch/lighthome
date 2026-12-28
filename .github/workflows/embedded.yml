@@ -5,13 +5,21 @@ on:
   push:
     paths:
       - 'native/esp32/**'
+      - 'transport/configuration.mjs'
+      - 'examples/devices.example.json'
       - 'src/lib.rs'
+      - 'native/src/wheel.rs'
+      - 'Cargo.lock'
       - 'Cargo.toml'
       - '.github/workflows/embedded.yml'
   pull_request:
     paths:
       - 'native/esp32/**'
+      - 'transport/configuration.mjs'
+      - 'examples/devices.example.json'
       - 'src/lib.rs'
+      - 'native/src/wheel.rs'
+      - 'Cargo.lock'
       - 'Cargo.toml'
       - '.github/workflows/embedded.yml'
 
@@ -26,13 +34,22 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: native/esp32/test-host.sh
+      - run: node --test native/esp32/tests/migrate-topology.test.mjs native/esp32/tests/collect-inventory.test.mjs
+      - run: node native/esp32/migrate-topology.mjs examples/devices.example.json native/esp32/examples/migration-mapping.example.json native/esp32/examples/migration-inventory.example.json | native/esp32/build/host-rules/host-abi --validate-topology
       - run: native/esp32/test-vault-host.sh
       - run: cargo test --locked --manifest-path native/esp32/rules/Cargo.toml --features discovery-tests
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s native/esp32/tests -p "test_*.py"
   c5-firmware:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.1
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, ble]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -46,8 +63,24 @@ jobs:
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
-          native/esp32/build.sh
+          if [ "${{ matrix.profile }}" = ble ]; then
+            native/esp32/build.sh --ble
+          else
+            native/esp32/build.sh
+          fi
+      - name: Archive flashable firmware (no flash)
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthome-esp32c5-${{ matrix.profile }}
+          path: |
+            native/esp32/build/firmware*/bootloader/bootloader.bin
+            native/esp32/build/firmware*/partition_table/partition-table.bin
+            native/esp32/build/firmware*/lighthome_esp32.bin
+            native/esp32/build/firmware*/flash_args
+            native/esp32/build/firmware*/flasher_args.json
+          if-no-files-found: error
       - name: Compile the Matter target feasibility probe
+        if: matrix.profile == 'default'
         shell: bash
         run: |
           cargo build --locked --release --target riscv32imac-unknown-none-elf \

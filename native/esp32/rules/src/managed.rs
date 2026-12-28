@@ -55,7 +55,7 @@ fn addr(peer:MatterPeer,scope:u32)->SocketAddr{
 }
 fn existing<C:Crypto>(matter:&Matter<'_>,_crypto:&C,index:NonZeroU8,node:u64)->Option<u32>{
     matter.transport().with_sessions(|s|s.iter().find(|s|matches!(s.get_session_mode(),SessionMode::Case{..})
-        &&s.get_local_fabric_idx()==index.get()&&s.get_peer_node_id()==Some(node)).map(|s|s.id()))
+        &&!s.is_expired()&&s.get_local_fabric_idx()==index.get()&&s.get_peer_node_id()==Some(node)).map(|s|s.id()))
 }
 fn forget(matter:&Matter<'_>,index:NonZeroU8,node:u64){
     matter.transport().with_sessions(|s|{s.remove_case_for_peer(index,node);});

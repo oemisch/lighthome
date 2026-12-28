@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+import sys
+sys.path.insert(0,str(Path(__file__).parents[1]))
 
 spec = importlib.util.spec_from_file_location("lab_transfer", Path(__file__).parents[1] / "lab-transfer.py")
 module = importlib.util.module_from_spec(spec)
@@ -44,8 +46,9 @@ class LabTransfer(unittest.TestCase):
     def test_boot_plan_public_command_and_exact_revision(self):
         self.assertEqual(module.command_for("boot-plan","fd00::20",5540,456,7,123,65521),"boot-plan 7 123 65521\r")
         self.assertEqual(module.command_for("managed","fd00::20",5540,456,7,123,65521),"matter-run 7 123 65521\r")
-        line="boot plan revision=7 zigbee_resume=1 credentials=validated; apply explicitly to arm next boot (no restart)"
-        self.assertTrue(module.matching_boot_plan(line,7))
+        line="boot plan revision=7 zigbee_resume=1 credentials=validated plan_id=" + "a"*64 + "; apply explicitly (no restart)"
+        self.assertEqual(module.matching_boot_plan(line,7),"a"*64)
+        self.assertIsNone(module.matching_boot_plan(line.replace("a"*64,"a"*63),7))
         self.assertFalse(module.matching_boot_plan(line,8))
         self.assertFalse(module.matching_boot_plan(line+" unexpected",7))
 

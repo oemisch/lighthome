@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LightHome ESP server readiness</title>
+  <style>
+    body { font: 1rem/1.5 system-ui, sans-serif; max-width: 52rem; margin: 3rem auto; padding: 0 1.25rem; }
+    h1, h2 { line-height: 1.2; }
+    li { margin-block: .6rem; }
+    pre { padding: 1rem; border: 1px solid; overflow: auto; }
+    code { overflow-wrap: anywhere; }
+    @media (prefers-color-scheme: dark) { body { background: #17191c; color: #eee; } a { color: #a9d2ff; } }
+  </style>
+</head>
+<body>
+<main>
+  <h1>LightHome ESP server readiness</h1>
+  <p>The ESP32-C5 firmware is ready for isolated board testing. It has experimental local
+    commissioning for factory-new Wi-Fi and Thread Matter accessories in the BLE profile,
+    pairing for IP-reachable Matter accessories, and direct Zigbee joining. The mobile app
+    scans QR codes and currently pairs through the Pi over SSH. ESP administration is
+    available through the board's USB console.</p>
+
+  <h2>Proposed mobile handoff</h2>
+  <pre aria-label="Proposed flow from QR scan through routing">
+Scan Matter QR on phone
+  ↓
+Authorize one enrollment on the ESP
+  ↓
+Discover → attest → provision network → confirm peer over CASE
+  ↓                          ↘ uncertain completion → CASE reconciliation
+Inspect confirmed endpoints
+  ↓
+Review topology plan → apply against revision and digest → start routing</pre>
+  <ul>
+    <li>Give the app a separate ESP backend with authenticated controller identity and
+      administrator authorization. Report supported commissioning modes and whether the
+      controller needs a maintenance window. The serial workflow requires routing to stop
+      before commissioning. The existing repo policy requires fresh codes to enter through
+      a hidden terminal prompt. Approve an equivalent protected app-to-board ingress before
+      enabling QR submission over the network. Keep setup payloads and network material
+      out of arguments, persistent request state, diagnostics and app telemetry.</li>
+    <li>Expose an operation ID and structured stage, result and cancellation status. Retrying
+      a lost response should return the existing operation. Treat uncertain completion as
+      recoverable against the original node ID. Return a public peer identity only as
+      confirmed once the ESP has completed commissioning and persisted that state.</li>
+    <li>Use confirmed endpoint inventory to assign new roles in the app. Preview and apply
+      the updated topology against both the expected revision and the plan digest. Preserve
+      existing assignments and the optional <code>colorProfile</code>. Start routing
+      separately, and verify any associated boot plan against the new revision.</li>
+    <li>Provide a separate Zigbee flow for opening and closing an authorized join window
+      and selecting a discovered IEEE address and endpoint. Confirm its capabilities and
+      readback before assigning a role. Bound discovery and descriptor requests so a
+      missing SDK callback cannot block inventory until restart. Validate install-code
+      handling separately for devices that support Zigbee install-code QR labels.</li>
+  </ul>
+
+  <h2>Acceptance sequence</h2>
+  <ol>
+    <li><strong>Board baseline.</strong> Follow the <a href="FIRST_BOARD.md">first-board
+      checklist</a> using spare equipment. Verify the chip and storage, boot, fresh and
+      resumed Zigbee networks, Wi-Fi and IPv6, operational Matter discovery, authenticated
+      reads and writes, and BILRESA subscriptions.</li>
+    <li><strong>Fresh accessories.</strong> Verify live production-device attestation and
+      revocation with trusted time. Commission one factory-new Wi-Fi Matter device and one
+      factory-new Thread device over BLE. Provide a reachable external Thread border router
+      and an authorized full Active Operational Dataset. Test an IP multi-admin window
+      separately. Verify cancellation, fail-safe expiry, power interruption, reconciliation
+      and recovery with the same peer identity.</li>
+    <li><strong>App round trip.</strong> Test scan, submit, reconnect, inspect, register,
+      configure and control. Exercise unauthorized requests, duplicate submission, stale
+      revisions, missed responses and cancellation races. Verify redaction throughout and
+      bound the time existing control is unavailable during commissioning.</li>
+    <li><strong>Always-on service.</strong> Validate unattended trusted time, access
+      provisioning and recovery, removal and replacement of devices, and journal capacity.
+      The current Matter ledger holds 64 lifetime reservations including failed attempts.
+      Measure latency, free heap and stack, Zigbee/Wi-Fi/BLE coexistence, recovery after
+      network and power outages, and prolonged mixed-protocol routing. Compare required
+      device functions with the Pi, including RGB where used.</li>
+    <li><strong>Update and migration.</strong> Validate secure boot and flash protection
+      on the target hardware and a signed update and rollback path that preserves controller
+      identity, Zigbee storage and topology. The current partition layout has a single
+      factory app slot. Pilot one nonessential room after the applicable gates pass and
+      keep the Pi and IKEA gateway available until the pilot is accepted.</li>
+  </ol>
+  <p>Track automated results and physical outcomes separately. Record household identifiers,
+    credentials and hardware logs outside Git.</p>
+</main>
+</body>
+</html>

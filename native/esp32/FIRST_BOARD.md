@@ -2,7 +2,7 @@
 
 **Scope:** the new Waveshare board and isolated test devices only. Leave the
 running Raspberry Pi, TRÅDFRI gateway, existing Matter fabrics and household
-pairings unchanged. The Mac is needed for first-time lab commissioning, not
+pairings unchanged. The external lab controller is a fallback for first-time commissioning, not
 for ordinary operation of the candidate. Keep the existing Thread border
 router running; this firmware uses Wi-Fi/IPv6 plus native Zigbee, not a second
 native Thread network on the single C5 radio.
@@ -19,7 +19,12 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
   unrelated USB serial boards.
 - [ ] Build at the repository root with `native/esp32/build-local.sh`.
   Verify the firmware binary, ELF and partition table in
-  `native/esp32/build/firmware/`. No flash command is part of the build.
+  `native/esp32/build/firmware/`. The build runs `verify-flash-plan.py` to
+  confirm the expected C5 image headers, exact storage partition offsets,
+  write regions and artifact SHA-256 digests. You can repeat this check offline:
+  `python3 native/esp32/verify-flash-plan.py native/esp32/build/firmware`.
+  This is not an authenticity check or live board inspection. No flash
+  command is part of the build.
 - [ ] Activate the project ESP-IDF environment
   (`IDF_TOOLS_PATH="$PWD/target/esp32-toolchain/idf-tools"`, export it,
   then source `target/esp32-toolchain/esp-idf/export.sh`).
@@ -32,7 +37,8 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
   This writes the current partition table and firmware to the ESP only.
   Do not use `erase_flash`; do not run it against an existing controller.
 - [ ] Confirm `rules_self_test=0`, `status` reports the correct PSRAM, and
-  `boot-status` shows no armed record. `matter-status` should show stopped.
+  `boot-status` shows no armed record. `matter-status` should show stopped;
+  `zigbee-status` should report `zigbee_started=0 network_ready=0`.
   Fresh boards must not create a network or open joining on boot.
 - [ ] Note initial internal free heap and largest contiguous block, total/free
   PSRAM, and firmware version. Observe for unexpected boot loops or watchdogs.
@@ -42,6 +48,7 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
 ## 2. Direct Zigbee (no TRÅDFRI hub)
 
 - [ ] Run `zigbee-start`; wait for coordinator ready with joining closed.
+  `zigbee-status` should report `stack_running=1 network_ready=1 startup_failure=0`.
 - [ ] Open `zigbee-join` only for a spare, deliberately unpaired test lamp,
   close after pairing with `zigbee-close`; identify its endpoint and IEEE ID.
 - [ ] Follow the read/on/off/white-level watch tests in README. Confirm safe
@@ -63,8 +70,10 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
 - [ ] Read and control one test lamp using the bench CASE commands, confirm
   actual lamp state. Watch BILRESA events for each of the three positions;
   check that priming history does not actuate any device.
-- [ ] With `config-plan` / `config-apply EXPECTED_REVISION`, install a
-  synthetic-to-lab mapping using real test IDs. First include optional IPv6
+- [ ] With `config-plan` / `config-apply EXPECTED_REVISION SHA256`, install a
+  synthetic-to-lab mapping using real test IDs. Verify an expired plan and a
+  replaced plan's digest cannot apply; inspect the unchanged revision before
+  replanning. First include optional IPv6
   hints. Start managed mode separately; verify fresh lamp and subscribed
   wheel masks in `matter-status`, `mDNS socket_joined=1` and Zigbee status.
 - [ ] Repeat using a topology without the Matter address hints. Reconnect
@@ -93,7 +102,7 @@ a socket join or a successful DNS answer.
   turns and re-subscriptions.
 - [ ] Repeat for at least an hour; check minimum free/contiguous internal heap,
   free PSRAM, reported task stack watermark on stop, and unexpected resets.
-  Increase device count gradually: 16 lamps, eight wheels and 12 Matter nodes
+  Increase device count gradually: 16 lamps, eight wheels and 24 Matter nodes
   are software bounds, not a demonstrated capacity.
 
 **Gate:** household-acceptable response and no unintended commands, regressions
@@ -110,14 +119,23 @@ than forcing a migration; evaluate an independent 802.15.4 radio.
   `vault-self-test` (synthetic hardware HMAC/AES-GCM round-trip, tamper
   rejection and nonce check, no persistent writes).
 - [ ] Stop controller; run `boot-plan` via the secret-safe helper, inspect
-  candidate, and `boot-apply REVISION` separately. Confirm
+  candidate, and `boot-apply REVISION PLAN_ID` separately. Confirm
   `boot-status` reports `record=1 armed=1`. No radio state should change
-  when applying.
+  when applying. Verify a replaced plan ID and an expired plan are refused;
+  use the fresh revision and ID to reauthorize. Verify `boot_origin=imported` or `owned` as appropriate.
+  Legacy boot records require an explicit plan and apply without changing
+  any paired devices. Missing/damaged owned ledger and wrong-controller
+  cases and same-revision topology replacement are tested in the host vault
+  suite; do not corrupt real flash or
+  erase the issuer to simulate these faults.
 - [ ] Cut and restore board power. Confirm same topology revision, no
   pairing window, no new Zigbee formation, no Mac controller running,
   automatic Wi-Fi/CASE, fresh readbacks and wheel subscriptions.
 - [ ] Repeat power loss with AP switched off; restore AP later. Test wake
   of remotes or lamps and successful fresh control, no old events.
+  Check that bounded startup retries never form a new Zigbee network, and
+  that a Zigbee failure leaves the Matter lane/console available rather than
+  triggering application-level abort/reboot loops. No factory reset.
 - [ ] Apply a changed topology; verify previous boot record is disarmed,
   then explicitly rebind and apply the new revision. Power-cycle once
   more. Test `boot-disable`, reboot, and verify inert startup.
@@ -132,10 +150,75 @@ than forcing a migration; evaluate an independent 802.15.4 radio.
 **Gate:** successful recovery in tested outages; protection limitations
 accepted explicitly. No permanent security changes are made automatically.
 
-## 6. Migration go/no-go (only after all applicable gates pass)
+## 6. Owned-fabric bootstrap and isolated commissioning (experimental)
+
+After vault authorization and the preceding synthetic tests, on the isolated
+board with Wi-Fi active and controller stopped:
+
+- [ ] Confirm `fabric-status` reports no owned fabric; run
+  `fabric-create 65521` once for the separate lab fabric.
+- [ ] Confirm status reports the new public node ID; repeat create and verify
+  it refuses. Verify existing boot status and routing configuration unchanged.
+- [ ] Power-cycle, connect lab Wi-Fi if needed, confirm same owned node ID.
+  Do not erase the issuer record or try to adopt a different fabric silently.
+- [ ] With spare IP-reachable accessory, verified clock and Internet access,
+  follow README’s experimental `fabric-pair` steps. Enter the code only at
+  the hidden prompt; ensure terminal local echo is disabled. Observe the
+  `fabric-operation-status` and public peer ledger: queued is not confirmed.
+- [ ] Before any genuine setup code, use `config-plan` with deliberately
+  invalid non-secret input to check USB hidden-prompt behavior: Ctrl-C,
+  disconnect/time-out, CRLF, overlong and multiline input. Confirm that
+  rejected input is not echoed or placed in command history, the console
+  returns to idle after the input quiets, and no plan is staged. For
+  `fabric-pair`, cancel at the hidden prompt and verify no job or reservation
+  is created. Exercise USB helper Ctrl-C synchronization;
+  use the `--console-idle` fallback only after inspecting a blank ordinary
+  prompt.
+  A failed/uncertain result must not alter topology.
+- [ ] While a spare enrollment is running, verify the console stays responsive,
+  refuses conflicting controller/configuration operations and accepts
+  `fabric-cancel`. Test cancellation during discovery, trust lookup and after
+  the durable reservation; verify cleanup and no ID reuse. If completion won
+  the race, the confirmed ledger result remains authoritative.
+  Verify `fabric-inspect NODE` completes asynchronously and reports confirmed
+  endpoint capabilities and actual readable lamp profiles, bound to the local
+  controller ID, without changing lamp state. Check a mismatched profile does
+  not report a verified readback.
+- [ ] Attempt with unavailable clock/Internet, wrong setup material and
+  ambiguous discovery: no confirmed peer or untrusted issuance. No test
+  attestation override. Capture public failure stage and heap/stack only.
+- [ ] On a successful spare enrollment, verify CASE access, then test
+  interrupted enrollment/reboot and `fabric-reconcile NODE` after the
+  remote fail-safe expires. Confirm IDs are never recycled.
+- [ ] Optional BLE firmware: repeat with a factory-new Wi-Fi accessory and
+  Thread accessory using an authorized full Active Operational Dataset and
+  reachable border router. Include all required TLVs and use a 2.4 GHz
+  channel present in the channel mask.
+  Check BLE/Wi-Fi/Zigbee coexistence and heap margin. No on-board Thread
+  border router is provided by this build.
+- [ ] Independently verify the production device chain, DCL source and
+  fresh CRL coverage; test URI-bound partitions and delegated signers if
+  published by the issuer, and verify missing, stale or unsupported revocation
+  profiles fail closed.
+  Use external lab commissioning as fallback for baseline control tests.
+
+**Gate:** real production-device attestation, pairing, restart and recovery
+confirmed with spare devices; existing Pi/TRÅDFRI and pairings unchanged.
+
+## 7. Migration go/no-go (only after all applicable gates pass)
 
 Prepare a new topology from the existing setup without changing its live
-configuration. Gateway numeric IDs are not Zigbee IEEE IDs; inventory/pair
+configuration. Use the offline migration helper and preserve the original
+source, mapping and the inventory snapshot outside Git. Verify Zigbee identity
+with `zigbee-identify` and endpoint descriptor with `zigbee-inspect`; verify
+actual attributes using `zigbee-probe SHORT ENDPOINT PROFILE` and bind the
+result to `zigbee-network-identity`. Confirm no probe changes lamp state and
+that disconnected/incorrect devices do not yield verified evidence. Verify
+Matter capabilities with `fabric-inspect` and the confirmed `fabric-peers`
+ledger. Test the offline collector with only the documented public result
+lines (reject full logs and incomplete sequences). Test the inventory-checked
+offline converter with current evidence
+from the same controller, then inspect the revision-checked plan before applying. Gateway numeric IDs are not Zigbee IEEE IDs; inventory/pair
 one lamp at a time with a deliberate rollback plan. Matter devices can
 join the new isolated fabric using their supported multi-admin flow where
 available; do not clone a controller identity. Start with one nonessential

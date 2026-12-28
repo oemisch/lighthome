@@ -276,6 +276,28 @@ int main(void)
     assert(lh_watch_managed_snapshot(10,&snapshot) && !snapshot.valid);
     lh_watch_managed_stop();tick_at(10,100);
     assert(!lh_watch_active());
+    // Actual read-only inventory uses the same validated baseline but cannot
+    // be adopted by a writer or generate any command, even through the ABI.
+    unsigned probe_writes=writes;
+    assert(lh_watch_probe_begin(ieee,1,1));
+    assert(!lh_watch_probe_begin(ieee,1,1));
+    assert(!lh_watch_managed_configure(15,ieee,1,1));
+    assert(!lh_watch_managed_configure(0,ieee2,1,2));
+    tick_at(15,100);power(1);tick_at(15,100);level(100);
+    assert(lh_watch_probe_snapshot(&snapshot)&&!snapshot.valid);
+    tick_at(15,100);color(400);
+    assert(lh_watch_probe_snapshot(&snapshot)&&snapshot.valid&&!snapshot.busy);
+    assert(!lh_watch_managed_send(15,snapshot.stamp,(lh_command_t){.kind=LH_POWER,.value=0}));
+    assert(writes==probe_writes);
+    lh_watch_probe_end();tick_at(15,100);assert(!lh_watch_active());
+    assert(lh_watch_probe_begin(ieee,1,2));
+    tick_at(15,100);power(1);tick_at(15,100);mapped=false;level(100);
+    assert(lh_watch_probe_snapshot(&snapshot)&&!snapshot.valid&&writes==probe_writes);
+    lh_watch_probe_end();tick_at(15,100);mapped=true;
+    assert(lh_watch_managed_configure(15,ieee,1,2));
+    assert(!lh_watch_managed_configure(15,ieee,1,1)); // no silent profile takeover
+    lh_watch_managed_stop();tick_at(15,100);
+    puts("Zigbee read-only probe: full baseline, identity change, no writer takeover or commands passed");
     puts("Managed Zigbee lane: guarded writes, readback and failed confirmation passed");
     puts("Zigbee watch mock: identity, baseline, Rust dim/color, readback, timeout, stop, multi-position routing, duplicate, burst, overflow and expiry passed");
     return 0;

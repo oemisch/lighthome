@@ -1,0 +1,32 @@
+{
+  "fabricPeers": [
+    "owned local_node=9001 reservations=2/64",
+    "peer=101 vendor=65521 product=1 status=confirmed",
+    "peer=201 vendor=65521 product=2 status=confirmed"
+  ],
+  "matterInspections": [
+    [
+      "Matter inventory: local_node=9001 peer=101 endpoints=1",
+      "Matter endpoint: local_node=9001 peer=101 endpoint=1 onoff=1 level=1 switch=0 color=1 temperature=yes verified=white",
+      "Matter inventory complete: local_node=9001 peer=101 (topology unchanged)"
+    ],
+    [
+      "Matter inventory: local_node=9001 peer=201 endpoints=9",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=1 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=2 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=3 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=4 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=5 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=6 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=7 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=8 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter endpoint: local_node=9001 peer=201 endpoint=9 onoff=0 level=0 switch=1 color=0 temperature=no verified=none",
+      "Matter inventory complete: local_node=9001 peer=201 (topology unchanged)"
+    ]
+  ],
+  "zigbeeNetwork": "Zigbee network: coordinator=2122232425262728 pan=3132333435363738",
+  "zigbeeProbes": [
+    "Zigbee probe: coordinator=2122232425262728 pan=3132333435363738 ieee=0102030405060708 endpoint=1 profile=white verified=1",
+    "Zigbee probe: coordinator=2122232425262728 pan=3132333435363738 ieee=1112131415161718 endpoint=1 profile=outlet verified=1"
+  ]
+}

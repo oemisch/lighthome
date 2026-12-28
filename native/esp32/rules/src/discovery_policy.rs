@@ -15,9 +15,36 @@ pub fn candidates(resolved:impl IntoIterator<Item=SocketAddr>,fallback:Option<So
     }
     result
 }
+/// Collect distinct matching commissionable instance IDs without trusting
+/// DNS-SD as identity. Never automatically pick one of multiple devices.
+#[derive(Default)]
+pub(crate) struct UniqueCommissionable {
+    first:Option<u64>,
+    ambiguous:bool,
+}
+impl UniqueCommissionable {
+    pub(crate) fn observe(&mut self,id:u64){
+        match self.first {
+            None=>self.first=Some(id),
+            Some(first) if first!=id=>self.ambiguous=true,
+            _=>{},
+        }
+    }
+    pub(crate) fn sole(&self)->Option<u64>{
+        if self.ambiguous {None}else{self.first}
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn commissionable_discovery_rejects_ambiguous_instances(){
+        let mut found=UniqueCommissionable::default();
+        assert_eq!(found.sole(),None);
+        found.observe(12);found.observe(12);
+        assert_eq!(found.sole(),Some(12));
+        found.observe(13);found.observe(12);
+        assert_eq!(found.sole(),None);
+    }
     #[test]fn changed_addresses_and_scopes_are_ranked_before_fallback(){
         let old="[fd00::10]:5540".parse().unwrap();
         let new="[fd00::20]:5541".parse().unwrap();

@@ -1,14 +1,21 @@
 #include "matter.h"
 #include "wifi.h"
 #include "config.h"
+#include "dcl.h"
+#include "sdkconfig.h"
+#if CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE
+#include "matter_ble.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include "esp_console.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -164,6 +171,132 @@ bool lh_matter_validate_identity(const lh_matter_request_t *r) {
     if(started)xSemaphoreTake(v.done,portMAX_DELAY);
     vSemaphoreDelete(v.done);
     return started&&v.valid;
+}
+extern bool lh_matter_create_fabric_impl(lh_matter_request_t *r,uint8_t issuer[32]);
+extern bool lh_matter_validate_issuer_impl(const lh_matter_request_t *r,const uint8_t issuer[32]);
+typedef struct {lh_matter_request_t *r;uint8_t *issuer;bool create,valid;SemaphoreHandle_t done;} owned_job_t;
+static void owned_task(void *ptr){
+    owned_job_t *j=ptr;
+    j->valid=j->create?lh_matter_create_fabric_impl(j->r,j->issuer):lh_matter_validate_issuer_impl(j->r,j->issuer);
+    xSemaphoreGive(j->done);vTaskDelete(NULL);
+}
+bool lh_matter_owned_fabric(lh_matter_request_t *r,uint8_t issuer[32],bool create){
+    if(!lh_wifi_ready()||lh_matter_route_busy())return false;
+    owned_job_t j={.r=r,.issuer=issuer,.create=create,.done=xSemaphoreCreateBinary()};
+    if(!j.done)return false;
+    bool started=xTaskCreate(owned_task,"fabric-owned",64*1024,&j,5,NULL)==pdPASS;
+    if(started)xSemaphoreTake(j.done,portMAX_DELAY);
+    vSemaphoreDelete(j.done);
+    return started&&j.valid;
+}
+extern uint64_t lh_matter_pair_impl(const lh_matter_request_t *r,const uint8_t issuer[32],int fd,uint8_t *code,size_t len,uint64_t recover,uint8_t mode,const uint8_t *net,size_t net_len,const uint8_t *password,size_t password_len);
+typedef struct {
+    lh_matter_request_t request;
+    uint8_t issuer[32];
+    uint64_t recover;
+    int fd;
+    char code[256];
+    uint8_t mode,net[254],password[65];
+    size_t net_len,password_len;
+} pair_job_t;
+void lh_matter_inventory_begin(uint64_t local,uint64_t node,uint8_t count){
+    printf("Matter inventory: local_node=%" PRIu64 " peer=%" PRIu64 " endpoints=%u\n",local,node,count);
+}
+void lh_matter_inventory_endpoint(uint64_t local,uint64_t node,uint16_t endpoint,uint8_t flags,uint8_t profile){
+    printf("Matter endpoint: local_node=%" PRIu64 " peer=%" PRIu64 " endpoint=%u onoff=%d level=%d switch=%d color=%d temperature=%s verified=%s\n",
+           local,node,endpoint,!!(flags&1),!!(flags&2),!!(flags&8),!!(flags&4),
+           !(flags&4)?"no":!(flags&16)?"unknown":flags&32?"yes":"no",
+           profile==1?"white":profile==2?"level":profile==3?"outlet":"none");
+}
+
+typedef enum {PAIR_IDLE,PAIR_RUNNING,PAIR_SUCCEEDED,PAIR_FAILED,PAIR_CANCELLED} pair_state_t;
+static atomic_uint pair_stage,trust_step;
+static atomic_int pair_state;
+static atomic_bool pair_cancel;
+static uint64_t pair_result; // published by terminal-state release store
+static uint8_t pair_mode; // only set by the console when starting
+void lh_matter_pair_stage(uint8_t stage){atomic_store(&pair_stage,stage);}
+void lh_matter_trust_progress(uint8_t step){atomic_store(&trust_step,step);}
+bool lh_matter_pair_cancelled(void){return atomic_load(&pair_cancel);}
+static void free_pair_job(pair_job_t *j){
+    if(j->fd>=0)close(j->fd);
+    lh_wipe(j,sizeof(*j));free(j);
+}
+static void pair_task(void *ptr){
+    pair_job_t *j=ptr;
+    uint64_t result=lh_matter_pair_impl(&j->request,j->issuer,j->fd,(uint8_t*)j->code,strlen(j->code),j->recover,j->mode,j->net,j->net_len,j->password,j->password_len);
+#if CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE
+    // Ensure the C transport object is linked and request idempotent cleanup
+    // even if the Rust path failed before initializing its link guard.
+    if(j->mode==1||j->mode==2)lh_matter_ble_stop();
+#endif
+    const uint8_t mode=j->mode;
+    const uint64_t local=j->request.local_node;
+    free_pair_job(j); // no setup/network credentials remain in the job
+    printf("Matter operation stage=%u trust_step=%u stack_remaining=%u bytes\n",atomic_load(&pair_stage),atomic_load(&trust_step),(unsigned)uxTaskGetStackHighWaterMark(NULL));
+    if(result&&mode==3)printf("Matter inventory complete: local_node=%" PRIu64 " peer=%" PRIu64 " (topology unchanged)\n",local,result);
+    else if(result)printf("Matter peer confirmed: %" PRIu64 " (topology unchanged)\n",result);
+    else puts("Matter operation incomplete; inspect fabric-peers. No topology change.");
+    pair_result=result;
+    // Success wins over a late cancellation if the durable commit completed.
+    atomic_store(&pair_state,result?PAIR_SUCCEEDED:lh_matter_pair_cancelled()?PAIR_CANCELLED:PAIR_FAILED);
+    atomic_store(&routing,false);
+    vTaskDelete(NULL);
+}
+bool lh_matter_pair(const lh_matter_request_t *r,const uint8_t issuer[32],uint64_t recover,uint8_t mode){
+    uint64_t now;
+    if(mode>3||(recover&&mode&&mode!=3)||(!recover&&mode==3))return false;
+#if !CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE
+    if(mode==1||mode==2)return false;
+#endif
+    if(!r||!issuer||!lh_wifi_ready()||(!recover&&!lh_dcl_trusted_time(&now))||atomic_exchange(&routing,true))return false;
+    atomic_store(&pair_stage,0);atomic_store(&trust_step,0);atomic_store(&pair_cancel,false);
+    pair_result=0;pair_mode=mode;
+    pair_job_t *j=calloc(1,sizeof(*j));
+    if(!j)goto failed;
+    j->request=*r;memcpy(j->issuer,issuer,sizeof(j->issuer));
+    j->recover=recover;j->mode=mode;j->fd=-1;
+    if(!recover&&!lh_hidden_input("Matter setup code",j->code,sizeof(j->code)))goto failed;
+#if CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE
+    if(mode==1){
+        if(!lh_hidden_input("Accessory lab Wi-Fi SSID",(char*)j->net,33)||
+           !lh_hidden_input("Accessory lab Wi-Fi password",(char*)j->password,sizeof(j->password)))goto failed;
+        j->net_len=strlen((char*)j->net);j->password_len=strlen((char*)j->password);
+    }else if(mode==2){
+        int n=prompt_hex("Authorized lab Thread operational dataset (hex)",j->net,sizeof(j->net),1);
+        if(n<0)goto failed;
+        j->net_len=n;
+    }
+#endif
+    j->fd=open_udp();
+    if(j->fd<0)goto failed;
+    atomic_store(&pair_state,PAIR_RUNNING);
+    if(xTaskCreate(pair_task,"matter-pair",48*1024,j,5,NULL)!=pdPASS){
+        printf("Matter enrollment worker unavailable (largest internal heap block=%u bytes)\n",
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));goto failed;
+    }
+    // The worker owns j from here, including cleanup. It can finish before
+    // this function returns; do not read or free j after successful creation.
+    return true;
+failed:
+    if(j)free_pair_job(j);
+    atomic_store(&pair_state,PAIR_FAILED);
+    atomic_store(&routing,false);return false;
+}
+static int pair_status_command(int argc,char **argv){
+    (void)argv;if(argc!=1)return 1;
+    const int state=atomic_load(&pair_state);
+    static const char *names[]={"idle","running","succeeded","failed","cancelled"};
+    printf("fabric_operation=%s mode=%u stage=%u trust_step=%u cancel_requested=%d",names[state],pair_mode,
+        atomic_load(&pair_stage),atomic_load(&trust_step),lh_matter_pair_cancelled());
+    if(state==PAIR_SUCCEEDED)printf(" peer=%" PRIu64,pair_result);
+    puts("");return 0;
+}
+static int pair_cancel_command(int argc,char **argv){
+    (void)argv;if(argc!=1||atomic_load(&pair_state)!=PAIR_RUNNING)return 1;
+    atomic_store(&pair_cancel,true);
+    puts("Cancellation requested. Wait for stopped status; inspect fabric-peers before retrying.");
+    return 0;
 }
 typedef struct {
     lh_matter_request_t request;
@@ -344,6 +477,7 @@ static int net_test(int argc, char **argv) {
 static int route_stop(int argc,char **argv) {
     (void)argv;
     if (argc!=1 || !lh_matter_route_busy()) return 1;
+    if(atomic_load(&pair_state)==PAIR_RUNNING){puts("Use fabric-cancel for an active enrollment or inventory operation.");return 1;}
     atomic_store(&stop_requested,true);
     puts("Matter route stop requested; wait for stopped status.");
     return 0;
@@ -369,4 +503,8 @@ void lh_matter_register_console(void) {
     const esp_console_cmd_t status={.command="matter-status",.help="Inspect Matter route task",.func=route_status};
     ESP_ERROR_CHECK(esp_console_cmd_register(&stop));
     ESP_ERROR_CHECK(esp_console_cmd_register(&status));
+    const esp_console_cmd_t pair_status={.command="fabric-operation-status",.help="Inspect the asynchronous owned-fabric operation",.func=pair_status_command};
+    const esp_console_cmd_t pair_cancel_cmd={.command="fabric-cancel",.help="Cancel an active owned-fabric operation; reconcile uncertain peers separately",.func=pair_cancel_command};
+    ESP_ERROR_CHECK(esp_console_cmd_register(&pair_status));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&pair_cancel_cmd));
 }

@@ -11,6 +11,7 @@
 #include "matter.h"
 #include "config.h"
 #include "vault.h"
+#include "dcl.h"
 
 #include "rules.h"
 
@@ -80,6 +81,7 @@ void app_main(void)
     lh_matter_register_console();
     lh_config_register_console();
     lh_vault_register_console();
+    lh_dcl_register_console();
     lh_vault_autostart();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     // An authenticated, revision-matched boot record can start radios; joining stays closed.

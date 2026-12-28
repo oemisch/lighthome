@@ -1,6 +1,13 @@
-idf_component_register(SRCS "main.c" "zigbee.c" "zigbee_watch.c" "wifi.c" "matter.c" "config.c" "vault.c"
+set(lighthome_sources main.c zigbee.c zigbee_watch.c wifi.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c)
+set(lighthome_rust_features matter-firmware)
+if(CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE)
+    list(APPEND lighthome_sources matter_ble.c)
+    set(lighthome_rust_features matter-ble)
+endif()
+idf_component_register(SRCS ${lighthome_sources}
                        INCLUDE_DIRS "."
-                       REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip efuse mbedtls bootloader_support espressif__esp-zigbee-lib)
+                       REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip efuse mbedtls esp_http_client bootloader_support espressif__esp-zigbee-lib
+                       PRIV_REQUIRES bt)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 set(RULES_DIR "${CMAKE_CURRENT_LIST_DIR}/../rules")
@@ -9,13 +16,18 @@ set(RUST_BUILD "${CMAKE_BINARY_DIR}/rust")
 set(RUST_ARCHIVE "${RUST_BUILD}/${RUST_TARGET}/release/liblighthome_embedded.a")
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 
+# Track every Rust module, including future trust/transport modules. A
+# stale static archive is otherwise possible after an isolated module edit.
+file(GLOB_RECURSE RULES_SOURCES CONFIGURE_DEPENDS "${RULES_DIR}/src/*.rs")
+file(GLOB_RECURSE SHARED_SOURCES CONFIGURE_DEPENDS "${REPO_ROOT}/src/*.rs")
+
 add_custom_command(
     OUTPUT "${RUST_ARCHIVE}"
     COMMAND "${CARGO_EXECUTABLE}" build --manifest-path "${RULES_DIR}/Cargo.toml"
             --target "${RUST_TARGET}" --target-dir "${RUST_BUILD}"
-            --release --locked --features matter-firmware
+            --release --locked --features "${lighthome_rust_features}"
     DEPENDS "${RULES_DIR}/Cargo.toml" "${RULES_DIR}/Cargo.lock"
-            "${RULES_DIR}/src/lib.rs" "${RULES_DIR}/src/ffi.rs" "${RULES_DIR}/src/matter.rs" "${RULES_DIR}/src/config.rs" "${RULES_DIR}/src/managed.rs" "${RULES_DIR}/src/discovery.rs" "${RULES_DIR}/src/discovery_policy.rs" "${REPO_ROOT}/src/lib.rs"
+            ${RULES_SOURCES} ${SHARED_SOURCES}
             "${REPO_ROOT}/Cargo.toml" "${REPO_ROOT}/native/src/wheel.rs"
     VERBATIM)
 add_custom_target(lighthome_rust_build DEPENDS "${RUST_ARCHIVE}")

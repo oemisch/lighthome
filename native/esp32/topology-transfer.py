@@ -4,11 +4,13 @@ console. Does not apply or restart anything; the board performs validation.
 Requires pyserial from the ESP-IDF Python environment.
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
 import time
 from pathlib import Path
+from console_sync import synchronize_console, wait_for
 
 MAX_BYTES = 8192
 SUMMARY = re.compile(r"config plan base=(\d+) changed=([01]) lamps=(\d+) wheels=(\d+) diff\.colorProfile=([01])")
@@ -41,18 +43,6 @@ def pack(raw):
     return result
 
 
-def wait_for(port, token, timeout=15):
-    until = time.monotonic() + timeout
-    window = bytearray()
-    while time.monotonic() < until:
-        window.extend(port.read(1))
-        if token in window:
-            return
-        if len(window) > 1024:
-            del window[:-512]
-    raise TimeoutError("console prompt not received")
-
-
 def verify_plan(lines, candidate):
     """Only print whitelisted status and an exact candidate echo; do not dump
     arbitrary serial data, which might contain other interaction output.
@@ -61,7 +51,7 @@ def verify_plan(lines, candidate):
         match = SUMMARY.fullmatch(line)
         if not match:
             continue
-        if index + 3 >= len(lines) or lines[index + 2] != "Candidate topology to be applied:":
+        if index + 4 >= len(lines) or lines[index + 2] != "Candidate topology to be applied:":
             continue
         effective = lines[index + 1]
         if not effective.startswith("effective.colorProfile="):
@@ -71,14 +61,15 @@ def verify_plan(lines, candidate):
             continue
         if lines[index + 3].encode("ascii") != candidate:
             continue
-        return (int(match.group(1)), match.group(2) == "1", line, effective)
+        digest = hashlib.sha256(candidate).hexdigest()
+        if lines[index + 4] != f"plan.sha256={digest}":
+            continue
+        return (int(match.group(1)), match.group(2) == "1", line, effective, digest)
     raise ValueError("plan rejected or candidate echo does not match")
 
 
-def stage(port, candidate):
-    port.reset_input_buffer()
-    port.write(b"\r")
-    wait_for(port, b"lighthome> ")
+def stage(port, candidate, idle_confirmed=False):
+    synchronize_console(port, idle_confirmed)
     port.write(b"config-plan\r")
     wait_for(port, b"Candidate topology JSON (single line) (hidden; Ctrl-C cancels): ")
     for i in range(0, len(candidate), 32):
@@ -102,6 +93,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial_port")
     parser.add_argument("topology", type=Path)
+    parser.add_argument("--console-idle", action="store_true",
+                        help="Allow Enter fallback only after visually confirming a blank ordinary board prompt")
     args = parser.parse_args()
     with args.topology.open("rb") as source:
         candidate = pack(source.read(256 * 1024 + 1))
@@ -112,7 +105,7 @@ def main():
     port.port = args.serial_port
     with port:
         try:
-            revision, changed, summary, effective = stage(port, candidate)
+            revision, changed, summary, effective, digest = stage(port, candidate, args.console_idle)
         except Exception:
             # No apply ever occurs. Cancel a pending hidden prompt if necessary.
             port.write(b"\x03")
@@ -122,7 +115,7 @@ def main():
     print("Candidate exactly matches the local file (compact JSON):")
     print(candidate.decode("ascii"))
     if changed:
-        print(f"Review the plan; separately use config-apply {revision} on the board, or config-cancel.")
+        print(f"Review the plan; separately use config-apply {revision} {digest} on the board (within 5 minutes), or config-cancel.")
     else:
         print("No changes to apply.")
     return 0
@@ -132,5 +125,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception:
-        print("Topology plan failed. Verify the stopped board, serial port, JSON, and config-show.", file=sys.stderr)
+        print("Topology plan failed. Verify the stopped board, serial port, JSON, and config-show. Use --console-idle only after inspecting a blank ordinary prompt.", file=sys.stderr)
         sys.exit(1)

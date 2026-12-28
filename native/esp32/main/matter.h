@@ -24,3 +24,7 @@ int lh_matter_run(const lh_matter_request_t *request, int fd);
 bool lh_matter_prompt_identity(lh_matter_request_t *r);
 bool lh_matter_validate_identity(const lh_matter_request_t *r);
 bool lh_matter_start_saved(const lh_matter_request_t *r);
+bool lh_matter_owned_fabric(lh_matter_request_t *r, uint8_t issuer[32], bool create);
+// Hidden-prompt board-owned operations. True means queued, not paired.
+// The worker copies all input before returning; caller can wipe its record.
+bool lh_matter_pair(const lh_matter_request_t *r,const uint8_t issuer[32],uint64_t recover,uint8_t mode);

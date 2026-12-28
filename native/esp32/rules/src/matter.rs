@@ -39,6 +39,9 @@ unsafe extern "C" {
     fn lh_zigbee_route_end();
     fn lh_matter_wheel_event(endpoint: u16, kind: u8, count: u8);
     fn lh_matter_white_report(on: bool, level: u8, mired: u16, min: u16, max: u16);
+    fn lh_matter_inventory_begin(local:u64,node:u64,count:u8);
+    fn lh_matter_inventory_endpoint(local:u64,node:u64,endpoint:u16,flags:u8,profile:u8);
+    fn lh_matter_pair_cancelled() -> bool;
     fn lh_udp_ready(fd: i32) -> i32;
     fn lh_udp_recv(fd: i32, buf: *mut u8, cap: usize, addr: *mut u8, port: *mut u16, scope: *mut u32) -> i32;
     fn lh_udp_send(fd: i32, buf: *const u8, len: usize, addr: *const u8, port: u16, scope: u32) -> i32;
@@ -69,6 +72,21 @@ fn block_on<F: Future>(future: F) -> F::Output {
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) { return value; }
         unsafe { lh_matter_delay() };
     }
+}
+
+// The commissioning future is considerably larger than the existing managed
+// router future. Poll it in place from the heap rather than copying the whole
+// async state into a second internal task-stack frame. The actual high-water
+// mark still needs physical testing, especially with NimBLE and Zigbee active.
+#[inline(never)]
+fn poll_pinned<F:Future<Output=u64>>(future:core::pin::Pin<&mut F>)->u64{
+    // Dropping the pinned future uses the same cancellation path as its
+    // deadline: remote fail-safe rolls back an unfinished transaction,
+    // and a durable completion-pending record survives uncertainty.
+    crate::cancel_poll::poll_until_cancelled(future,
+        ||unsafe{lh_matter_pair_cancelled()},
+        ||{critical_section::with(|cs|CLOCK.0.borrow(cs).borrow_mut().next_expiration(CLOCK.now()));},
+        ||unsafe{lh_matter_delay()}).unwrap_or(0)
 }
 
 struct EspRng;
@@ -183,6 +201,34 @@ fn validate_local_identity<C:Crypto>(matter:&Matter<'_>,crypto:&C,r:&Request,roo
         verifier.add_cert(&intermediate,&mut buf)?.add_cert(&root,&mut buf)?.finalise(&mut buf)
     }
 }
+/// Generate a fresh fabric with the SDK entropy source. Called on a large
+/// worker stack, with Wi-Fi active; never transfers root key material to C.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_matter_create_fabric_impl(request:*mut Request, issuer:*mut [u8;32])->bool {
+    let (Some(r),Some(issuer))=(unsafe{request.as_mut()},unsafe{issuer.as_mut()}) else{return false;};
+    if r.vendor==0{return false;}
+    let placeholder=CryptoSensitive::<32>::new();
+    let crypto=default_crypto(EspRng,placeholder.reference());
+    let Ok(m)=crate::fabric::Material::generate(&crypto) else{return false;};
+    r.local_node=m.node;
+    r.root=m.root;r.root_len=m.root_len;
+    r.noc=m.noc;r.noc_len=m.noc_len;
+    r.icac=m.icac;r.icac_len=m.icac_len;
+    r.key.copy_from_slice(m.key.access());
+    r.ipk.copy_from_slice(m.ipk.access());
+    issuer.copy_from_slice(m.issuer.access());
+    unsafe{lh_matter_validate_identity_impl(r)}
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_matter_validate_issuer_impl(request:*const Request, issuer:*const [u8;32])->bool {
+    let (Some(r),Some(issuer))=(unsafe{request.as_ref()},unsafe{issuer.as_ref()}) else{return false;};
+    let Some(icac)=r.icac.get(..r.icac_len as usize) else{return false;};
+    let crypto=default_crypto(EspRng,CanonPkcSecretKeyRef::new(&r.key));
+    !icac.is_empty() && crate::fabric::verify_issuer(&crypto,CanonPkcSecretKeyRef::new(issuer),icac).is_ok()
+       && unsafe{lh_matter_validate_identity_impl(r)}
+}
+
 /// Validate the same library fabric import used by the runtime, without
 /// opening a network socket or commissioning devices.
 #[unsafe(no_mangle)]
@@ -201,6 +247,137 @@ pub unsafe extern "C" fn lh_matter_validate_identity_impl(request:*const Request
     if validate_local_identity(&storage,&crypto,r,root,noc,icac).is_err(){return false;}
     storage.with_state(|state|state.fabrics.add(&crypto,secret,root,noc,icac,Some(CanonAeadKeyRef::new(&r.ipk)),r.vendor,r.local_node)
         .is_ok_and(|f| f.node_id()==r.local_node))
+}
+
+/// Independent board-owned commissioning/recovery runtime. No imported
+/// fabric, config mutation, lamp commands or unattended pairing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_matter_pair_impl(request:*const Request,issuer:*const [u8;32],
+    fd:i32,code:*mut u8,len:usize,recover:u64,mode:u8,net:*const u8,net_len:usize,password:*const u8,password_len:usize)->u64{
+    crate::commission::stage(1);
+    if mode>3||(recover!=0&&mode!=0&&mode!=3)||(recover==0&&mode==3){return 0;}
+    #[cfg(not(feature="matter-ble"))]
+    {let _=(net,net_len,password,password_len);if mode==1||mode==2{return 0;}}
+    let (Some(r),Some(issuer))=(unsafe{request.as_ref()},unsafe{issuer.as_ref()})else{return 0;};
+    if !(unsafe{lh_matter_validate_issuer_impl(r,issuer)}){return 0;}
+    let (Some(root),Some(noc),Some(icac))=(r.root.get(..r.root_len as usize),r.noc.get(..r.noc_len as usize),r.icac.get(..r.icac_len as usize))else{return 0;};
+    crate::commission::stage(2);
+    let onboarding=if recover==0 {
+        if code.is_null()||len==0||len>255{return 0;}
+        let bytes=unsafe{core::slice::from_raw_parts_mut(code,len)};
+        let parsed=core::str::from_utf8(bytes).map_err(|_|ErrorCode::InvalidData.into()).and_then(|text|crate::onboarding::Onboarding::parse_for(text,if mode==0{crate::onboarding::SetupTransport::OnNetwork}else{crate::onboarding::SetupTransport::Bluetooth}));
+        for byte in bytes{unsafe{core::ptr::write_volatile(byte,0)}}
+        match parsed{Ok(value)=>Some(value),Err(_)=>return 0}
+    }else{None};
+    let secret=CanonPkcSecretKeyRef::new(&r.key);
+    let crypto=default_crypto(EspRng,secret);
+    let details=BasicInfoConfig::new();
+    let mut storage=Box::<Matter>::new_uninit();
+    storage.init_with(Matter::init(&details,BasicCommData{password:Spake2pVerifierPassword::new(),discriminator:0}.into(),&ControllerOnly,0));
+    let storage=unsafe{storage.assume_init()};let matter=&*storage;
+    let index=match matter.with_state(|state|{
+        let f=state.fabrics.add(&crypto,secret,root,noc,icac,Some(CanonAeadKeyRef::new(&r.ipk)),r.vendor,r.local_node)?;
+        if f.node_id()!=r.local_node{return Err(ErrorCode::InvalidData.into());}Ok::<_,Error>(f.fab_idx())
+    }){Ok(idx)=>idx,Err(_)=>return 0};
+    crate::commission::stage(3);
+    let mut journal=crate::commission::VaultJournal{root,local:r.local_node};
+    #[cfg(feature="matter-ble")]
+    if mode==1||mode==2 {
+        if net.is_null()||net_len==0||net_len>254||password.is_null()||password_len>64{return 0;}
+        let network_bytes=unsafe{core::slice::from_raw_parts(net,net_len)};
+        let password_bytes=unsafe{core::slice::from_raw_parts(password,password_len)};
+        let network=if mode==1{crate::fresh_network::FreshNetwork::wifi(network_bytes,password_bytes)}
+            else{crate::fresh_network::FreshNetwork::thread(network_bytes)};
+        let (Ok(network),Some(code))=(network,onboarding.as_ref())else{return 0;};
+        return poll_pinned(Box::pin(async{
+            let transaction=crate::commission::fresh_over_ble(matter,&crypto,&crate::dcl_trust::BoardLookup,&mut journal,index,
+                CanonPkcSecretKeyRef::new(issuer),code,&network,Udp(fd),Udp(fd),NoNetwork);
+            match select(discovery::run(matter,&crypto),embassy_time::with_timeout(Duration::from_secs(170),transaction)).await{
+                Either::Second(Ok(Ok(node)))=>node,_=>0,
+            }
+        }).as_mut());
+    }
+    let transaction=async{
+        if let Some(code)=onboarding.as_ref(){
+            crate::commission::stage(4);
+            let addr=discovery::commissionable(matter,code).await?;
+            crate::commission::on_network(matter,&crypto,&crate::dcl_trust::BoardLookup,&mut journal,index,
+                CanonPkcSecretKeyRef::new(issuer),addr,code).await
+        }else if mode==3{
+            inventory(matter,&crypto,index,&journal,recover).await?;Ok(recover)
+        }else{
+            crate::commission::reconcile_pending(matter,&crypto,&mut journal,index,recover).await?;Ok(recover)
+        }
+    };
+    poll_pinned(Box::pin(async{
+        match select(matter.run(&crypto,Udp(fd),Udp(fd),NoNetwork),select(discovery::run(matter,&crypto),
+            embassy_time::with_timeout(Duration::from_secs(if recover==0{170}else{30}),transaction))).await{
+            Either::Second(Either::Second(Ok(Ok(node))))=>node,_=>0,
+        }
+    }).as_mut())
+}
+
+/// Read-only Descriptor inventory for a confirmed peer on the owned fabric.
+/// No name, serial, setup code, address hints, or arbitrary attribute values
+/// enter the console output. A profile is a hint, not an automatic binding.
+async fn inventory<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,
+    journal:&crate::commission::VaultJournal<'_>,node:u64)->Result<(),Error>{
+    use rs_matter::{clusters::desc::DescriptorClient as _,dm::clusters::decl::basic_information::BasicInformationClient as _,sc::ExchangeInitiator,transport::TransportPreference};
+    use crate::commission::PeerJournal;
+    crate::commission::stage(17);
+    let entry=journal.lookup(journal.local,journal.root,node)?;
+    if entry.state!=crate::peer_journal::CONFIRMED{return Err(ErrorCode::InvalidState.into());}
+    let ex=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?;
+    let vid=ex.basic_information().vendor_id_read(0).await?;
+    let pid=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?
+        .basic_information().product_id_read(0).await?;
+    if vid!=entry.vid||pid!=entry.pid{return Err(ErrorCode::InvalidData.into());}
+    let parts=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?
+        .descriptor().parts_list_read_with(0,|list|{
+            let mut endpoints=alloc::vec::Vec::new();
+            for endpoint in list?.iter(){let endpoint=endpoint?;
+                if endpoint==0||endpoint==u16::MAX||endpoints.contains(&endpoint)||endpoints.len()>=32{return Err(ErrorCode::InvalidData.into());}
+                endpoints.push(endpoint);
+            }
+            Ok::<_,Error>(endpoints)
+        }).await??;
+    let mut reports=alloc::vec::Vec::new();
+    for endpoint in parts{
+        let mut flags=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?
+            .descriptor().server_list_read_with(endpoint,|list|{
+                let mut flags=0u8;
+                for (i,c) in list?.iter().enumerate(){if i>=128{return Err(ErrorCode::InvalidData.into());}
+                    flags|=match c?{0x0006=>1,0x0008=>2,0x0300=>4,0x003b=>8,_=>0};
+                }Ok::<_,Error>(flags)
+            }).await??;
+        if flags&4!=0 {
+            // Advertised Color Control does not imply a temperature attribute.
+            if let Ok(caps)=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?
+                .color_control().color_capabilities_read(endpoint).await{
+                flags|=16; // capability read succeeded
+                if caps.contains(color_control::ColorCapabilitiesBitmap::COLOR_TEMPERATURE){flags|=32;}
+            }
+        }
+        // Confirm a complete readback for the strongest usable lamp profile,
+        // never issuing an OnOff/level/color command. If the white read fails
+        // (e.g. RGB mode) preserve only a separately verified lower profile.
+        let mut verified=0;
+        if flags&1!=0 {
+            let session=matter.transport().with_sessions(|sessions|sessions.iter().find(|s|
+                matches!(s.get_session_mode(),SessionMode::Case{..})&&!s.is_expired()&&
+                s.get_local_fabric_idx()==index.get()&&s.get_peer_node_id()==Some(node)).map(|s|s.id()));
+            if let Some(session)=session {
+                for profile in [1u8,2,3] {
+                    if (profile==1&&(flags&0x37)!=0x37)||(profile==2&&flags&2==0){continue;}
+                    if matches!(select(read_lamp(matter,crypto,session,endpoint,profile),Timer::after_secs(5)).await,Either::First(Ok(_))){verified=profile;break;}
+                }
+            }
+        }
+        reports.push((endpoint,flags,verified));
+    }
+    unsafe{lh_matter_inventory_begin(journal.local,node,reports.len() as u8)};
+    for (endpoint,flags,profile) in reports{unsafe{lh_matter_inventory_endpoint(journal.local,node,endpoint,flags,profile)}}
+    crate::commission::stage(18);Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -318,7 +495,7 @@ async fn read_white<C: Crypto>(matter: &Matter<'_>, crypto: &C, session: u32, ep
     let max=ex()?.color_control().color_temp_physical_max_mireds_read(ep).await?;
     let mired=ex()?.color_control().color_temperature_mireds_read(ep).await?;
     let mode=ex()?.color_control().color_mode_read(ep).await?;
-    if min==0 || max<min || mired<min || mired>max || mode!=color_control::ColorModeEnum::ColorTemperatureMireds {
+    if min==0 || max<min || max>65279 || mired<min || mired>max || mode!=color_control::ColorModeEnum::ColorTemperatureMireds {
         return Err(ErrorCode::InvalidData.into());
     }
     Ok(White {on,level,mired,min,max})

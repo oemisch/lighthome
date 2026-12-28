@@ -30,3 +30,8 @@ bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endp
 bool lh_watch_managed_snapshot(unsigned slot,lh_managed_reading_t *out);
 bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command);
 void lh_watch_managed_stop(void);
+
+// Exclusive read-only probe; call with the same Zigbee lock as managed lanes.
+bool lh_watch_probe_begin(const uint8_t ieee[8],uint8_t endpoint,uint8_t profile);
+bool lh_watch_probe_snapshot(lh_managed_reading_t *out);
+void lh_watch_probe_end(void);

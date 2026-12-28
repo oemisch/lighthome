@@ -9,15 +9,19 @@ crate-type = ["rlib", "staticlib"]
 
 [features]
 firmware = []
-discovery-tests = ["dep:rs-matter"]
-matter-firmware = ["firmware", "dep:rs-matter", "dep:rand_core", "dep:embassy-time", "dep:embassy-time-driver", "dep:embassy-time-queue-utils", "dep:critical-section"]
+discovery-tests = ["dep:rs-matter", "dep:der"]
+matter-firmware = ["firmware", "dep:rs-matter", "dep:der", "dep:rand_core", "dep:embassy-time", "dep:embassy-time-driver", "dep:embassy-time-queue-utils", "dep:critical-section"]
+
+matter-ble = ["matter-firmware"]
 
 [dependencies]
 badlicht = { path = "../../..", features = ["embedded"] }
 serde = { version = "=1.0.230", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["alloc"] }
+sha2 = { version = "=0.11.3", default-features = false }
 
-rs-matter = { version = "=0.5.1", default-features = false, features = ["alloc", "rustcrypto"], optional = true }
+rs-matter = { version = "=0.5.1", default-features = false, features = ["alloc", "rustcrypto", "max-sessions-32"], optional = true }
+der = { version = "=0.8.3", default-features = false, features = ["oid"], optional = true }
 rand_core = { version = "=0.10.1", optional = true }
 embassy-time = { version = "=0.5.2", optional = true }
 embassy-time-driver = { version = "=0.2.3", features = ["tick-hz-1_000_000"], optional = true }

@@ -3,8 +3,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../main/rules.h"
+#include "../main/config.h"
 #include <assert.h>
 
 void *lh_alloc(size_t size, size_t align)
@@ -28,8 +30,16 @@ static void capture(uint8_t slot, lh_command_t command, void *context)
     out->command = command;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--validate-topology") == 0) {
+        uint8_t input[8193], lamps = 0, wheels = 0;
+        size_t len = fread(input, 1, sizeof(input), stdin);
+        if (ferror(stdin) || !lh_config_summary(input, len, &lamps, &wheels)) return 1;
+        printf("Firmware topology parser accepted %u lamps and %u wheels\n", lamps, wheels);
+        return 0;
+    }
+    assert(argc == 1);
     for (unsigned i = 0; i < 100; ++i) {
         uint32_t result = lh_rules_self_test();
         if (result != 0) {

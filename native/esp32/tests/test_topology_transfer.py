@@ -1,7 +1,10 @@
 """Synthetic topology transport/plan validation; no real serial device."""
 import importlib.util
+import hashlib
 import pathlib
 import unittest
+import sys
+sys.path.insert(0,str(pathlib.Path(__file__).parents[1]))
 
 spec = importlib.util.spec_from_file_location("topology_transfer", pathlib.Path(__file__).parents[1] / "topology-transfer.py")
 module = importlib.util.module_from_spec(spec)
@@ -23,14 +26,19 @@ class TopologyTransfer(unittest.TestCase):
             'effective.colorProfile={"warmKelvin":null,"brightKelvin":3000,"gamma":1.2,"rgbSplit":0.4,"rgb":[[255,104,18],[255,152,57],[255,180,119]]}',
             "Candidate topology to be applied:",
             candidate.decode(),
+            f"plan.sha256={hashlib.sha256(candidate).hexdigest()}",
             "lighthome> ",
         ]
-        revision, changed, _, _ = module.verify_plan(lines, candidate)
+        revision, changed, _, _, digest = module.verify_plan(lines, candidate)
         self.assertEqual(revision, 17)
         self.assertTrue(changed)
+        self.assertEqual(digest, hashlib.sha256(candidate).hexdigest())
         for wrong in (b'{"lamps":[]}', b'{}'):
             with self.assertRaises(ValueError):
                 module.verify_plan(lines, wrong)
+        lines[4] = "plan.sha256=" + "0"*64
+        with self.assertRaises(ValueError):
+            module.verify_plan(lines, candidate)
 
 
 if __name__ == "__main__":

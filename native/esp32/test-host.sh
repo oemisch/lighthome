@@ -12,3 +12,20 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
     -I tests/mock_sdk tests/zigbee_watch_test.c main/zigbee_watch.c \
     "$target_dir/release/liblighthome_embedded.a" -lm -o "$target_dir/zigbee-watch-test"
 "$target_dir/zigbee-watch-test"
+
+"${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror \
+    tests/dcl_path_test.c -o "$target_dir/dcl-path-test"
+"$target_dir/dcl-path-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/zigbee_inventory_test.c -o "$target_dir/zigbee-inventory-test"
+"$target_dir/zigbee-inventory-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/zigbee_start_policy_test.c -o "$target_dir/zigbee-start-policy-test"
+"$target_dir/zigbee-start-policy-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/hidden_input_test.c main/hidden_input_reader.c -o "$target_dir/hidden-input-test"
+"$target_dir/hidden-input-test"
+
+"${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I tests/mock_vault_sdk \
+    tests/config_test.c main/hidden_input_reader.c "$target_dir/release/liblighthome_embedded.a" -lm -o "$target_dir/config-test"
+"$target_dir/config-test"

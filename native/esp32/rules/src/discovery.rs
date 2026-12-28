@@ -5,7 +5,7 @@ use super::*;
 use rs_matter::{
     fabric::Fabrics, icd::IcdAdvertisement,
     transport::{Transport,TransportHost,session::Sessions,network::{
-        MatterLocalService,MatterRemoteService,mdns::builtin::{BuiltinMdns,Host},
+        MatterLocalService,MatterRemoteService,mdns::{CommissionableFilter,MdnsBrowseQuery,MdnsBrowseMatch,builtin::{BuiltinMdns,Host}},
     }},
 };
 use core::net::Ipv4Addr;
@@ -52,4 +52,44 @@ pub(super) async fn resolve(matter:&Matter<'_>,index:NonZeroU8,node:u64)->alloc:
         Either::First(Ok(result))=>result.addrs.iter().copied().collect(),
         _=>alloc::vec::Vec::new(),
     }
+}
+
+
+// Use only the unique matching instance. DNS results remain untrusted
+// hints until PASE and the production attestation gate.
+#[allow(dead_code)]
+pub(super) async fn commissionable(matter:&Matter<'_>,code:&crate::onboarding::Onboarding)->Result<Address,Error>{
+    commissionable_candidates(matter,code.filter().clone()).await?
+        .into_iter().next().map(Address::Udp).ok_or(ErrorCode::NotFound.into())
+}
+
+/// Find one commissionable instance for a discriminator from a locally parsed
+/// setup payload. Discovery is unauthenticated; only PASE and production
+/// attestation may authorize this candidate. No passcode enters DNS-SD.
+#[allow(dead_code)] // caller is gated on production trust provisioning
+pub(super) async fn commissionable_candidates(matter:&Matter<'_>,mut filter:CommissionableFilter)
+    ->Result<alloc::vec::Vec<SocketAddr>,Error>{
+    match (filter.discriminator,filter.short_discriminator){
+        (Some(d),None) if d<=4095=>{},
+        (None,Some(d)) if d<=15=>{},
+        _=>return Err(ErrorCode::InvalidData.into()),
+    }
+    filter.commissioning_mode_only=true;
+    let mut found=crate::discovery_policy::UniqueCommissionable::default();
+    let query=MdnsBrowseQuery::Commissionable(filter);
+    match select(matter.transport().browse(&query,2500,|entry|{
+        if let MdnsBrowseMatch::Commissionable{id}=entry{found.observe(id);}
+    }),Timer::after_secs(10)).await {
+        Either::First(result)=>result?,
+        Either::Second(())=>return Err(ErrorCode::Failure.into()),
+    }
+    let id=found.sole().ok_or(ErrorCode::NotFound)?;
+    let resolved=match select(matter.transport().resolve(MatterRemoteService::Commissionable{id},2500),
+        Timer::after_secs(6)).await {
+        Either::First(result)=>result?,
+        Either::Second(())=>return Err(ErrorCode::Failure.into()),
+    };
+    let addrs=crate::discovery_policy::candidates(resolved.addrs.iter().copied(),None,unsafe{lh_wifi_scope()});
+    if addrs.is_empty(){return Err(ErrorCode::NotFound.into());}
+    Ok(addrs)
 }

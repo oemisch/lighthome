@@ -1,0 +1,12 @@
+menu "LightHome"
+    config LIGHTHOME_EXPERIMENTAL_MATTER_BLE
+        bool "Build the experimental Matter BLE commissioner transport"
+        depends on BT_NIMBLE_ENABLED && BT_NIMBLE_ROLE_CENTRAL
+        depends on BT_NIMBLE_ROLE_OBSERVER && BT_NIMBLE_GATT_CLIENT
+        default n
+        help
+            Compiles the BLE transport and fresh-device transaction.
+            Enables the experimental fabric-pair-ble command, but does not
+            initialize Bluetooth during normal boot. Direct production trust
+            checks and explicit operator action are required.
+endmenu

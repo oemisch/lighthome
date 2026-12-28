@@ -4,9 +4,32 @@
 
 extern crate alloc;
 mod ffi;
+mod peer_journal;
+#[cfg(any(test,feature="matter-firmware"))]
+mod cancel_poll;
 pub mod config;
 #[cfg(any(test,feature="matter-firmware"))]
 mod discovery_policy;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod fabric;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod attestation;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod dcl;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod dcl_trust;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod crl;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod crl_signer;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod onboarding;
+#[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
+mod fresh_network;
+#[cfg(feature = "matter-ble")]
+mod ble_commissioning;
+#[cfg(feature = "matter-firmware")]
+mod commission;
 #[cfg(feature = "matter-firmware")]
 mod matter;
 #[cfg(feature = "matter-firmware")]

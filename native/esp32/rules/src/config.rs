@@ -6,7 +6,9 @@ use serde::{Deserialize,Serialize};
 use crate::{ColorCurve, Engine, LampConfig, Position, MAX_LAMPS, MAX_WHEELS};
 
 pub const MAX_CONFIG_BYTES: usize = 8192;
-pub const MAX_MATTER_PEERS: usize = 12; // reserve session table capacity for CASE setup
+pub const MAX_MATTER_PEERS: usize = MAX_LAMPS + MAX_WHEELS; // 24 configured peers, 32 SDK sessions
+#[cfg(feature="matter-firmware")]
+const _:()=assert!(rs_matter::transport::session::MAX_SESSIONS>=MAX_MATTER_PEERS+4);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all="lowercase")]
 pub enum Profile { White, Level, Outlet }
@@ -136,6 +138,16 @@ impl Config {
         engine
     }
 }
+/// SHA-256 binds a reviewed plan to its exact public JSON or sealed record bytes. This is
+/// not a signature, nor a substitute for revision and topology validation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_plan_digest(bytes:*const u8,len:usize,out:*mut u8)->bool {
+    use sha2::{Digest,Sha256};
+    if bytes.is_null() || out.is_null() || len==0 || len>MAX_CONFIG_BYTES {return false;}
+    let hash=Sha256::digest(unsafe{core::slice::from_raw_parts(bytes,len)});
+    unsafe{core::ptr::copy_nonoverlapping(hash.as_ptr(),out,32);}
+    true
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lh_config_validate(bytes:*const u8,len:usize)->bool{
     if bytes.is_null() || len>MAX_CONFIG_BYTES {return false;}
@@ -178,6 +190,19 @@ pub unsafe extern "C" fn lh_config_boot_valid(data:*const u8,len:usize,local:u64
         config.lamps.iter().any(|l|matches!(l.peer,Peer::Matter(p) if p.node==local)){return false;}
     unsafe{*zigbee=config.lamps.iter().any(|l|l.enabled && matches!(l.peer,Peer::Zigbee(_)));}true
 }
+/// A board-owned topology may reference only authenticated, confirmed peers.
+/// Imported lab fabrics retain their existing separate validation path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_config_owned_peers_valid(data:*const u8,len:usize,local:u64,
+    ledger:*const crate::peer_journal::Ledger)->bool{
+    if data.is_null()||len>MAX_CONFIG_BYTES{return false;}
+    let Some(ledger)=(unsafe{ledger.as_ref()})else{return false;};
+    let Ok(config)=Config::parse(unsafe{core::slice::from_raw_parts(data,len)})else{return false;};
+    let confirmed=|node|ledger.lookup(local,node).is_some_and(|entry|entry.state==crate::peer_journal::CONFIRMED);
+    config.wheels.iter().all(|w|confirmed(w.peer.node))&&config.lamps.iter().all(|lamp|match lamp.peer{
+        Peer::Zigbee(_)=>true,Peer::Matter(peer)=>confirmed(peer.node),
+    })
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -203,6 +228,29 @@ mod tests{
         assert!(zigbee);
         assert!(!unsafe{lh_config_boot_valid(no_hint.as_ptr(),no_hint.len(),201,&mut zigbee)});
         assert!(Config::parse(text.replace("fd00::10","::").as_bytes()).is_err());
+    }
+    #[test]fn owned_topology_requires_completed_peer_membership(){
+        use crate::peer_journal::{Ledger,lh_peer_ledger_reserve,lh_peer_ledger_transition,COMPLETION_PENDING,CONFIRMED};
+        // Ledger is an all-zero initial persistent representation, validated
+        // by the public FFI just as it is on a freshly created fabric.
+        let mut ledger:Ledger=unsafe{core::mem::zeroed()};
+        let topology=core::str::from_utf8(SAMPLE).unwrap().replace("\"101\"","\"1\"").replace("\"201\"","\"2\"").replace("\"202\"","\"3\"");
+        let check=|ledger:&Ledger|unsafe{lh_config_owned_peers_valid(topology.as_ptr(),topology.len(),20,ledger)};
+        assert!(!check(&ledger));
+        for i in 1..=3{assert_eq!(unsafe{lh_peer_ledger_reserve(&mut ledger,20,1,1)},i);}
+        assert!(!check(&ledger));
+        for i in 1..=3{assert!(unsafe{lh_peer_ledger_transition(&mut ledger,20,i,COMPLETION_PENDING)});}
+        assert!(!check(&ledger));
+        for i in 1..=3{assert!(unsafe{lh_peer_ledger_transition(&mut ledger,20,i,CONFIRMED)});}
+        assert!(check(&ledger));
+    }
+    #[test]fn full_matter_topology_fits_configured_session_budget(){
+        let lamps=(0..MAX_LAMPS).map(|i|serde_json::json!({"id":alloc::format!("lamp-{i}"),
+            "peer":{"type":"matter","node":alloc::format!("{}",i+1)},"endpoint":1,"profile":"level"})).collect::<Vec<_>>();
+        let wheels=(0..MAX_WHEELS).map(|i|serde_json::json!({"id":alloc::format!("wheel-{i}"),
+            "node":alloc::format!("{}",MAX_LAMPS+i+1),"positions":[{},{},{}]})).collect::<Vec<_>>();
+        let json=serde_json::to_vec(&serde_json::json!({"lamps":lamps,"wheels":wheels})).unwrap();
+        let config=Config::parse(&json).unwrap();assert_eq!(config.lamps.len()+config.wheels.len(),MAX_MATTER_PEERS);
     }
     #[test]fn rejects_invalid_topology(){
         let text=core::str::from_utf8(SAMPLE).unwrap();

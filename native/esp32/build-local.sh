@@ -25,4 +25,4 @@ done
 # Use already installed, lockfile-pinned libraries. No registry discovery here.
 export IDF_COMPONENT_MANAGER=0
 . "$tools/esp-idf/export.sh"
-exec "$repo/native/esp32/build.sh"
+exec "$repo/native/esp32/build.sh" "$@"

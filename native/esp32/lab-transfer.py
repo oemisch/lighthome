@@ -10,6 +10,8 @@ import re
 import sys
 import time
 
+from console_sync import synchronize_console, wait_for
+
 PROMPTS = (
     ("Lab controller private key (hex)", "privateKey", 32, 32),
     ("Lab fabric IPK (hex)", "identityProtectionKey", 16, 16),
@@ -35,19 +37,6 @@ def parse_export(raw, role):
             raise ValueError("invalid credential field")
         fields.append(value)
     return node, peer, vendor, fields
-
-
-def wait_for(port, token, timeout=15):
-    # Bound memory; never echo arbitrary device output (may include private data).
-    deadline = time.monotonic() + timeout
-    window = bytearray()
-    while time.monotonic() < deadline:
-        window.extend(port.read(1))
-        if token in window:
-            return
-        if len(window) > 1024:
-            del window[:-512]
-    raise TimeoutError("expected console prompt not received")
 
 
 def unicast(address):
@@ -85,8 +74,8 @@ def command_for(action, address, port, peer, endpoint, node, vendor, target=""):
 
 
 def matching_boot_plan(line, revision):
-    match = re.fullmatch(r"boot plan revision=(\d+) zigbee_resume=[01] credentials=validated; apply explicitly to arm next boot \(no restart\)", line)
-    return bool(match and int(match.group(1)) == revision)
+    match = re.fullmatch(r"boot plan revision=(\d+) zigbee_resume=[01] credentials=validated plan_id=([0-9a-f]{64}); apply explicitly \(no restart\)", line)
+    return match.group(2) if match and int(match.group(1)) == revision else None
 
 
 def main():
@@ -105,6 +94,8 @@ def main():
     parser.add_argument("--target-endpoint", type=int)
     parser.add_argument("--target-position", type=int)
     parser.add_argument("--target-profile", choices=("white","level","outlet"), default="white")
+    parser.add_argument("--console-idle", action="store_true",
+                        help="Allow Enter fallback only after visually confirming a blank ordinary board prompt")
     args = parser.parse_args()
     address = unicast(args.ipv6)
     detached = args.action in ("route", "managed")
@@ -129,9 +120,7 @@ def main():
     port.rts = False
     port.port = args.serial_port
     with port:
-        port.reset_input_buffer()
-        port.write(b"\r")
-        wait_for(port, b"lighthome> ")
+        synchronize_console(port, args.console_idle)
         command = command_for(args.action,address,args.port,peer,args.endpoint,node,vendor,target)
         port.write(command.encode("ascii"))
         prompts_done=False
@@ -166,8 +155,10 @@ def main():
                     continue
                 line = pending.decode("ascii", errors="ignore").strip()
                 pending.clear()
-                if args.action=="boot-plan" and matching_boot_plan(line,args.endpoint):
+                plan_id=matching_boot_plan(line,args.endpoint) if args.action=="boot-plan" else None
+                if plan_id:
                     print(line,flush=True)
+                    print(f"Review, then separately use boot-apply {args.endpoint} {plan_id} within five minutes.",flush=True)
                     success=True
                 if args.action=="managed" and re.fullmatch(r"Matter controller started lamps=\d+ wheels=\d+ \(connecting\)",line):
                     print(line,flush=True)
@@ -199,5 +190,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception:
-        print("Lab transfer failed. Check the local lab export, board console, Wi-Fi and address.", file=sys.stderr)
+        print("Lab transfer failed. Check the local lab export, board console, Wi-Fi and address. Use --console-idle only after inspecting a blank ordinary prompt.", file=sys.stderr)
         sys.exit(1)

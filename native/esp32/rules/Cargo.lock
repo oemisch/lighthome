@@ -839,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "badlicht",
  "critical-section",
+ "der",
  "embassy-time",
  "embassy-time-driver",
  "embassy-time-queue-utils",
@@ -846,6 +847,7 @@ dependencies = [
  "rs-matter",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

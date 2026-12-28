@@ -2,8 +2,6 @@
 #include "matter.h"
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
 #include <stdatomic.h>
 #include "esp_console.h"
 #include "esp_event.h"
@@ -14,37 +12,6 @@
 
 static esp_netif_t *station;
 static atomic_bool started, associated;
-
-void lh_wipe(void *ptr, size_t len) {
-    volatile unsigned char *p = ptr;
-    while (len--) *p++ = 0;
-}
-
-bool lh_hidden_input(const char *prompt, char *out, size_t capacity) {
-    if (!capacity) return false;
-    lh_wipe(out, capacity);
-    printf("%s (hidden; Ctrl-C cancels): ", prompt);
-    fflush(stdout);
-    size_t pos = 0;
-    bool valid = true;
-    for (;;) {
-        unsigned char c;
-        int n = read(STDIN_FILENO, &c, 1);
-        if (n != 1) {
-            if (n < 0 && errno != EAGAIN && errno != EINTR) { valid = false; break; }
-            vTaskDelay(1);
-            continue;
-        }
-        if (c == 3 || c == 4) { valid = false; break; }
-        if (c == '\n' || c == '\r') break;
-        if (c == 8 || c == 127) { if (pos) out[--pos] = 0; continue; }
-        if (c < 32 || pos >= capacity - 1) { valid = false; continue; }
-        out[pos++] = (char)c;
-    }
-    puts("");
-    if (!valid) lh_wipe(out, capacity);
-    return valid;
-}
 
 static void connected(void *arg, esp_event_base_t base, int32_t event, void *data) {
     (void)arg; (void)base; (void)data;
@@ -167,6 +134,15 @@ static int wifi_start(int argc,char **argv) {
     return !ok;
 }
 
+static int wifi_retry(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1 || !started || lh_matter_route_busy()) return 1;
+    if (lh_wifi_ready()) {puts("Wi-Fi already ready.");return 0;}
+    lh_wifi_reconnect();
+    puts("Wi-Fi retry requested using existing RAM configuration; check wifi-status.");
+    return 0;
+}
+
 static int wifi_stop(int argc, char **argv) {
     (void)argv;
     if (argc != 1 || !started || lh_matter_route_busy()) return 1;
@@ -185,6 +161,7 @@ void lh_wifi_register_console(void) {
     const esp_console_cmd_t cmds[] = {
         {.command="wifi-start", .help="Connect to lab Wi-Fi [5g|2g|auto] (hidden prompts, RAM only)", .func=wifi_start},
         {.command="wifi-status", .help="Check Wi-Fi and IPv6 readiness", .func=wifi_status},
+        {.command="wifi-reconnect", .help="Retry idle station using existing RAM configuration", .func=wifi_retry},
         {.command="wifi-stop", .help="Stop Wi-Fi", .func=wifi_stop},
     };
     for (size_t i=0; i<sizeof(cmds)/sizeof(cmds[0]); ++i) ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
