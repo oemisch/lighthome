@@ -21,7 +21,7 @@ void *lh_alloc(size_t size, size_t align)
 {
     if (align < sizeof(void *)) align = sizeof(void *);
     // Large Rust state/futures have no DMA or ISR requirements. Prefer the
-    // board's 8 MiB PSRAM, leaving contiguous internal RAM for radio drivers
+    // board's PSRAM, leaving contiguous internal RAM for radio drivers
     // and the Matter FreeRTOS stack. Retain the checked internal fallback.
     if (size >= 256) {
         void *external=heap_caps_aligned_alloc(align,size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);

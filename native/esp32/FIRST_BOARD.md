@@ -14,7 +14,7 @@ fabric keys, serial logs with secrets or household-specific identifiers in Git.
 ## 1. Flash and identify the board
 
 - [ ] Verify the actual ESP32-C5 module, flash capacity (build assumes 16 MiB),
-  PSRAM (board listing says 8 MiB), USB data cable and serial device. Use the
+  fitted PSRAM variant (4 MiB for N16R4), USB data cable and serial device. Use the
   SDK's read-only board/flash identification before flashing. Disconnect
   unrelated USB serial boards.
 - [ ] Build at the repository root with `native/esp32/build-local.sh`.
