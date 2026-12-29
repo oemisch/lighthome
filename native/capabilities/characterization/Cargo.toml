@@ -1,0 +1,10 @@
+[package]
+name = "lighthome-capabilities-characterization"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+lighthome-capabilities = { path = ".." }
+lighthome-embedded = { path = "../../esp32/rules" }
+serde_json = "=1.0.157"

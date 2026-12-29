@@ -1,0 +1,101 @@
+//! Host-only test harness; not included in either production controller.
+#[cfg(test)]
+mod tests {
+    use lighthome_capabilities::{Action, Capability};
+    use lighthome_embedded::{
+        Engine, LampConfig, Position,
+        config::{Config, Profile},
+    };
+    use serde_json::{Value, json};
+
+    fn topology(lamps: Vec<Value>, dim: Vec<&str>, power: Vec<&str>) -> Value {
+        json!({"lamps": lamps, "wheels": [{"id":"wheel", "node":"90",
+            "positions":[{"dim":dim,"power":power},{},{}]}]})
+    }
+
+    fn lamp(id: &str, profile: &str, node: &str, enabled: Option<bool>) -> Value {
+        let mut v = json!({"id":id,"peer":{"type":"matter","node":node},
+                           "endpoint":1,"profile":profile});
+        if let Some(enabled) = enabled {
+            v["enabled"] = json!(enabled);
+        }
+        v
+    }
+
+    fn parse(value: Value) -> Result<Config, &'static str> {
+        Config::parse(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn esp_parser_and_engine_match_matrix() {
+        for profile in ["outlet", "level", "white", "rgb"] {
+            for enabled in [None, Some(false), Some(true)] {
+                for action in [Action::Dim, Action::Power] {
+                    let (dim, power) = match action {
+                        Action::Dim => (vec!["fixture"], vec![]),
+                        Action::Power => (vec![], vec!["fixture"]),
+                    };
+                    let capability = Capability::from_on_off_only(profile == "outlet");
+                    let parsed = parse(topology(
+                        vec![lamp("fixture", profile, "42", enabled)],
+                        dim,
+                        power,
+                    ));
+                    assert_eq!(
+                        parsed.is_ok(),
+                        capability.supports(action),
+                        "{profile} {enabled:?} {action:?}"
+                    );
+                    if let Ok(config) = parsed {
+                        assert_eq!(config.lamps[0].enabled, enabled.unwrap_or(true));
+                        assert_eq!(
+                            config.lamps[0].profile == Profile::Outlet,
+                            profile == "outlet"
+                        );
+                        let engine = config.engine(1000);
+                        let endpoint = if action == Action::Power { 3 } else { 1 };
+                        assert_eq!(
+                            engine.targets(0, endpoint) != 0,
+                            capability.eligible(action, enabled.unwrap_or(true))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn esp_mixed_groups_exclude_disabled_at_runtime_not_validation() {
+        let config = parse(topology(
+            vec![
+                lamp("white", "white", "42", Some(true)),
+                lamp("outlet", "outlet", "43", Some(true)),
+                lamp("disabled", "rgb", "44", Some(false)),
+            ],
+            vec!["white", "disabled"],
+            vec!["white", "outlet", "disabled"],
+        ))
+        .unwrap();
+        assert_eq!(config.wheels[0].positions[0].dim, 0b101);
+        assert_eq!(config.wheels[0].positions[0].power, 0b111);
+        let engine = config.engine(1000);
+        assert_eq!(engine.targets(0, 1), 0b001);
+        assert_eq!(engine.targets(0, 3), 0b011);
+    }
+
+    #[test]
+    fn esp_engine_rejects_disabled_outlet_as_dim_target_and_unknown_slot() {
+        let mut engine = Engine::new(1000);
+        assert!(engine.configure_lamp(
+            0,
+            LampConfig {
+                enabled: false,
+                on_off_only: true
+            }
+        ));
+        assert!(!engine.configure_wheel(0, [Position { dim: 1, power: 0 }; 3]));
+        assert!(!engine.configure_wheel(0, [Position { dim: 0, power: 2 }; 3]));
+        assert!(engine.configure_wheel(0, [Position { dim: 0, power: 1 }; 3]));
+        assert_eq!(engine.targets(0, 3), 0);
+    }
+}
