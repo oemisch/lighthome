@@ -1,8 +1,9 @@
 # Shared target capability — review checkpoint 1
 
 Baseline: `00654eb34066b556c391ecc37fd4aedce3ca4d43`.
-Agreement: `713f6b3:ARCHITECTURE.md`. This is an isolated proposal; no
-existing consumer, manifest, firmware, or platform API has been changed.
+Agreement: `713f6b3:ARCHITECTURE.md`. This section documents the first isolated
+proposal before consumer integration. See checkpoint 2 below for the reviewed
+native service changes.
 
 ## What the candidate represents
 
@@ -72,3 +73,61 @@ native integration, full Node integration suite, or physical test performed.
    before that change. ESP integration remains the embedded maintainer's work.
 4. Agree a new integration baseline, given ongoing embedded changes. Until
    then, do not edit existing consumers or manifests or activate anything.
+
+## Checkpoint 2 — native Linux service integration
+
+The embedded maintainer approved the first API and isolated native integration
+on the new baseline `11032bd9745f2660d54611dee79b0338a67a2a68`. The rebased
+capability module is `1bbcd6e`. Characterization commit `0877044` was compiled
+and passed before the production guard replacements in `375deef`.
+
+The native `service` feature now depends on `lighthome-capabilities`. The
+changes are limited to equivalent configured-capability guards:
+
+- `LampConfig::capability` projects existing `on_off_only`. External color
+  delegation still requires the matching ID, enabled dimmable target and no
+  gateway ID (`eligible(Dim, enabled)`).
+- Matter Level and Temperature command guards exclude configured outlets,
+  as before. Discovery, observation, RGB capability handling and write/readback
+  behavior are unchanged. Configured dim capability does not prove color support.
+- Gateway command guard continues to allow Power for every configured target,
+  and non-power commands only for configured dimmable targets. This is not a
+  new color capability determination.
+- No root, ESP, Node runtime, configuration, migration, deployment or device
+  changes. `route_event` is byte-for-byte identical to `11032bd`. The added test
+  code calls that function and drains its real synthetic Matter/gateway queues.
+
+Native characterization (before and after guard changes):
+
+| Scenario | Observed unchanged routing |
+| --- | --- |
+| No assigned target | No queued jobs |
+| Single active target | Queued gesture; no group state required by router |
+| Two active mixed Matter/gateway targets | All off -> on; any on -> off |
+| Zero/one active member in multi-target group containing disabled members | Group suppressed because state for disabled ID is absent |
+| Enabled member missing its state | Group suppressed |
+| Disabled singleton | Falls through to gateway queue; not a successful command, no corresponding worker |
+| Split power/dim assignment | Correct targets for dim gesture |
+| Invalid outlet dim assignment injected directly into native snapshot | Router queues it; Node validation normally rejects it and downstream command guards are unchanged |
+
+Tests run in an isolated checkout on macOS using the native service build with
+local libcoap, not on a physical Raspberry Pi:
+
+- Baseline native router characterization: 3 passed.
+- Integrated native service: 10 passed, including all 3 characterization tests.
+- Native without service feature: build/test successful (0 tests).
+- Shared no_std library: 1 passed; RISC-V target check successful.
+- Embedded host-only characterization: 3 passed (unchanged embedded consumer).
+- Root Rust: 13 passed; Node configuration: 9 passed on new baseline.
+
+Commands use `cargo test --locked --manifest-path native/Cargo.toml --features
+service` (with existing libcoap development library) and the checkpoint 1
+commands above. Builds were offline; the only dependency lock change in the
+native service is the new local crate. No physical or full Node integration
+suite was run. No deployment took place.
+
+Review required before integrating on main embedded checkout: confirm these
+minimal equivalent guards and the next integration checkpoint. The embedded
+maintainer owns the ESP adaptation. The disabled-group behavior remains a
+separate, intentionally unfixed issue pending explicit joint review. Do not
+apply this series on top of a checkout with unreviewed overlapping changes.
