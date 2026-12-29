@@ -34,6 +34,10 @@ systemctl --user enable --now badlicht.service
 
 Use `~/.local/bin/lighthome` for the terminal menu. On macOS, the included [Pi-Verwaltung.command](Pi-Verwaltung.command) opens it over SSH. Set `BADLICHT_PI_TARGET=user@lighthome.local` if you use a different SSH target.
 
+## SwiftUI apps
+
+Use the SwiftUI app to view device status, tune the color profile, and review configuration changes. It uses SSH on demand through the existing agent CLI. See [macOS setup](macos/README.md) or [iPhone and iPad setup](ios/README.md).
+
 ## Agent workflow
 
 The same configuration is available to an agent and the terminal menu. Read state, produce a small JSON change, validate it, and inspect its revision and diff before applying it.
