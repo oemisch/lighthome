@@ -137,7 +137,7 @@ apply this series on top of a checkout with unreviewed overlapping changes.
 The preceding tables describe historical behavior. The native router tests
 in `cf882b4` reproduced the disabled-member bug on both transports. The Linux
 adapter now captures explicitly disabled IDs before splitting the snapshot
-into transport workers. For power only, it uses the same filtered assignment
+into transport workers. For power, it uses the same filtered assignment
 for the group threshold, state lookup and dispatch. A missing route or state
 does not identify a disabled device.
 
@@ -156,9 +156,22 @@ atomic writes across transports.
 The host comparison runs the unchanged ESP engine for all nine pairs of
 on, off and missing observations with a disabled third assignment. Firmware
 adoption remains with the embedded maintainer after hardware acceptance.
-Dim routing is unchanged. Disabled dim assignments can still occupy native
-gateway queue entries without a corresponding worker.
 
 Run the checkpoint 1 commands and the native service command above. For the
 full Node suite, install the locked dependencies and run `cargo build --locked`
 before `node --test` so the transport tests can spawn the Rust worker.
+
+## Checkpoint 4 — dim queue capacity
+
+The isolated test in `d1bcf45` reproduced a dropped dim gesture when a
+disabled assignment consumed the last available gateway queue slot before
+an enabled lamp. The native router now excludes explicitly disabled IDs
+before dispatch for both actions. A one-slot channel tests both target
+orders, both dim directions and legacy and split assignments. The host
+comparison exercises the ESP engine with either slot disabled. These
+tests establish routing behavior only. A full queue can still reject work.
+
+Outlet validation, unknown ID handling, worker readiness and the wheel
+event decoder are unchanged. Keep device IDs and queue limits in the
+adapters. The next consumer decision is whether to use the shared group
+rule inside the ESP freshness and event checks after hardware acceptance.

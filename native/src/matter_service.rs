@@ -714,7 +714,7 @@ fn route_event(
     let targets = targets
         .ids()
         .iter()
-        .filter(|id| !power || !service.disabled.contains(*id));
+        .filter(|id| !service.disabled.contains(*id));
     let command = if power && targets.clone().nth(1).is_some() {
         if event.kind != 6 || event.count != 1 {
             return;
@@ -1264,11 +1264,12 @@ mod tests {
     }
 
     #[test]
-    fn group_with_disabled_members_is_not_blocked_in_dim_path() {
+    fn dim_dispatch_only_queues_active_members() {
         use serde_json::json;
-        // Unlike power group selection, dim routing does not consult the shared
-        // group state map. Disabled IDs still fall through into the gateway queue,
-        // where no configured worker exists; this is queue behavior, not a write.
+        assert_eq!(
+            characterize_route(json!({"dim":["disabled","disabled-gateway"]}), 1, &[]),
+            (vec![], vec![])
+        );
         assert_eq!(
             characterize_route(
                 json!({"dim":["matter-lamp","disabled","gateway-lamp","disabled-gateway"]}),
@@ -1277,17 +1278,13 @@ mod tests {
             ),
             (
                 vec![("matter-lamp".into(), None)],
-                vec![
-                    ("disabled".into(), None),
-                    ("gateway-lamp".into(), None),
-                    ("disabled-gateway".into(), None)
-                ]
+                vec![("gateway-lamp".into(), None)]
             )
         );
     }
 
     #[test]
-    fn disabled_dim_assignment_can_take_last_gateway_slot() {
+    fn disabled_dim_assignment_preserves_last_gateway_slot() {
         use serde_json::json;
         // A one-slot channel models one remaining slot with no concurrent drain.
         for endpoint in [1, 2] {
@@ -1296,7 +1293,7 @@ mod tests {
                     for position in [json!(targets), json!({"dim":targets})] {
                         assert_eq!(
                             route_with_gateway_capacity(position, endpoint, &[], 1),
-                            (vec![], vec![(targets[0].into(), None)]),
+                            (vec![], vec![("gateway-lamp".into(), None)]),
                             "endpoint={endpoint}, targets={targets:?}"
                         );
                     }
