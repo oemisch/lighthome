@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
+import { wireless } from './wifi.mjs';
 import { administer } from '../esp32/admin.mjs';
 import { check,MigrationError,snapshotGateway } from './inventory.mjs';
 import { initialize,deviceForPair,recordPair,candidate,outstanding } from './session.mjs';
@@ -13,10 +14,10 @@ const usb=fileURLToPath(new URL('./esp-usb.py',import.meta.url));
 const usage=`Usage (from repository root):
   node native/migration/assistant.mjs begin SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
   node native/migration/assistant.mjs status SESSION
-  node native/migration/assistant.mjs pair SESSION GATEWAY_ID SERIAL_PORT --console-idle --physical-acceptance
-  node native/migration/assistant.mjs recover SESSION SERIAL_PORT --console-idle --physical-acceptance
+  node native/migration/assistant.mjs pair SESSION GATEWAY_ID ESP_IP ADMIN_KEYFILE --physical-acceptance
+  node native/migration/assistant.mjs recover SESSION ESP_IP ADMIN_KEYFILE --physical-acceptance
   node native/migration/assistant.mjs candidate SESSION
-  node native/migration/assistant.mjs plan SESSION SERIAL_PORT --console-idle
+  node native/migration/assistant.mjs plan SESSION ESP_IP ADMIN_KEYFILE
 See native/migration/README.md. No live apply, reboot or hub reset.`;
 function privateDir(path,create=false) {
     if(create) { try {mkdirSync(path,{mode:0o700});} catch(e){if(e.code!=='EEXIST')throw e;} }
@@ -85,35 +86,48 @@ async function main([command,name,...args]) {
         let session=readPrivate(file);
         check(session.version===1,'Unknown session version');
         if(command==='status'){check(args.length===0,usage);show(session);return;}
-        if(command==='pair') {
-            check(args.length===4 && args[2]==='--console-idle' && args[3]==='--physical-acceptance',usage);
-            const device=deviceForPair(session,Number(args[0]));
-            const state=board('check',args[1],file);
-            check(await confirm(`Pair only ${device.name || device.role} (${device.model || device.type}). Confirm spare-device tests passed, the ESP worker is stopped, and the specified device is ready to reset. Type YES: `),'Cancelled before opening admission');
-            session={...session,network:state.network,previousJoin:state.previousJoin,pending:device.id};
-            save(file,session);
-            console.error(device.type==='lightbulb'?'When the 60-second window opens, cycle the selected IKEA lamp six times (model-specific reset).':'When the 60-second window opens, reset the selected plug with its model-specific reset button.');
-            const result=board('pair',args[1],file);
-            const next=recordPair(session,result);
-            check(await confirm('Confirm only the selected physical device was reset and joined. Type YES to record this mapping: '),'Mapping not confirmed; admission remains pending');
+        if(command==='pair' || command==='recover') {
+            const recover=command==='recover';
+            const id=recover ? session.pending : Number(args.shift());
+            check(args.length===3 && args[2]==='--physical-acceptance' && id!==null,usage);
+            const [host,key]=args;
+            const usbMode=key==='--console-idle';
+            const wifi=wireless(host,key);
+            const device=deviceForPair({...session,pending:recover ? null : session.pending},id);
+            const label=`${device.name || device.role} (${device.model || device.type}, ID ${id})`;
+            let next;
+            if(recover) {
+                check(usbMode===!session.boot,'Recover via the original admission transport');
+                check(await confirm(`Confirm the same boot, no intervening window and only ${label} was reset. Type YES to inspect without opening: `),'Recovery cancelled');
+                next=usbMode ? recordPair(session,board('recover',host,file)) : await wifi.recover(session);
+            } else {
+                const state=usbMode ? board('check',host,file) : await wifi.prepare(session,id);
+                check(await confirm(`Pair only ${label}. Confirm spare tests passed, routing is stopped and you have exclusive access and a recovery plan. Type YES to open admission: `),'Cancelled before opening admission');
+                if(usbMode) {
+                    session={...session,network:state.network,previousJoin:state.previousJoin,pending:id};
+                    save(file,session);
+                    next=recordPair(session,board('pair',host,file));
+                } else {
+                    next=await wifi.enroll(state,pending=>save(file,pending),()=>{
+                        console.error(`Admission open for up to 60 seconds. Reset only ${label} now following its model instructions.`);
+                    });
+                }
+            }
+            const {endpoint,profile}=next.paired.at(-1).lamp;
+            check(await confirm(`Verified endpoint ${endpoint}, profile ${profile}. Confirm physical identity of ${label}. Type YES to record: `),'Mapping not confirmed; admission remains pending');
             save(file,next);show(next);return;
         }
-        if(command==='recover') {
-            check(args.length===3 && args[1]==='--console-idle' && args[2]==='--physical-acceptance' && session.pending!==null,usage);
-            check(await confirm('Confirm the previous pending window is the last one used on this board, only the intended device was reset, and no other device was enrolled. Type YES to inspect (no new join): '),'Recovery cancelled');
-            const next=recordPair(session,board('recover',args[0],file));
-            save(file,next);show(next);return;
-        }
-        check(command==='candidate' ? args.length===0 : args.length===2 && args[1]==='--console-idle',usage);
+        check(command==='candidate' ? args.length===0 : args.length===2,usage);
         const topology=candidate(session);
         save(out,topology);
         console.log(`Private candidate saved to ${out}`);
         console.log(`${outstanding(session).length} gateway devices not enrolled. ${topology.lamps.filter(l=>l.peer.type==='tradfri').length} roles still require the hub.`);
         if(command==='plan') {
             check(await confirm('Review the private candidate, verify physical mapping and ensure no other maintainer has a pending plan. Type YES to stage only: '),'Plan cancelled');
-            const result=board('plan',args[0],file,out);
+            const result=args[1]==='--console-idle' ? board('plan',args[0],file,out)
+                : await wireless(...args).stage(session,out);
             console.log(JSON.stringify(result,null,2));
-            console.log('Review the effective color curve and plan digest. Apply against this revision separately; restart is a separate operation.');
+            console.log('Verify the effective color curve separately and review the plan digest. Apply against this revision separately; restart is a separate operation.');
         }
     } finally {rmdirSync(lock);}
 }
@@ -121,6 +135,6 @@ try {await main(process.argv.slice(2));} catch(error) {
     // SDK, filesystem and parse errors can contain private payloads. Only emit
     // our own fixed messages, not external errors.
     console.error('Migration assistant stopped. No topology was applied. Inspect the private session before retrying.');
-    console.error(error instanceof MigrationError ? error.message : usage);
+    console.error(error instanceof MigrationError ? error.message : 'Check private paths, controller and admission status before retrying. Do not reset another device.');
     process.exitCode=1;
 }
