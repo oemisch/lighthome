@@ -31,7 +31,7 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "$target_dir/config-test"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_mobile_sdk -I tests/mock_vault_sdk -I main \
-    tests/mobile_api_test.c main/mobile_api.c -o "$target_dir/mobile-api-test"
+    tests/mobile_api_test.c main/mobile_api.c main/zigbee_api.c -o "$target_dir/mobile-api-test"
 "$target_dir/mobile-api-test"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_rio_sdk -I tests/mock_vault_sdk -I main \

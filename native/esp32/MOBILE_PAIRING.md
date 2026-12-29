@@ -87,3 +87,37 @@ prompts. The bridge prints the public operation ID before prompting. Use
 and `apply REV DIGEST` with the same connection options. These public commands
 also work over noninteractive SSH. The board does not run SSH. Both the app
 and bridge use the board's authenticated HTTPS API.
+
+## Zigbee admission on an existing coordinator
+
+The app can offer a separate Zigbee action alongside the Matter camera.
+These six HTTPS operations share the [agent maintenance policy](ADMIN.md#migration-adapter-contract)
+and firmware implementation with the binary admin client. Each uses POST
+with just the current decimal revision string, for example `{"revision":"1"}`.
+A successful response contains `ok=true` and the matching revision. Keep
+network and device identifiers private. Never submit a Matter QR here.
+
+| Path under `/v1/zigbee/` | Response |
+| --- | --- |
+| `status` | `started`, `ready`, `channel`, `failure`, `remaining_ms`, `result` |
+| `resume` | Same fields. Restore only an existing coordinator and poll until ready. |
+| `inventory` | `coordinator`, `pan`, `previous` (16-digit lowercase hex strings, empty previous if none) |
+| `open` | Status with a single bounded window of up to 60 seconds |
+| `close` | Status with zero remaining time |
+| `probe` | `coordinator`, `pan`, `ieee`, `endpoint`, `profile` (1 white, 2 level, 3 outlet, 4 RGB) |
+
+Use one operator across app, agent and USB. Arrange a maintenance pause
+before resume, inventory, open or probe. A conflict (409) requires checking
+the controller and current revision. Never automatically repeat open after
+a timeout. Record the initial inventory, open once, prompt for the device's
+physical pairing mode and poll status. Close on announcement or cancellation.
+Results 0 through 4 mean none, empty, one, ambiguous and unresolved respectively.
+Only continue on 2 after closing. Compare the second inventory and probe on
+the same boot. Require the same network and a new address matching the probe.
+Allow up to 80 seconds for probe. Confirm the physical device before assigning
+a role. A probe cannot save a role or migrate a hub device.
+
+These operations require the bench listener described above. They do not
+provide initial network formation, install-code entry, automatic controller
+pause/restart or a Zigbee registration screen. Use the existing migration
+review process for role changes. Matter registration remains Matter-only.

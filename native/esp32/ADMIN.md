@@ -39,13 +39,13 @@ These commands use the same authenticated client and current configuration
 revision. They do not form a replacement network, reset a device, edit a
 lamp role or change Matter pairings.
 
-1. Read `zigbee-status REV`. If the coordinator has not started, only use
+1. Read `zigbee-status REV`. Record the controller masks, stop routing and
+   verify `running=false` before resume, inventory, open or probe. If the coordinator has not started, only use
    `zigbee-resume REV` to restore an existing network. Poll status for
    `ready=true`, a channel in 11–26 and zero failure. A successful start
    request alone does not establish readiness. A missing saved network
    needs local investigation.
-2. For an authorized migration, record the initial controller masks,
-   stop routing and wait for `running=false`. Run `zigbee-inventory REV`
+2. For an authorized migration, run `zigbee-inventory REV`
    to check for pending plans, active watches or ambiguous prior joins.
 3. With the spare device ready and admission authorized, run
    `zigbee-open REV` once. The SDK limits admission to 60 seconds. A second

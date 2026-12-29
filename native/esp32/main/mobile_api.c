@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "admin.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "vault.h"
@@ -346,6 +347,23 @@ static esp_err_t apply(httpd_req_t *r,const body_t *body){
 static esp_err_t post(httpd_req_t *r,const body_t *body){
     if(!strcmp(r->uri,"/v1/pair")||!strcmp(r->uri,"/v1/inspect")||
        !strcmp(r->uri,"/v1/reconcile"))return start_operation(r,body);
+    static const char *const paths[]={
+        "/v1/zigbee/status","/v1/zigbee/resume","/v1/zigbee/open",
+        "/v1/zigbee/close","/v1/zigbee/probe","/v1/zigbee/inventory"
+    };
+    for(unsigned i=0;i<sizeof(paths)/sizeof(paths[0]);i++){
+        if(strcmp(r->uri,paths[i]))continue;
+        uint64_t rev;
+        if(body->fields!=KEY(REVISION)||!decimal(body->value[REVISION],UINT64_MAX,&rev)||!rev)
+            return bad_request(r);
+        uint8_t *scratch=malloc(LH_CONFIG_MAX);
+        if(!scratch)return unavailable(r);
+        char result[320];
+        bool ok=lh_zigbee_request(19+i,rev,scratch,result);
+        lh_wipe(scratch,LH_CONFIG_MAX);
+        free(scratch);
+        return ok?json(r,"200 OK",result):conflict(r);
+    }
     if(!strcmp(r->uri,"/v1/register/plan"))return plan(r,body);
     if(!strcmp(r->uri,"/v1/register/apply"))return apply(r,body);
     if(!strcmp(r->uri,"/v1/cancel")){

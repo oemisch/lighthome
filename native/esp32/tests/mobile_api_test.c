@@ -5,6 +5,7 @@
 #include "mobile_https.h"
 #include "vault.h"
 #include "config.h"
+#include "zigbee.h"
 
 #define ID_A "11111111111111111111111111111111"
 #define ID_B "22222222222222222222222222222222"
@@ -60,8 +61,37 @@ bool lh_vault_public_peers(uint64_t *local,lh_peer_ledger_t *ledger){
     *local=99;*ledger=(lh_peer_ledger_t){0};return true;
 }
 bool lh_vault_mobile_registration_allowed(void){return owned;}
+static bool configured,locked,busy,updating,planned,ambiguous;
+static unsigned opened;
+bool lh_admin_pending(void){return updating;}
+bool lh_wifi_ready(void){return true;}
+bool lh_config_inventory_ready(void){return !planned;}
+bool lh_matter_maintenance_begin(void){
+    assert(!locked);
+    if(busy)return false;
+    return locked=true;
+}
+void lh_matter_maintenance_end(void){assert(locked);locked=false;}
+bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *p){
+    assert(locked);
+    strcpy(p->coordinator,"1111111111111111");
+    strcpy(p->pan,"2222222222222222");
+    return !ambiguous;
+}
+bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *p){
+    assert(revision==2);
+    if(!lh_zigbee_inventory_preflight(p))return false;
+    strcpy(p->ieee,"3333333333333333");
+    p->endpoint=1;p->profile=4;return true;
+}
+bool lh_zigbee_admin(uint8_t op,uint64_t rev,lh_zigbee_status_t *z){
+    assert(rev==2&&locked==(op==20||op==21));
+    z->started=true;z->ready=op!=20;z->channel=z->ready?15:0;
+    if(op==21){opened++;z->remaining_ms=60000;z->result=1;}
+    return true;
+}
 int lh_config_load(uint8_t *p,size_t n,uint64_t *revision){
-    (void)p;(void)n;*revision=registered?2:1;return 0;
+    (void)p;(void)n;*revision=registered?2:1;return configured?1:0;
 }
 lh_config_registration_result_t lh_config_registration_plan(uint64_t rev,uint64_t node,
     uint16_t endpoint,uint8_t profile,const char *id,char digest[65]){
@@ -110,6 +140,33 @@ int main(void){
     check("/v1/config",NULL,"200","\"revision\":\"2\",\"topology\":null");
     check("/v1/register/apply",apply,"409","stale_plan");
     assert(registered);
+    const char *rev="{\"revision\":\"2\"}";
+    const char *open="/v1/zigbee/open";
+    check(open,NULL,"404","unknown_endpoint");
+    check(open,"{\"revision\":\"0\"}","400","invalid_request");
+    check(open,"{\"revision\":\"2\",\"qr\":\"MT:X\"}","400","invalid_request");
+    check(open,rev,"409","operation_unavailable");
+    configured=true;
+    check(open,"{\"revision\":\"1\"}","409","operation_unavailable");
+    busy=true;
+    check(open,rev,"409","operation_unavailable");
+    check("/v1/zigbee/status",rev,"200","\"ready\":true");
+    busy=false;updating=true;
+    check(open,rev,"409","operation_unavailable");
+    check("/v1/zigbee/close",rev,"200","\"remaining_ms\":0");
+    updating=false;planned=true;
+    check(open,rev,"409","operation_unavailable");
+    planned=false;ambiguous=true;
+    check(open,rev,"409","operation_unavailable");
+    check("/v1/zigbee/probe",rev,"409","operation_unavailable");
+    assert(!opened&&!locked);
+    ambiguous=false;
+    check("/v1/zigbee/resume",rev,"200","\"ready\":false");
+    check("/v1/zigbee/inventory",rev,"200","\"previous\":\"\"");
+    check(open,rev,"200","\"remaining_ms\":60000");
+    check("/v1/zigbee/close",rev,"200","\"remaining_ms\":0");
+    check("/v1/zigbee/probe",rev,"200","\"endpoint\":1,\"profile\":4");
+    assert(opened==1&&!locked);
     puts("Mobile API bounded requests, duplicate IDs, redaction, cancellation and inspection-bound registration passed");
     return 0;
 }

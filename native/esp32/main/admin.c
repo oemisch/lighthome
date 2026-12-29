@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 #ifndef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
 void lh_admin_start(void) {}
+bool lh_admin_pending(void){return false;}
 void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #else
 #include "config.h"
@@ -49,13 +50,13 @@ typedef struct {
 } client_t;
 static const esp_partition_t *staged;
 static uint8_t staged_hash[32];
-static bool pending(void) {
+bool lh_admin_pending(void) {
     esp_ota_img_states_t state;
     return esp_ota_get_state_partition(esp_ota_get_running_partition(),&state)==ESP_OK &&
            state==ESP_OTA_IMG_PENDING_VERIFY;
 }
 static void rollback(void *arg) {
-    if(pending()) esp_restart();
+    if(lh_admin_pending()) esp_restart();
 }
 static int rng(void *ctx,unsigned char *out,size_t n) {
     if(!lh_wifi_ready()) return MBEDTLS_ERR_SSL_NO_RNG;
@@ -87,7 +88,7 @@ static bool reply(client_t *c,const char *s) {
 }
 static bool stage(client_t *c,uint32_t len,const uint8_t *digest,uint8_t *buf) {
     const esp_partition_t *part=esp_ota_get_next_update_partition(NULL);
-    if(!part || pending() || len<1024 || len>part->size || part==esp_ota_get_running_partition()) return false;
+    if(!part || lh_admin_pending() || len<1024 || len>part->size || part==esp_ota_get_running_partition()) return false;
     staged=NULL;
     esp_ota_handle_t h;
     if(esp_ota_begin(part,OTA_WITH_SEQUENTIAL_WRITES,&h)!=ESP_OK)return false;
@@ -131,7 +132,7 @@ static void import_worker(void *arg){
 }
 static bool import_ready(uint8_t *buf){
     uint64_t utc;
-    return !pending() && lh_wifi_ready() && lh_dcl_trusted_time(&utc) &&
+    return !lh_admin_pending() && lh_wifi_ready() && lh_dcl_trusted_time(&utc) &&
         lh_accessory_load(buf,ACCESSORY_LIMIT)==0 && lh_bridge_vault_load(buf,LH_CONFIG_MAX)==0;
 }
 static bool import_accessory(client_t *c,uint8_t *buf,uint64_t rev,uint32_t len,const uint8_t *digest){
@@ -185,7 +186,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         esp_wifi_sta_get_ap_info(&ap);
         snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"running\":%s,\"lamps\":%u,\"wheels\":%u,\"slot\":\"%s\",\"pending\":%s,\"uptime_ms\":%" PRId64 ",\"free\":%u,\"rssi\":%d}\n",
             saved,lh_matter_route_busy()?"true":"false",lamps,wheels,esp_ota_get_running_partition()->label,
-            pending()?"true":"false",esp_timer_get_time()/1000,(unsigned)esp_get_free_internal_heap_size(),ap.rssi);
+            lh_admin_pending()?"true":"false",esp_timer_get_time()/1000,(unsigned)esp_get_free_internal_heap_size(),ap.rssi);
         reply(c,result);return false;
     }
     case 3:
@@ -198,13 +199,13 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         break;
     case 4:
         for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
-        ok=!pending() && lh_remote_apply(rev,hex);break;
-    case 5:ok=!pending() && lh_remote_rebind(rev);break;
+        ok=!lh_admin_pending() && lh_remote_apply(rev,hex);break;
+    case 5:ok=!lh_admin_pending() && lh_remote_rebind(rev);break;
     case 6:ok=lh_admin_stop();break;
     case 7:ok=reboot=!lh_matter_route_busy();break;
     case 8:ok=stage(c,len,digest,buf);break;
     case 9:
-        ok=reboot=staged && !pending() && !lh_matter_route_busy() && !memcmp(staged_hash,digest,32)
+        ok=reboot=staged && !lh_admin_pending() && !lh_matter_route_busy() && !memcmp(staged_hash,digest,32)
             && esp_ota_set_boot_partition(staged)==ESP_OK;
         break;
     case 12:
@@ -212,32 +213,10 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
-    case 23: case 24:{
-        if(!rev || pending() || !lh_wifi_ready() || !lh_matter_maintenance_begin())break;
-        lh_zigbee_probe_t probe={0};
-        c->until=esp_timer_get_time()+80000000;
-        bool verified=lh_config_inventory_ready() && lh_config_load(buf,LH_CONFIG_MAX,&saved)>0 && saved==rev &&
-            (hdr[0]==24?lh_zigbee_inventory_preflight(&probe):lh_zigbee_admin_probe(rev,&probe));
-        lh_matter_maintenance_end();
-        if(!verified)break;
-        if(hdr[0]==24){
-            snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"coordinator\":\"%s\",\"pan\":\"%s\",\"previous\":\"%s\"}\n",
-                rev,probe.coordinator,probe.pan,probe.ieee);
-            reply(c,result);return false;
-        }
-        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"coordinator\":\"%s\",\"pan\":\"%s\",\"ieee\":\"%s\",\"endpoint\":%u,\"profile\":%u}\n",
-            rev,probe.coordinator,probe.pan,probe.ieee,probe.endpoint,probe.profile);
+    case 19: case 20: case 21: case 22: case 23: case 24:
+        if(hdr[0]==23)c->until=esp_timer_get_time()+80000000;
+        if(!lh_zigbee_request(hdr[0],rev,buf,result))break;
         reply(c,result);return false;
-    }
-    case 19: case 20: case 21: case 22:{
-        lh_zigbee_status_t z;
-        if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
-        if((hdr[0]==20 || hdr[0]==21) && (pending() || !lh_wifi_ready()))break;
-        if(!lh_zigbee_admin(hdr[0],rev,&z))break;
-        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"started\":%s,\"ready\":%s,\"channel\":%u,\"failure\":%u,\"remaining_ms\":%u,\"result\":%u}\n",
-            rev,z.started?"true":"false",z.ready?"true":"false",z.channel,z.failure,z.remaining_ms,z.result);
-        reply(c,result);return false;
-    }
     case 17:{
         if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
         int n=lh_accessory_load(buf,ACCESSORY_LIMIT);
@@ -253,7 +232,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         reply(c,result);return false;
     case 14: case 15: case 16:{
         if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
-        if(hdr[0]==15 && (pending() || !lh_wifi_ready() || !lh_matter_route_busy()))break;
+        if(hdr[0]==15 && (lh_admin_pending() || !lh_wifi_ready() || !lh_matter_route_busy()))break;
         int32_t phase=lh_bridge_control(rev,hdr[0]);
         if(phase<0)break;
         snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"phase\":%" PRId32 "}\n",saved,phase);
@@ -274,7 +253,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         reply(c,"]}\n");return false;
     }
     case 10:
-        ok=pending() && lh_wifi_ready() && lh_matter_route_busy() &&
+        ok=lh_admin_pending() && lh_wifi_ready() && lh_matter_route_busy() &&
             esp_ota_mark_app_valid_cancel_rollback()==ESP_OK;
         break;
     }
@@ -338,12 +317,12 @@ static void listener(void *arg){
     }
 }
 void lh_admin_start(void){
-    if(pending()){
+    if(lh_admin_pending()){
         esp_timer_handle_t t;
         esp_timer_create_args_t opts={.callback=rollback,.name="ota_guard"};
         ESP_ERROR_CHECK(esp_timer_create(&opts,&t));
         ESP_ERROR_CHECK(esp_timer_start_once(t,240000000));
     }
-    if(xTaskCreate(listener,"lh-admin",10240,NULL,2,NULL)!=pdPASS && pending())esp_restart();
+    if(xTaskCreate(listener,"lh-admin",10240,NULL,2,NULL)!=pdPASS && lh_admin_pending())esp_restart();
 }
 #endif
