@@ -33,6 +33,30 @@ Each successful command prints one JSON record. Errors exit nonzero. After any
 lost response, read `status` and `config` before deciding whether to retry.
 A disconnect during a write can occur after the board committed the change.
 
+## Zigbee admission on a saved coordinator
+
+These commands use the same authenticated client and current configuration
+revision. They do not form a replacement network, reset a device, edit a
+lamp role or change Matter pairings.
+
+1. Read `zigbee-status REV`. If the coordinator has not started, only use
+   `zigbee-resume REV` to restore an existing network. Poll status for
+   `ready=true`, a channel in 11–26 and zero failure. A successful start
+   request alone does not establish readiness. A missing saved network
+   needs local investigation.
+2. With the spare device ready and admission authorized, run
+   `zigbee-open REV` once. The SDK limits admission to 60 seconds. A second
+   request cannot extend an open window. Poll `zigbee-status REV` and run
+   `zigbee-close REV` as soon as the device announces itself. Check for zero
+   remaining milliseconds. If a response is lost, check status before acting.
+3. Only `one` indicates one announcement with a consistent address mapping.
+   A previously joined device can announce itself again. Treat `none`,
+   `empty`, `unresolved` and `ambiguous` as insufficient evidence. No result
+   proves physical identity, endpoint support or successful lamp control.
+   The result is volatile and tied to the opening revision. For now use
+   the USB inventory procedure with `--last` to inspect attributes before
+   proposing any topology change.
+
 ## Provisioning a bridge identity
 
 This one-time maintenance operation requires a manufacturer-provided accessory

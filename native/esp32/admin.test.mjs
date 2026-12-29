@@ -206,3 +206,34 @@ test("factory client rejects stale or inconsistent identity replies without cons
     while(replies.length)await assert.rejects(administer(loopback,key,["bridge-import","42"],port,[]),/Invalid device response/);
     assert.throws(()=>request(["bridge-import","42","extra"]),/Usage/);
 });
+
+test("Zigbee administration reports bounded admission separately from device verification",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="42";
+    const snapshot={ok:true,revision,started:true,ready:true,channel:15,failure:0,remaining_ms:0,result:0};
+    const cases=[
+        ["status",19,{},"none"],["resume",20,{ready:false,channel:0},"none"],
+        ["open",21,{remaining_ms:60000,result:1},"empty"],
+        ["status",19,{remaining_ms:48000,result:4},"unresolved"],
+        ["close",22,{result:2},"one"],["status",19,{result:3},"ambiguous"],
+        ["status",19,{revision:"41"}],["status",19,{channel:27}],
+        ["status",19,{ready:false,result:2}],["status",19,{result:5}],
+        ["open",21,{remaining_ms:60001,result:1}],["open",21,{result:1}],
+        ["close",22,{remaining_ms:1}],["status",19,{failure:1}],
+    ];
+    let i=0;
+    const port=await mock(t,psk,data=>{
+        const [,op,changes]=cases[i++];
+        assert.equal(data[0],op);
+        assert.equal(data.readBigUInt64BE(1),42n);
+        assert.deepEqual(data.subarray(9),Buffer.alloc(36));
+        return JSON.stringify({...snapshot,...changes,extra:"filtered"})+"\n";
+    });
+    for(const [suffix,,changes,result] of cases){
+        const body=administer(loopback,key,["zigbee-"+suffix,revision],port);
+        if(result)assert.deepEqual(await body,{...snapshot,...changes,result});
+        else await assert.rejects(body,/Invalid device response/);
+    }
+    assert.throws(()=>request(["zigbee-open","0"]),/revision/);
+    assert.throws(()=>request(["zigbee-open","42","120"]),/Usage/);
+});

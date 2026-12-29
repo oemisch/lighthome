@@ -9,6 +9,11 @@ void lh_zigbee_register_console(void);
 #include <stddef.h>
 bool lh_zigbee_started(void);
 bool lh_zigbee_confirm_closed(void);
+typedef struct {
+    bool started,ready;
+    unsigned channel,failure,remaining_ms,result;
+} lh_zigbee_status_t;
+bool lh_zigbee_admin(uint8_t op,uint64_t revision,lh_zigbee_status_t *out);
 bool lh_zigbee_route_begin(uint8_t mask);
 bool lh_zigbee_route_alive(uint8_t mask);
 typedef struct { uint64_t number,received; uint16_t endpoint; uint8_t kind,count; } lh_route_input_t;

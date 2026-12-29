@@ -22,11 +22,26 @@ static inline bool lh_zigbee_inventory_identity(const uint8_t ieee[8], char text
 #include <string.h>
 typedef struct {
     int64_t until_us;
+    uint64_t revision; // zero denotes a local console window
     uint16_t address;
     uint8_t ieee[8];
     bool ambiguous;
 } lh_join_window_t;
 
+// Keep short addresses and hardware identifiers out of status responses.
+typedef enum {LH_JOIN_NONE,LH_JOIN_EMPTY,LH_JOIN_ONE,LH_JOIN_AMBIGUOUS,LH_JOIN_UNRESOLVED} lh_join_result_t;
+static inline uint32_t lh_join_remaining(const lh_join_window_t *window,int64_t now){
+    if(now<0 || now>=window->until_us)return 0;
+    return (uint32_t)((window->until_us-now-1)/1000+1);
+}
+static inline lh_join_result_t lh_join_result(const lh_join_window_t *window,uint64_t revision,
+                                             const uint8_t *resolved){
+    if(!revision || window->revision!=revision)return LH_JOIN_NONE;
+    if(window->ambiguous)return LH_JOIN_AMBIGUOUS;
+    if(!window->address)return LH_JOIN_EMPTY;
+    if(!resolved || memcmp(resolved,window->ieee,8))return LH_JOIN_UNRESOLVED;
+    return LH_JOIN_ONE;
+}
 static inline void lh_join_observe(lh_join_window_t *window,int64_t now,uint16_t address,const uint8_t ieee[8]){
     if(now>=window->until_us || window->ambiguous)return;
     char text[17];

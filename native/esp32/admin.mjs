@@ -12,6 +12,7 @@ const commands = [
     ["rebind","rev"], ["stop"], ["restart"], ["stage","image"], ["activate","digest"], ["confirm"], ["timings"], ["radio"], ["resume","rev"],
     ["bridge-status","rev"], ["bridge-open","rev"], ["bridge-close","rev"],
     ["bridge-identity","rev"], ["bridge-import","rev"],
+    ["zigbee-status","rev"], ["zigbee-resume","rev"], ["zigbee-open","rev"], ["zigbee-close","rev"],
 ];
 
 class AdminError extends Error {}
@@ -86,6 +87,21 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command.startsWith("zigbee-")) {
+        const {started, ready, channel, failure, remaining_ms, result} = reply;
+        const outcomes = ["none","empty","one","ambiguous","unresolved"];
+        check(revision === header.readBigUInt64BE(1).toString() &&
+            typeof started === "boolean" && typeof ready === "boolean" &&
+            [channel,failure,remaining_ms,result].every(Number.isSafeInteger) &&
+            failure >= 0 && failure <= 255 && remaining_ms >= 0 && remaining_ms <= 60000 &&
+            result >= 0 && result < outcomes.length);
+        check(ready ? started && failure === 0 && channel >= 11 && channel <= 26 :
+            channel === 0 && remaining_ms === 0 && result === 0);
+        if (command === "zigbee-resume") check(started);
+        if (command === "zigbee-open") check(ready && remaining_ms > 0 && result !== 0);
+        if (command === "zigbee-close") check(ready && remaining_ms === 0);
+        return {ok:true,revision,started,ready,channel,failure,remaining_ms,result:outcomes[result]};
+    }
     if (command === "bridge-identity" || command === "bridge-import") {
         const {identity, eligible} = reply;
         check(revision === header.readBigUInt64BE(1).toString() &&

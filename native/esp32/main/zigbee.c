@@ -65,6 +65,7 @@ static void finish_network(void)
     formation_requested=false;
     esp_err_t err = esp_zb_bdb_close_network();
     if (err == ESP_OK) {
+        join_window=(lh_join_window_t){0};
         lh_watch_network_ready(true);
         atomic_store(&startup_failure,0);
         atomic_store(&ready,true);
@@ -278,13 +279,21 @@ static bool lock_ready(void)
     return true;
 }
 
+// The SDK enforces the deadline even if the maintenance host disconnects.
+// Do not replace an in-progress window or extend it on a retried request.
+static esp_err_t open_join_locked(uint64_t revision) {
+    if(lh_join_remaining(&join_window,esp_timer_get_time()) || esp_zb_bdb_is_factory_new())
+        return ESP_ERR_INVALID_STATE;
+    esp_err_t err=esp_zb_bdb_open_network(60);
+    if(err==ESP_OK)join_window=(lh_join_window_t){
+        .revision=revision,.until_us=esp_timer_get_time()+60000000LL};
+    return err;
+}
 static int join_command(int argc, char **argv)
 {
     (void)argv;
     if (argc != 1 || !lock_ready()) return 1;
-    join_window=(lh_join_window_t){0};
-    esp_err_t err = esp_zb_bdb_open_network(60);
-    if(err==ESP_OK)join_window.until_us=esp_timer_get_time()+60000000LL;
+    esp_err_t err=open_join_locked(0);
     esp_zb_lock_release();
     printf("60-second lab join window: %s\n", esp_err_to_name(err));
     return err != ESP_OK;
@@ -293,6 +302,7 @@ static int join_command(int argc, char **argv)
 bool lh_zigbee_confirm_closed(void) {
     if (!lock_ready()) return false;
     bool ok=!esp_zb_bdb_is_factory_new() && esp_zb_bdb_close_network()==ESP_OK;
+    if(ok)join_window.until_us=0;
     esp_zb_lock_release();
     return ok;
 }
@@ -392,6 +402,38 @@ static int join_result_command(int argc,char **argv){
 // sequence number, never a pointer to a temporary buffer.
 static struct {lh_inventory_query_t query;uint16_t address;uint8_t endpoint;uint8_t ieee[8];} inspect;
 static bool inspecting(void){return lh_inventory_busy(&inspect.query,esp_timer_get_time());}
+// Only the authenticated dispatcher may invoke this interface. Resume never
+// forms a replacement network. No status read opens or closes admission.
+bool lh_zigbee_admin(uint8_t op,uint64_t revision,lh_zigbee_status_t *out){
+    if(!out || !revision || op<19 || op>22)return false;
+    *out=(lh_zigbee_status_t){0};
+    if(op==20 && lh_zigbee_resume()!=ESP_OK)return false;
+    out->started=atomic_load(&started);
+    out->failure=atomic_load(&startup_failure);
+    if(!atomic_load(&ready))return op==19 || op==20;
+    if(!lock_ready())return false;
+    bool ok=false;
+    if(!atomic_load(&sdk_running) || esp_zb_bdb_is_factory_new())goto done;
+    out->channel=esp_zb_get_current_channel();
+    if(out->channel<11 || out->channel>26)goto done;
+    out->ready=true;
+    if(op==21){
+        char owner[17],pan[17];
+        if(inspecting() || !network_identity(owner,pan) || open_join_locked(revision)!=ESP_OK)goto done;
+    }else if(op==22){
+        if(esp_zb_bdb_close_network()!=ESP_OK)goto done;
+        join_window.until_us=0;
+    }
+    out->remaining_ms=lh_join_remaining(&join_window,esp_timer_get_time());
+    uint8_t ieee[8];char text[17];
+    bool resolved=join_window.address && inventory_identity(join_window.address,ieee,text);
+    out->result=lh_join_result(&join_window,revision,resolved?ieee:NULL);
+    ok=true;
+done:
+    esp_zb_lock_release();
+    return ok;
+}
+
 static void inspect_callback(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *desc,void *context)
 {
     if(!lh_inventory_finish(&inspect.query,esp_timer_get_time(),(uintptr_t)context))return;

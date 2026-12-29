@@ -9,6 +9,7 @@ void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #include "radio_log.h"
 #include "vault.h"
 #include "wifi.h"
+#include "zigbee.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -211,6 +212,15 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 19: case 20: case 21: case 22:{
+        lh_zigbee_status_t z;
+        if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        if((hdr[0]==20 || hdr[0]==21) && (pending() || !lh_wifi_ready()))break;
+        if(!lh_zigbee_admin(hdr[0],rev,&z))break;
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"started\":%s,\"ready\":%s,\"channel\":%u,\"failure\":%u,\"remaining_ms\":%u,\"result\":%u}\n",
+            rev,z.started?"true":"false",z.ready?"true":"false",z.channel,z.failure,z.remaining_ms,z.result);
+        reply(c,result);return false;
+    }
     case 17:{
         if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
         int n=lh_accessory_load(buf,ACCESSORY_LIMIT);
