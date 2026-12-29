@@ -121,8 +121,20 @@ fn decode(data: EventData<'_>) -> Result<Option<WheelEvent>, Error> {
 pub async fn receive(
     transport: &Transport,
     fabric: NonZeroU8,
+    subscription: impl FnMut(u64, u32) -> bool,
+    event: impl FnMut(u64, WheelEvent),
+) -> Result<(), Error> {
+    receive_completed(transport, fabric, subscription, event, || {}).await
+}
+
+/// Runs the last callback once after a valid final chunk, before the reliable
+/// status response can stall on a sleepy publisher. Never call it per retry.
+pub async fn receive_completed(
+    transport: &Transport,
+    fabric: NonZeroU8,
     mut subscription: impl FnMut(u64, u32) -> bool,
     mut event: impl FnMut(u64, WheelEvent),
+    mut complete: impl FnMut(),
 ) -> Result<(), Error> {
     let mut exchange = Exchange::accept(transport).await?;
     let node = transport
@@ -137,6 +149,7 @@ pub async fn receive(
         })
         .ok_or(ErrorCode::Invalid)?;
     let mut expected = None;
+    let mut clean = true;
     loop {
         let (more, suppress, status) = {
             let rx = exchange.recv().await?;
@@ -175,6 +188,7 @@ pub async fn receive(
                         }
                     }
                 }
+                clean &= invalid == 0;
                 if trace_enabled() {
                     eprintln!(
                         "Matter wheel report: {delivered} decoded, {ignored} ignored, {invalid} malformed"
@@ -190,6 +204,9 @@ pub async fn receive(
             (more, suppress, status)
         };
 
+        if clean && !more && status == IMStatusCode::Success {
+            complete();
+        }
         if !suppress || status != IMStatusCode::Success {
             exchange
                 .send_with(|_, buffer| {

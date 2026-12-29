@@ -439,10 +439,11 @@ async fn receive(matter:&Matter<'_>,index:NonZeroU8,destination:Destination<'_>,
     let mut progress=badlicht::WheelProgress::default();
     let mut progress_epoch=None;
     loop{
-        let mut batch=Vec::<Input>::with_capacity(32);
+        let batch=RefCell::new(Vec::<Input>::with_capacity(32));
+        let released=Cell::new(false);
         let source=Cell::new(None);
         let overflow=Cell::new(false);
-        let result=select(crate::wheel::receive(matter.transport(),index,
+        let result=select(crate::wheel::receive_completed(matter.transport(),index,
             |node,id|{
                 let Some(i)=destination.source(node)else{return false;};
                 let mut state=states[i].borrow_mut();
@@ -451,9 +452,9 @@ async fn receive(matter:&Matter<'_>,index:NonZeroU8,destination:Destination<'_>,
             },|node,event|{
                 let Some(i)=destination.source(node)else{return;};
                 let mut state=states[i].borrow_mut();
-                if state.last_number.is_some_and(|n|event.number<=n){return;}
-                state.last_number=Some(event.number);
+                if !crate::managed_policy::accept_number(&mut state.last_number,event.number){return;}
                 if !unsafe{lh_wifi_ready()}{return;}
+                let mut batch=batch.borrow_mut();
                 if batch.len()==32{overflow.set(true);}else{
                     let permit=match &destination{
                         Destination::Rules(..)=>None,
@@ -462,7 +463,25 @@ async fn receive(matter:&Matter<'_>,index:NonZeroU8,destination:Destination<'_>,
                     };
                     batch.push(Input{source:i,epoch:state.epoch,event,stamp:now_ms(),permit});
                 }
+            },||{
+                let Destination::Rules(_,queue)=&destination else{return;};
+                if overflow.get() || !unsafe{lh_wifi_ready()}{return;}
+                let mut batch=batch.borrow_mut();
+                let now=now_ms();
+                if crate::managed_policy::release_scroll(&mut batch,&mut queue.borrow_mut(),QUEUE,|input|{
+                    let state=states[input.source].borrow();
+                    (state.live(now) && state.epoch==input.epoch && input.permit.is_none() &&
+                        now.saturating_sub(input.stamp)<=3000).then_some(input.event.endpoint)
+                }) {released.set(true);}
             }),Timer::after_secs(10)).await;
+        // A lost response cannot undo a delivered turn. Keep the sequence
+        // watermark so a retransmission cannot dim the lamp twice. The
+        // subscription task still detects session loss and expired reports.
+        if released.get(){
+            Timer::after_millis(10).await;
+            continue;
+        }
+        let mut batch=batch.into_inner();
         let complete=matches!(result,Either::First(Ok(()))) && !overflow.get();
         let accepted=match &destination{
             Destination::Rules(_,queue) if complete && queue.borrow().len()+batch.len()<=QUEUE=>{
