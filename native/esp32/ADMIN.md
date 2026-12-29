@@ -209,3 +209,41 @@ After each acknowledged wheel level, the worker accepts a new level for
 up to 350 ms before reading back. It never advances the sample timestamp on
 an acknowledgement. A stale baseline, a button press, and a diagnostic
 trial cannot use that fast path. Interpret counts accordingly.
+
+## Zigbee steering devices (maintenance preview)
+
+Use the migration assistant after the physical gates. No household migration
+or firmware activation is implied. Only the authenticated PSK listener exposes
+the following new operations. Existing mobile and PSK Zigbee commands 19–24
+are unchanged. Stop routing first and use a confirmed image with a saved,
+ready coordinator. All operations require the exact configuration revision,
+exclusive maintenance, Wi-Fi and no competing configuration plan.
+
+- `binding-support REV` (28) checks readiness and reports protocol version 1.
+  `groupBind=false` means the pinned SDK does not support assigning a new
+  group destination to a sender. It still permits adding a lamp to a verified
+  existing sender group.
+- `zigbee-source REV` (25) inspects the last unique, closed admission on
+  this revision. It accepts a single HA/ZLL On/Off client endpoint and
+  rejects switchable servers. The slot is volatile. Keep battery devices awake.
+  Source mask bits 1, 2 and 4 indicate On/Off, Level and Color clients.
+  The probe cannot establish model, actual commands or the sender's group.
+- Programmatic `administer` calls `binding-plan` (26) and `binding-apply`
+  (27) take the revision and the same structured step in memory. A plan
+  performs discovery and validation without writing a binding. Review the
+  digest and target. Apply consumes a matching single-use plan within 120 s.
+  Both re-probe the source. Rust checks the active direct output and requested
+  capabilities before the radio issues a single additive operation. No automatic
+  removal of an existing binding, factory reset, topology edit or reboot.
+- The 40-byte request body uses network byte order. It contains coordinator,
+  extended PAN, source IEEE (8 bytes each), source endpoint (1), target IEEE
+  (8), target endpoint (1), group and cluster (2 each), desired mask and
+  source kind (1 each, switch 1 or motion 2). Cluster 4 adds the target to a
+  confirmed fixed group. Clusters 6, 8 and 768 request direct ZDO binding
+  with group zero. The normal header carries the body size and SHA-256 digest.
+- An acknowledged command confirms only the SDK response. The binding lives
+  on the Zigbee device. Group membership lives on the target. An ambiguous
+  write requires independent inspection. Never assume a reset or a topology
+  rollback will undo a partial batch. Do not retry blindly. Restore routing,
+  verify masks and test intended and unintended devices, timed off, sleep,
+  repeated events, controller outage and restart before accepting the result.

@@ -24,6 +24,7 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zigbee_watch.h"
 #include "zigbee_inventory.h"
+#include "zigbee_binding.h"
 #include "zigbee_start_policy.h"
 #include "matter.h"
 
@@ -34,6 +35,10 @@ static atomic_bool ready;
 static atomic_bool sdk_running;
 static atomic_bool resume_only;
 static lh_join_window_t join_window;
+static bool source_probe;
+static int64_t source_until_us; // one just-probed endpoint, consumed by a single bind step
+static lh_group_request_t pending_group;
+static void group_response(const esp_zb_zcl_groups_operate_group_resp_message_t *response);
 static bool remote_probe; // guarded by the Zigbee lock
 static atomic_bool remote_cleanup;
 static void finish_remote_probe(void);
@@ -68,6 +73,7 @@ static void finish_network(void)
     formation_requested=false;
     esp_err_t err = esp_zb_bdb_close_network();
     if (err == ESP_OK) {
+        source_until_us=0;
         join_window=(lh_join_window_t){0};
         lh_watch_network_ready(true);
         atomic_store(&startup_failure,0);
@@ -147,6 +153,10 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
 
 static esp_err_t action(esp_zb_core_action_callback_id_t callback, const void *message)
 {
+    if (callback == ESP_ZB_CORE_CMD_OPERATE_GROUP_RESP_CB_ID && message) {
+        group_response(message);
+        return ESP_OK;
+    }
     if (callback == ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID && message) {
         const esp_zb_zcl_cmd_read_attr_resp_message_t *response = message;
         if (lh_watch_active()) {
@@ -186,9 +196,20 @@ static void zigbee_task(void *arg)
     };
     esp_zb_init(&config);
     esp_zb_color_dimmable_switch_cfg_t sw = ESP_ZB_DEFAULT_COLOR_DIMMABLE_SWITCH_CONFIG();
-    esp_zb_ep_list_t *endpoints = esp_zb_color_dimmable_switch_ep_create(EP, &sw);
+    esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
     unsigned failure=ZB_FAIL_ENDPOINT;
     if(!endpoints)goto failed;
+    // The standard color switch client lacks a Groups client in SDK 1.x.
+    esp_zb_cluster_list_t *clusters=esp_zb_color_dimmable_switch_clusters_create(&sw);
+    if(!clusters)goto failed;
+    if(!esp_zb_cluster_list_get_cluster(clusters,ESP_ZB_ZCL_CLUSTER_ID_GROUPS,ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE)){
+        esp_zb_attribute_list_t *groups=esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_GROUPS);
+        if(!groups || esp_zb_cluster_list_add_groups_cluster(clusters,groups,ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE)!=ESP_OK)
+            goto failed;
+    }
+    esp_zb_endpoint_config_t endpoint={.endpoint=EP,.app_profile_id=ESP_ZB_AF_HA_PROFILE_ID,
+        .app_device_id=ESP_ZB_HA_COLOR_DIMMER_SWITCH_DEVICE_ID};
+    if(esp_zb_ep_list_add_ep(endpoints,clusters,endpoint)!=ESP_OK)goto failed;
     failure=ZB_FAIL_REGISTER;
     if(esp_zb_device_register(endpoints)!=ESP_OK)goto failed;
     esp_zb_core_action_handler_register(action);
@@ -288,6 +309,7 @@ static bool lock_ready(void)
 static esp_err_t open_join_locked(uint64_t revision) {
     if(remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()) || esp_zb_bdb_is_factory_new())
         return ESP_ERR_INVALID_STATE;
+    source_until_us=0;
     esp_err_t err=esp_zb_bdb_open_network(60);
     if(err==ESP_OK)join_window=(lh_join_window_t){
         .revision=revision,.until_us=esp_timer_get_time()+60000000LL};
@@ -411,6 +433,8 @@ static void finish_remote_probe(void){
     // Invalidate any late callback and stop only the isolated read lane.
     inspect.query.until_us=0;
     lh_watch_probe_end();
+    source_probe=false;
+    pending_group=(lh_group_request_t){0};
     remote_probe=false;
 }
 static bool inspecting(void){return lh_inventory_busy(&inspect.query,esp_timer_get_time());}
@@ -458,6 +482,12 @@ static void inspect_callback(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_
         puts("Zigbee inventory failed or identity changed");
         return;
     }
+    if(source_probe){
+        remote_answer=lh_source_descriptor(&remote_endpoints,inspect.endpoint,desc->app_cluster_list,
+            desc->app_input_cluster_count,desc->app_output_cluster_count,
+            desc->app_profile_id==ESP_ZB_AF_HA_PROFILE_ID || desc->app_profile_id==ESP_ZB_AF_ZLL_PROFILE_ID);
+        return;
+    }
     bool on=false,level=false,color=false;
     for(unsigned i=0;i<desc->app_input_cluster_count;i++) {
         // Vendor descriptor is packed; memcpy avoids unaligned access.
@@ -498,7 +528,7 @@ static int endpoints_command(int argc,char **argv)
     unsigned long address;
     if(argc!=2 || !number(argv[1],1,0xfff7,&address) ||
         lh_matter_route_busy() || !lock_ready())return 1;
-    if(inspecting() || lh_watch_active()) {
+    if(remote_probe || inspecting() || lh_watch_active()) {
         esp_zb_lock_release();puts("Stop watches or wait for existing inventory request");return 1;
     }
     char text[17];
@@ -518,7 +548,7 @@ static int inspect_command(int argc,char **argv)
     unsigned long address,endpoint;
     if(argc!=3 || !number(argv[1],1,0xfff7,&address) || !number(argv[2],1,240,&endpoint) ||
         lh_matter_route_busy() || !lock_ready())return 1;
-    if(inspecting() || lh_watch_active()) {
+    if(remote_probe || inspecting() || lh_watch_active()) {
         esp_zb_lock_release();
         puts("Stop watches or wait for existing inventory request");
         return 1;
@@ -617,9 +647,21 @@ bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *result){
     return ok;
 }
 
-bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
+static void release_remote(bool locked){
+    if(!locked && atomic_load(&sdk_running))locked=esp_zb_lock_acquire(pdMS_TO_TICKS(1000));
+    if(locked){
+        finish_remote_probe();
+        esp_zb_lock_release();
+    }else{
+        // Defer cleanup when the stack temporarily owns the lock.
+        atomic_store(&remote_cleanup,true);
+    }
+}
+
+static bool admin_probe(uint64_t revision,lh_zigbee_probe_t *result,bool source){
     if(!revision || !result || !lock_ready())return false;
     bool locked=true,ok=false;
+    source_until_us=0;
     if(remote_probe || inspecting() || lh_watch_active() || !join_window.address ||
        lh_join_remaining(&join_window,esp_timer_get_time()) ||
        !inventory_identity(join_window.address,inspect.ieee,result->ieee) ||
@@ -630,6 +672,7 @@ bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
     }
     join_window.until_us=0;
     remote_probe=true;
+    source_probe=source;
     inspect.address=join_window.address;
     remote_endpoints=(lh_inventory_endpoints_t){0};
     int64_t deadline=esp_timer_get_time()+35000000LL;
@@ -640,6 +683,11 @@ bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
     result->endpoint=remote_endpoints.selected;
     result->profile=remote_endpoints.profile;
     if(!result->endpoint)goto done;
+    if(source){
+        source_until_us=esp_timer_get_time()+5000000LL;
+        ok=true;
+        goto done;
+    }
     for(;;){
         if(!same_admission(revision,result) || !lh_watch_probe_begin(inspect.ieee,result->endpoint,result->profile))break;
         esp_zb_lock_release();
@@ -652,15 +700,101 @@ bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
         result->profile=1; // color cluster without confirmed XY: verify CT independently
     }
 done:
-    if(!locked && atomic_load(&sdk_running))locked=esp_zb_lock_acquire(pdMS_TO_TICKS(1000));
-    if(locked){
-        finish_remote_probe();
-        esp_zb_lock_release();
+    release_remote(locked);
+    return ok;
+}
+
+bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
+    return admin_probe(revision,result,false);
+}
+
+bool lh_zigbee_source_probe(uint64_t revision,lh_zigbee_probe_t *result){
+    return admin_probe(revision,result,true);
+}
+
+static void bind_response(esp_zb_zdp_status_t status,void *context){
+    if(remote_probe && !pending_group.group &&
+       lh_inventory_finish(&inspect.query,esp_timer_get_time(),(uintptr_t)context))
+        remote_answer=status==ESP_ZB_ZDP_STATUS_SUCCESS;
+}
+
+static void group_response(const esp_zb_zcl_groups_operate_group_resp_message_t *response){
+    const esp_zb_zcl_cmd_info_t *info=&response->info;
+    if(!remote_probe || info->cluster!=ESP_ZB_ZCL_CLUSTER_ID_GROUPS ||
+       info->command.id!=ESP_ZB_ZCL_CMD_GROUPS_ADD_GROUP || info->command.is_common ||
+       info->command.direction!=ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI || info->dst_endpoint!=EP ||
+       info->src_address.addr_type!=ESP_ZB_ZCL_ADDR_TYPE_SHORT)return;
+    if(lh_group_response(&pending_group,&inspect.query,esp_timer_get_time(),
+        info->src_address.u.short_addr,info->src_endpoint,response->group_id,info->header.tsn))
+        remote_answer=info->status==ESP_ZB_ZCL_STATUS_SUCCESS;
+}
+
+static bool same_target(uint16_t address,const uint8_t target[8]){
+    uint8_t actual[8];char text[17];
+    return address && address<0xfff8 && inventory_identity(address,actual,text) && !memcmp(actual,target,8);
+}
+
+// The dispatcher has just probed the sender and validated the enabled
+// destination against the saved topology. One call issues at most one write.
+// A timeout has an unknown outcome and must not trigger an automatic retry.
+bool lh_zigbee_bind_step(uint64_t revision,const lh_zigbee_probe_t *source,
+                         const uint8_t target[8],uint8_t endpoint,uint16_t group,uint16_t cluster){
+    if(!revision || !source || !target || !endpoint || endpoint>240 ||
+       !source->endpoint || source->endpoint>240 || !(source->profile&1))return false;
+    bool add=cluster==ESP_ZB_ZCL_CLUSTER_ID_GROUPS;
+    if(add){
+        if(!group || group>0xfff7)return false;
     }else{
-        // Never block the admin listener indefinitely or strand admission
-        // after a transient SDK lock failure.
-        atomic_store(&remote_cleanup,true);
+        // The pinned SDK only supports 64-bit destinations for ZDO Bind.
+        if(group || !(cluster==ESP_ZB_ZCL_CLUSTER_ID_ON_OFF ||
+           (cluster==ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL && (source->profile&2)) ||
+           (cluster==ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL && (source->profile&4))))return false;
     }
+    if(!lock_ready())return false;
+    int64_t expiry=source_until_us;
+    source_until_us=0;
+    uint8_t target_ieee[8];
+    memcpy(target_ieee,target,8);
+    uint16_t address=esp_zb_address_short_by_ieee(target_ieee);
+    char text[17];
+    if(remote_probe || inspecting() || lh_watch_active() || esp_zb_bdb_is_factory_new() ||
+       esp_timer_get_time()>=expiry || !same_target(address,target) || address==join_window.address ||
+       !lh_zigbee_inventory_identity(join_window.ieee,text) || strcmp(text,source->ieee) ||
+       source->endpoint!=remote_endpoints.selected || source->profile!=remote_endpoints.profile){
+        esp_zb_lock_release();
+        return false;
+    }
+    remote_probe=true;
+    remote_answer=false;
+    bool locked=true,ok=false;
+    if(!same_admission(revision,source))goto done;
+    uintptr_t token=lh_inventory_begin(&inspect.query,esp_timer_get_time());
+    if(!token)goto done;
+    if(add){
+        esp_zb_zcl_groups_add_group_cmd_t req={
+            .zcl_basic_cmd={.dst_addr_u.addr_short=address,.dst_endpoint=endpoint,.src_endpoint=EP},
+            .address_mode=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,.group_id=group};
+        pending_group=(lh_group_request_t){.address=address,.group=group,.endpoint=endpoint,.token=token};
+        pending_group.tsn=esp_zb_zcl_groups_add_group_cmd_req(&req);
+    }else{
+        esp_zb_zdo_bind_req_param_t req={.req_dst_addr=inspect.address,.src_endp=source->endpoint,
+            .cluster_id=cluster,.dst_addr_mode=ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED,
+            .dst_endp=endpoint};
+        memcpy(req.src_address,inspect.ieee,8);
+        memcpy(req.dst_address_u.addr_long,target,8);
+        esp_zb_zdo_device_bind_req(&req,bind_response,(void *)token);
+    }
+    while(inspecting()){
+        esp_zb_lock_release();
+        vTaskDelay(pdMS_TO_TICKS(40));
+        locked=lock_ready();
+        if(!locked || !same_admission(revision,source) || !same_target(address,target) ||
+           lh_watch_active())goto done;
+    }
+    ok=remote_answer && inspect.query.token==token && same_admission(revision,source) &&
+        same_target(address,target);
+done:
+    release_remote(locked);
     return ok;
 }
 
@@ -672,7 +806,7 @@ static int probe_command(int argc,char **argv){
     uint8_t profile=!strcmp(argv[3],"white")?1:!strcmp(argv[3],"level")?2:!strcmp(argv[3],"outlet")?3:!strcmp(argv[3],"rgb")?4:0;
     if(!profile||!lock_ready())return 1;
     uint8_t ieee[8];char text[17],coordinator[17],pan[17];
-    bool begun=!inspecting()&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
+    bool begun=!remote_probe&&!inspecting()&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
         lh_watch_probe_begin(ieee,(uint8_t)endpoint,profile);
     esp_zb_lock_release();
     if(!begun){puts("Stop watches or wait for existing inventory request; probe refused");return 1;}
@@ -719,9 +853,9 @@ static int power_command(int argc, char **argv)
         !number(argv[2], 1, 240, &endpoint) ||
         (strcmp(argv[3], "on") && strcmp(argv[3], "off") && strcmp(argv[3], "read")) ||
         !lock_ready()) return 1;
-    if (lh_watch_active()) {
+    if (remote_probe || lh_watch_active()) {
         esp_zb_lock_release();
-        puts("Stop watch before manual power commands");
+        puts("Stop watch or finish inventory before manual power commands");
         return 1;
     }
     if (strcmp(argv[3], "read") == 0) {
@@ -758,7 +892,7 @@ static int watch_command(int argc, char **argv)
     if ((argc != 4 && argc != 5) || !number(argv[1], 1, 0xfff7, &address) ||
         !number(argv[2], 1, 240, &endpoint) ||
         (argc==5 && !number(argv[4],1,3,&position)) || !lock_ready()) return 1;
-    bool ok = lh_watch_configure_at((unsigned)position,(uint16_t)address, (uint8_t)endpoint, argv[3]);
+    bool ok = !remote_probe && lh_watch_configure_at((unsigned)position,(uint16_t)address, (uint8_t)endpoint, argv[3]);
     esp_zb_lock_release();
     puts(ok ? "Watch requested; waiting for a full baseline" : "Unknown address or profile");
     return !ok;
@@ -840,7 +974,7 @@ static bool route_lock(void)
 bool lh_zigbee_route_begin(uint8_t mask)
 {
     if (!route_lock()) return false;
-    bool ok=lh_watch_route_begin(mask);
+    bool ok=!remote_probe && lh_watch_route_begin(mask);
     esp_zb_lock_release();
     return ok;
 }
@@ -875,7 +1009,7 @@ void lh_zigbee_route_end(void)
 
 bool lh_zigbee_managed_configure(unsigned slot,const uint8_t *ieee,uint8_t endpoint,uint8_t profile){
     if(!route_lock())return false;
-    bool ok=lh_watch_managed_configure(slot,ieee,endpoint,profile);
+    bool ok=!remote_probe && lh_watch_managed_configure(slot,ieee,endpoint,profile);
     esp_zb_lock_release();return ok;
 }
 bool lh_zigbee_managed_snapshot(unsigned slot,lh_managed_reading_t *out){

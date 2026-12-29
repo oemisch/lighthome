@@ -7,6 +7,7 @@ use serde_json::{json, value::{RawValue, to_raw_value}};
 use crate::{ColorCurve, Engine, LampConfig, Position, MAX_LAMPS, MAX_WHEELS};
 
 pub mod bridge_projection;
+mod zigbee_binding;
 
 pub const MAX_CONFIG_BYTES: usize = 8192;
 pub const MAX_MATTER_PEERS: usize = MAX_LAMPS + MAX_WHEELS; // 24 configured peers, 32 SDK sessions

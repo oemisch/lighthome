@@ -11,6 +11,7 @@ void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #include "vault.h"
 #include "wifi.h"
 #include "zigbee.h"
+#include "binding_admin.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -169,7 +170,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -213,6 +214,17 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 25: case 26: case 27: case 28:{
+        uint8_t wire[40]={0};
+        if(hdr[0]==26 || hdr[0]==27){
+            if(len!=sizeof(wire) || !transfer(c,wire,len,false) ||
+               mbedtls_sha256(wire,len,hash,0) || memcmp(hash,digest,32))break;
+        }
+        for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
+        c->until=esp_timer_get_time()+80000000;
+        if(!binding_request(hdr[0],rev,wire,hex,buf,result))break;
+        reply(c,result);return false;
+    }
     case 19: case 20: case 21: case 22: case 23: case 24:
         if(hdr[0]==23)c->until=esp_timer_get_time()+80000000;
         if(!lh_zigbee_request(hdr[0],rev,buf,result))break;

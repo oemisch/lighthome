@@ -284,3 +284,31 @@ test("inventory and verified probe preserve the migration assistant's identity b
     assert.deepEqual(result.network,[coordinator,pan]);
     assert.deepEqual(result.lamp,{peer:{type:"zigbee",ieee},endpoint:3,profile:"white"});
 });
+
+test("binding frames pin source, target, network, revision, digest and acknowledgement",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="42", network=["1122334455667788","abcdef0123456789"];
+    const source={ieee:"2132435465768798",endpoint:3},target={ieee:"8877665544332211",endpoint:5};
+    const step={network,source,target,group:123,cluster:4,mask:1,kind:"motion"};
+    let bad={};
+    const port=await mock(t,psk,frame=>{
+        const op=frame[0],body=frame.subarray(45);
+        assert.equal(frame.readBigUInt64BE(1),42n);
+        if(op===26 || op===27) {
+            assert.equal(body.toString("hex"),network.join("")+source.ieee+"03"+target.ieee+"05007b00040102");
+            assert.deepEqual(frame.subarray(13,45),createHash("sha256").update(body).digest());
+        } else assert.equal(body.length,0);
+        return JSON.stringify({ok:true,revision,bindingVersion:1,groupBind:false,coordinator:network[0],
+            pan:network[1],...source,mask:3,digest:frame.toString("hex",13,45),acknowledged:op===27,...bad})+"\n";
+    });
+    const run=(cmd,...args)=>administer(loopback,key,[cmd,revision,...args],port);
+    assert.deepEqual(await run("zigbee-source"),{revision,network,source,mask:3});
+    assert.equal((await run("binding-support")).groupBind,false);
+    assert.equal((await run("binding-plan",step)).acknowledged,false);
+    assert.equal((await run("binding-apply",step)).acknowledged,true);
+    for(bad of [{revision:"43"},{digest:"0".repeat(64)},{acknowledged:false}])
+        await assert.rejects(run("binding-apply",step));
+    bad={mask:8};await assert.rejects(run("zigbee-source"));
+    for(const value of ["command-line", {...step,group:0},{...step,target:source},{...step,cluster:0}])
+        assert.throws(()=>request(["binding-plan",revision,value]));
+});

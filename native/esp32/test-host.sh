@@ -49,3 +49,9 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main \
     tests/wheel_trial_test.c -o "$target_dir/wheel-trial-test"
 "$target_dir/wheel-trial-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/zigbee_binding_test.c -o "$target_dir/zigbee-binding-test"
+"$target_dir/zigbee-binding-test"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_vault_sdk -I main \
+    tests/binding_admin_test.c "$target_dir/release/liblighthome_embedded.a" -lm -o "$target_dir/binding-admin-test"
+"$target_dir/binding-admin-test"

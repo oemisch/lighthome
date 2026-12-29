@@ -14,6 +14,8 @@ const commands = [
     ["bridge-identity","rev"], ["bridge-import","rev"],
     ["zigbee-status","rev"], ["zigbee-resume","rev"], ["zigbee-open","rev"], ["zigbee-close","rev"],
     ["zigbee-probe","rev"], ["zigbee-inventory","rev"],
+    ["zigbee-source","rev"], ["binding-plan","rev","binding"],
+    ["binding-apply","rev","binding"], ["binding-support","rev"],
 ];
 
 class AdminError extends Error {}
@@ -44,6 +46,29 @@ function compact(bytes) {
     return body;
 }
 
+// Programmatic adapter only. No private hardware identifiers in argv.
+function bindingFrame(value) {
+    check(value && typeof value === "object" && Array.isArray(value.network) && value.network.length===2);
+    const {network,source,target,group,cluster,mask,kind}=value;
+    const frame=Buffer.alloc(40);
+    for(const [offset,id] of [[0,network[0]],[8,network[1]],[16,source?.ieee],[25,target?.ieee]]) {
+        check(typeof id==="string" && /^[0-9a-f]{16}$/.test(id) && !/^(0{16}|f{16})$/.test(id));
+        frame.write(id,offset,8,"hex");
+    }
+    check(new Set([network[0],source.ieee,target.ieee]).size===3);
+    check([source.endpoint,target.endpoint].every(ep=>Number.isInteger(ep) && ep>=1 && ep<=240));
+    check(Number.isInteger(group) && group>=0 && group<=0xfff7 &&
+        [4,6,8,768].includes(cluster) && (cluster!==4 || group>0) &&
+        [1,3,5,7].includes(mask) && ["switch","motion"].includes(kind));
+    frame[24]=source.endpoint;
+    frame[33]=target.endpoint;
+    frame.writeUInt16BE(group,34);
+    frame.writeUInt16BE(cluster,36);
+    frame[38]=mask;
+    frame[39]=kind==="switch"?1:2;
+    return frame;
+}
+
 export function request([command, ...args]) {
     const opcode = commands.findIndex(entry => entry?.[0] === command);
     check(opcode > 0 && args.length === commands[opcode].length - 1,
@@ -61,6 +86,7 @@ export function request([command, ...args]) {
                 check(/^[a-fA-F0-9]{64}$/.test(value), "Expected SHA-256 digest");
                 header.write(value,13,32,"hex");
                 break;
+            case "binding": body = bindingFrame(value); break;
             case "json": body = compact(readLocal(value,256*1024)); break;
             case "image":
                 body = readLocal(value,0x480000);
@@ -88,12 +114,26 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
-    if (command === "zigbee-probe" || command === "zigbee-inventory") {
+    if (command.startsWith("binding-")) {
+        check(revision === header.readBigUInt64BE(1).toString());
+        if (command === "binding-support") {
+            check(reply.bindingVersion===1 && typeof reply.groupBind==="boolean");
+            return {revision,bindingVersion:1,groupBind:reply.groupBind};
+        }
+        check(reply.digest===digest && reply.acknowledged===(command==="binding-apply"));
+        return {revision,digest,acknowledged:reply.acknowledged};
+    }
+    if (["zigbee-source","zigbee-probe","zigbee-inventory"].includes(command)) {
         const {coordinator,pan,ieee,endpoint,profile} = reply;
         const valid = value => typeof value === "string" && /^[0-9a-f]{16}$/.test(value) &&
             !/^(0{16}|f{16})$/.test(value);
         check(revision === header.readBigUInt64BE(1).toString() && valid(coordinator) && valid(pan));
         const network = [coordinator,pan];
+        if (command === "zigbee-source") {
+            check(valid(ieee) && ieee!==coordinator && Number.isInteger(endpoint) &&
+                endpoint>=1 && endpoint<=240 && [1,3,5,7].includes(reply.mask));
+            return {revision,network,source:{ieee,endpoint},mask:reply.mask};
+        }
         if (command === "zigbee-inventory") {
             const previous = reply.previous;
             check(previous === "" || (valid(previous) && previous !== coordinator));
@@ -216,7 +256,7 @@ async function exchange(host, port, psk, message) {
             const lost = () => reject(new AdminError(message.command === "bridge-import"
                 ? "No verified reply. Check bridge-identity before retrying"
                 : "No verified reply. Check status and config before retrying"));
-            deadline = setTimeout(lost, ["stage","bridge-import","zigbee-probe"].includes(message.command) ? 180000 : 20000);
+            deadline = setTimeout(lost, ["stage","bridge-import","zigbee-probe","zigbee-source","binding-plan","binding-apply"].includes(message.command) ? 180000 : 20000);
             socket.once("error",lost).once("close",lost);
             socket.once("secureConnect",() => {
                 if (socket.getProtocol() !== "TLSv1.2" || socket.getCipher().name !== cipher ||
@@ -247,7 +287,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const result = await administer(host,keyFile,args);
         // Migration tools can consume evidence in memory. Keep device and
         // network identifiers out of ordinary terminal output.
-        if (args[0] === "zigbee-inventory") {
+        if (args[0] === "zigbee-source") {
+            console.log(JSON.stringify({revision:result.revision,endpoint:result.source.endpoint,mask:result.mask}));
+        } else if (args[0] === "zigbee-inventory") {
             console.log(JSON.stringify({ok:true,revision:result.revision,hasPrevious:result.previousJoin!==null}));
         } else if (args[0] === "zigbee-probe") {
             const {ok,revision,endpoint,profile} = result;

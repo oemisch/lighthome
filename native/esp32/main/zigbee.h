@@ -17,6 +17,13 @@ typedef struct {
     char coordinator[17],pan[17],ieee[17];
     uint8_t endpoint,profile;
 } lh_zigbee_probe_t;
+// Pinned ESP Zigbee SDK 1.6.8 documents only IEEE destinations for Bind_req.
+// Adding a lamp to a fixed sender group is a separate ZCL operation.
+#define LH_ZIGBEE_GROUP_BIND 0
+// Source profile bits are On/Off, Level and Color output clusters respectively.
+bool lh_zigbee_source_probe(uint64_t revision,lh_zigbee_probe_t *result);
+bool lh_zigbee_bind_step(uint64_t revision,const lh_zigbee_probe_t *source,
+                         const uint8_t target[8],uint8_t endpoint,uint16_t group,uint16_t cluster);
 bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *result);
 bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result);
 bool lh_zigbee_admin(uint8_t op,uint64_t revision,lh_zigbee_status_t *out);
