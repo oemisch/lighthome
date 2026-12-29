@@ -14,7 +14,7 @@ product and one rule engine, not two competing implementations.
 
 ## Agreed ownership and checkpoint
 
-Start the architecture worktree at local commit
+The first architecture experiment used local commit
 `00654eb34066b556c391ecc37fd4aedce3ca4d43` on `esp32-embedded`. This includes
 bridge network recovery and protected accessory storage. At handoff all
 source changes were committed. The embedded maintainer owned the pending
@@ -25,34 +25,51 @@ is still open. Keep the two worktrees and build outputs separate.
 | Owner | Current scope | Integration responsibility |
 | --- | --- | --- |
 | Embedded maintainer | All of `native/esp32/`, including Rust, SDK, Wi-Fi, OTA, mobile pairing, Matter bridge, Zigbee, credentials and hardware tests | Continue current milestones independently. Review shared behavior and switch the ESP consumer only after the Linux comparison and hardware baseline. |
-| Architecture maintainer | Inventory, synthetic characterization tests and a new isolated Rust module outside `native/esp32/` | Propose the shared interface and present the comparison. Adapt Linux first after joint review. |
+| Architecture maintainer | Shared capabilities, native Linux adapters and synthetic tests within the phase 2 scope | Demonstrate Linux parity and submit the changes for joint review. |
 | Both maintainers | Review differences and agree on the integration commit before editing existing consumers | Resolve overlap in favor of ongoing embedded work. Recheck intervening changes against the agreed baseline. |
 
-Keep existing files, root exports, manifests, build paths and release scripts
-unchanged during the first isolated experiment. Leave the wheel event path,
+Keep root exports, build paths and release scripts unchanged. Leave the wheel event path,
 radio scheduling, platform storage and provisioning with their current owners.
 Avoid parallel firmware implementations and directory moves.
 
-## First extraction and review
+## Phase 2 approval for native Linux
 
-1. The architecture maintainer records how each target decides whether a
-   lamp supports power or dimming. Compare `native/esp32/rules/src/config.rs`
-   and `native/esp32/rules/src/lib.rs` with `native/src/service.rs`,
-   `native/src/matter_service.rs`, `native/src/gateway_service.rs` and
-   `transport/configuration.mjs`. Preserve each input format's defaults.
-2. Characterize those paths with synthetic cases before proposing a pure
-   `no_std` capability function. Cover power and dim for outlets
-   (`Profile::Outlet` and `on_off_only`), level, white and RGB lamps, enabled
-   and disabled targets, and mixed groups. Check configuration acceptance
-   separately from runtime eligibility. Disabling a lamp leaves its physical
-   capabilities unchanged. Keep IDs, bitsets and group scheduling in adapters.
-3. Both maintainers review the comparison, unresolved differences and proposed
-   API before changing any existing consumer. The architecture maintainer then
-   integrates Linux in a separate commit and demonstrates parity. The embedded
-   maintainer chooses the ESP integration commit after measuring the unchanged
-   hardware baseline. Retain the old paths until both consumers pass regression
-   and equivalence checks.
+The embedded maintainer reviewed the isolated patch from
+`e433707a034dca492b5b6b6f7325968b94c90e13` on 2026-12-30 and approved
+the proposed API for Linux integration. The new code baseline is
+`11032bd9745f2660d54611dee79b0338a67a2a68`. Apply the reviewed patch in
+the architecture checkout on that baseline. Keep the embedded checkout
+independent. The isolated review passed the capability unit test, three ESP
+host comparisons, nine Node configuration tests, thirteen root Rust tests
+and the RISC-V `no_std` check. Native Linux runtime parity and hardware
+acceptance remain open.
 
+- Use `Capability::{PowerOnly, Dimmable}` and `Action::{Power, Dim}`.
+  `from_on_off_only` maps the configured flag. `supports` checks capability
+  for assignment. `eligible` also requires enablement. Adapters still check
+  identity, duplicates, discovery, readiness, freshness and color support.
+  Preserve the disabled default for explicit Node lamps and the enabled
+  default for the native effective snapshot and ESP. No schema migration.
+- The architecture maintainer may change `native/capabilities/`, the native
+  Cargo manifest and lockfile, tests and equivalent capability checks in
+  `native/src/service.rs`, `matter_service.rs` and `gateway_service.rs`.
+  Keep production `route_event`, wheel handling, Node, root rules, migration
+  work and all ESP files unchanged during this phase.
+- Before replacing checks, characterize actual native routing for zero, one
+  and multiple enabled targets, disabled members, missing states, mixed
+  transports and attempts to dim outlets. Linux currently counts assigned
+  IDs for group power and requires every state. A disabled member can block
+  the group. ESP counts eligible members. Preserve this difference during
+  extraction and review any behavior fix separately.
+- Return a reviewable patch against the new baseline with before/after test
+  results and remaining differences. Both maintainers review the Linux
+  result before merging. ESP adoption still requires the embedded maintainer's
+  separate integration decision and hardware baseline.
+
+## Cross-platform invariants
+
+Keep IDs, bitsets and group scheduling in the adapters. Retain the old paths
+until both consumers pass regression and equivalence checks.
 Preserve endpoint IDs, dimmer assignments, dim-to-warm behavior, revision
 checks and pairings. A network change must keep commissioning closed on
 recovery. A missing bridge identity must leave the controller operational.
