@@ -212,6 +212,18 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 23:{
+        if(!rev || pending() || !lh_wifi_ready() || !lh_matter_maintenance_begin())break;
+        lh_zigbee_probe_t probe={0};
+        c->until=esp_timer_get_time()+80000000;
+        bool verified=lh_config_load(buf,LH_CONFIG_MAX,&saved)>0 && saved==rev &&
+            lh_zigbee_admin_probe(rev,&probe);
+        lh_matter_maintenance_end();
+        if(!verified)break;
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"coordinator\":\"%s\",\"pan\":\"%s\",\"ieee\":\"%s\",\"endpoint\":%u,\"profile\":%u}\n",
+            rev,probe.coordinator,probe.pan,probe.ieee,probe.endpoint,probe.profile);
+        reply(c,result);return false;
+    }
     case 19: case 20: case 21: case 22:{
         lh_zigbee_status_t z;
         if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;

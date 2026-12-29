@@ -53,9 +53,19 @@ lamp role or change Matter pairings.
    A previously joined device can announce itself again. Treat `none`,
    `empty`, `unresolved` and `ambiguous` as insufficient evidence. No result
    proves physical identity, endpoint support or successful lamp control.
-   The result is volatile and tied to the opening revision. For now use
-   the USB inventory procedure with `--last` to inspect attributes before
-   proposing any topology change.
+   The result is volatile and tied to the opening revision.
+4. For an authorized inspection, record the initial controller masks,
+   stop routing and wait for `running=false`. Run `zigbee-probe REV` on
+   the same boot. It accepts a closed window with one resolved device,
+   examines all application endpoints and requires one switchable target.
+   The SDK reads attributes to verify the profile. No lamp writes, topology
+   changes or automatic role assignment occur. The CLI shows the endpoint
+   and profile. The authenticated client also returns the network and probe
+   evidence in memory for the migration parser. Keep those identifiers private.
+5. After success or failure, verify the revision, resume the previously
+   running controller with `resume REV` and confirm masks recover. If the
+   connection drops, allow the bounded probe to finish and check status
+   before retrying. Review the physical mapping before planning a change.
 
 ## Provisioning a bridge identity
 

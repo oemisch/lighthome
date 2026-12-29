@@ -34,6 +34,9 @@ static atomic_bool ready;
 static atomic_bool sdk_running;
 static atomic_bool resume_only;
 static lh_join_window_t join_window;
+static bool remote_probe; // guarded by the Zigbee lock
+static atomic_bool remote_cleanup;
+static void finish_remote_probe(void);
 static bool formation_requested; // stack-task only while running
 // Public failure codes, no network identity. Once esp_zb_init has run there
 // is no supported deinit API: refuse reinitialization until a deliberate
@@ -276,13 +279,14 @@ static bool lock_ready(void)
         esp_zb_lock_release();
         return false;
     }
+    if(atomic_exchange(&remote_cleanup,false))finish_remote_probe();
     return true;
 }
 
 // The SDK enforces the deadline even if the maintenance host disconnects.
 // Do not replace an in-progress window or extend it on a retried request.
 static esp_err_t open_join_locked(uint64_t revision) {
-    if(lh_join_remaining(&join_window,esp_timer_get_time()) || esp_zb_bdb_is_factory_new())
+    if(remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()) || esp_zb_bdb_is_factory_new())
         return ESP_ERR_INVALID_STATE;
     esp_err_t err=esp_zb_bdb_open_network(60);
     if(err==ESP_OK)join_window=(lh_join_window_t){
@@ -401,6 +405,14 @@ static int join_result_command(int argc,char **argv){
 // Queries and callbacks run under the SDK lock. The context is an opaque
 // sequence number, never a pointer to a temporary buffer.
 static struct {lh_inventory_query_t query;uint16_t address;uint8_t endpoint;uint8_t ieee[8];} inspect;
+static lh_inventory_endpoints_t remote_endpoints;
+static bool remote_answer;
+static void finish_remote_probe(void){
+    // Invalidate any late callback and stop only the isolated read lane.
+    inspect.query.until_us=0;
+    lh_watch_probe_end();
+    remote_probe=false;
+}
 static bool inspecting(void){return lh_inventory_busy(&inspect.query,esp_timer_get_time());}
 // Only the authenticated dispatcher may invoke this interface. Resume never
 // forms a replacement network. No status read opens or closes admission.
@@ -455,6 +467,10 @@ static void inspect_callback(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_
         level|=cluster==ESP_ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL;
         color|=cluster==ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL;
     }
+    if(remote_probe){
+        remote_answer=lh_inventory_descriptor(&remote_endpoints,inspect.endpoint,on,level,color);
+        return;
+    }
     printf("Zigbee endpoint: ieee=%s endpoint=%u onOff=%u level=%u colorCluster=%u\n",
         text,inspect.endpoint,on,level,color);
     puts("Read actual attributes before selecting white profile; color cluster alone is not proof of color-temperature support.");
@@ -467,6 +483,10 @@ static void endpoints_callback(esp_zb_zdp_status_t status,uint8_t count,uint8_t 
        !inventory_identity(inspect.address,ieee,text) ||
        memcmp(ieee,inspect.ieee,sizeof(ieee))) {
         puts("Zigbee endpoint list unavailable or identity changed");
+        return;
+    }
+    if(remote_probe){
+        remote_answer=lh_inventory_endpoints(&remote_endpoints,list,count);
         return;
     }
     printf("Zigbee active endpoints: ieee=%s",text);
@@ -516,18 +536,9 @@ static int inspect_command(int argc,char **argv)
     return 0;
 }
 
-// Probe actual attributes with the production watch reader, not just cluster
-// descriptors. No routes, no lamp writes, no topology/pairing changes.
-static int probe_command(int argc,char **argv){
-    unsigned long address,endpoint;
-    if(argc!=4||!number(argv[1],1,0xfff7,&address)||!number(argv[2],1,240,&endpoint)||lh_matter_route_busy())return 1;
-    uint8_t profile=!strcmp(argv[3],"white")?1:!strcmp(argv[3],"level")?2:!strcmp(argv[3],"outlet")?3:!strcmp(argv[3],"rgb")?4:0;
-    if(!profile||!lock_ready())return 1;
-    uint8_t ieee[8];char text[17],coordinator[17],pan[17];
-    bool begun=!inspecting()&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
-        lh_watch_probe_begin(ieee,(uint8_t)endpoint,profile);
-    esp_zb_lock_release();
-    if(!begun){puts("Stop watches or wait for existing inventory request; probe refused");return 1;}
+// Called without the Zigbee lock. The SDK worker owns the reads and the
+// caller confirms the identity before using any completed result.
+static bool await_probe(uint8_t ieee[8],const char *coordinator,const char *pan,bool *cleaned){
     bool verified=false,ended=false;
     for(unsigned attempt=0;attempt<100;attempt++){
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -550,6 +561,106 @@ static int probe_command(int argc,char **argv){
     if(!ended&&atomic_load(&sdk_running)&&esp_zb_lock_acquire(pdMS_TO_TICKS(1000))){
         lh_watch_probe_end();esp_zb_lock_release();ended=true;
     }
+    *cleaned=ended;
+    return verified && ended;
+}
+
+// The SDK lock protects the static callback destination. No callback retains
+// a pointer to the admin connection or its stack. Every step rechecks the
+// closed admission result, bidirectional address mapping and network.
+static bool same_admission(uint64_t revision,const lh_zigbee_probe_t *result){
+    uint8_t ieee[8];char text[17],owner[17],pan[17];
+    return remote_probe && !join_window.until_us && join_window.address==inspect.address &&
+        inventory_identity(inspect.address,ieee,text) && !memcmp(ieee,inspect.ieee,8) &&
+        lh_join_result(&join_window,revision,ieee)==LH_JOIN_ONE &&
+        network_identity(owner,pan) && !strcmp(owner,result->coordinator) && !strcmp(pan,result->pan);
+}
+
+// Enter and return with the SDK lock held except on lock loss.
+static bool query_remote(uint64_t revision,const lh_zigbee_probe_t *result,uint8_t ep,
+                         int64_t deadline,bool *locked){
+    if(!same_admission(revision,result) || lh_watch_active() || esp_timer_get_time()>=deadline)return false;
+    uintptr_t token=lh_inventory_begin(&inspect.query,esp_timer_get_time());
+    if(!token)return false;
+    remote_answer=false;
+    inspect.endpoint=ep;
+    if(ep){
+        esp_zb_zdo_simple_desc_req_param_t req={.addr_of_interest=inspect.address,.endpoint=ep};
+        esp_zb_zdo_simple_desc_req(&req,inspect_callback,(void *)token);
+    }else{
+        esp_zb_zdo_active_ep_req_param_t req={.addr_of_interest=inspect.address};
+        esp_zb_zdo_active_ep_req(&req,endpoints_callback,(void *)token);
+    }
+    while(inspecting() && esp_timer_get_time()<deadline){
+        esp_zb_lock_release();
+        vTaskDelay(pdMS_TO_TICKS(40));
+        *locked=lock_ready();
+        if(!*locked)return false;
+    }
+    return remote_answer && inspect.query.token==token && same_admission(revision,result);
+}
+
+bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
+    if(!revision || !result || !lock_ready())return false;
+    bool locked=true,ok=false;
+    if(remote_probe || inspecting() || lh_watch_active() || !join_window.address ||
+       lh_join_remaining(&join_window,esp_timer_get_time()) ||
+       !inventory_identity(join_window.address,inspect.ieee,result->ieee) ||
+       lh_join_result(&join_window,revision,inspect.ieee)!=LH_JOIN_ONE ||
+       !network_identity(result->coordinator,result->pan) || !strcmp(result->ieee,result->coordinator) ||
+       esp_zb_bdb_close_network()!=ESP_OK){
+        esp_zb_lock_release();return false;
+    }
+    join_window.until_us=0;
+    remote_probe=true;
+    inspect.address=join_window.address;
+    remote_endpoints=(lh_inventory_endpoints_t){0};
+    int64_t deadline=esp_timer_get_time()+35000000LL;
+    if(!query_remote(revision,result,0,deadline,&locked))goto done;
+    for(unsigned i=0;i<remote_endpoints.count;i++){
+        if(!query_remote(revision,result,remote_endpoints.list[i],deadline,&locked))goto done;
+    }
+    result->endpoint=remote_endpoints.selected;
+    result->profile=remote_endpoints.profile;
+    if(!result->endpoint)goto done;
+    for(;;){
+        if(!same_admission(revision,result) || !lh_watch_probe_begin(inspect.ieee,result->endpoint,result->profile))break;
+        esp_zb_lock_release();
+        bool cleaned=false;
+        bool verified=await_probe(inspect.ieee,result->coordinator,result->pan,&cleaned);
+        locked=lock_ready();
+        if(!locked || !cleaned || !same_admission(revision,result))break;
+        if(verified){ok=true;break;}
+        if(result->profile!=4)break;
+        result->profile=1; // color cluster without confirmed XY: verify CT independently
+    }
+done:
+    if(!locked && atomic_load(&sdk_running))locked=esp_zb_lock_acquire(pdMS_TO_TICKS(1000));
+    if(locked){
+        finish_remote_probe();
+        esp_zb_lock_release();
+    }else{
+        // Never block the admin listener indefinitely or strand admission
+        // after a transient SDK lock failure.
+        atomic_store(&remote_cleanup,true);
+    }
+    return ok;
+}
+
+// Probe actual attributes with the production watch reader, not just cluster
+// descriptors. No routes, no lamp writes, no topology/pairing changes.
+static int probe_command(int argc,char **argv){
+    unsigned long address,endpoint;
+    if(argc!=4||!number(argv[1],1,0xfff7,&address)||!number(argv[2],1,240,&endpoint)||lh_matter_route_busy())return 1;
+    uint8_t profile=!strcmp(argv[3],"white")?1:!strcmp(argv[3],"level")?2:!strcmp(argv[3],"outlet")?3:!strcmp(argv[3],"rgb")?4:0;
+    if(!profile||!lock_ready())return 1;
+    uint8_t ieee[8];char text[17],coordinator[17],pan[17];
+    bool begun=!inspecting()&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
+        lh_watch_probe_begin(ieee,(uint8_t)endpoint,profile);
+    esp_zb_lock_release();
+    if(!begun){puts("Stop watches or wait for existing inventory request; probe refused");return 1;}
+    bool ended=false;
+    bool verified=await_probe(ieee,coordinator,pan,&ended);
     if(verified&&ended){
         printf("Zigbee probe: coordinator=%s pan=%s ieee=%s endpoint=%lu profile=%s verified=1\n",coordinator,pan,text,endpoint,argv[3]);return 0;
     }

@@ -69,3 +69,34 @@ static inline bool lh_inventory_finish(lh_inventory_query_t *q,int64_t now,uintp
     q->until_us=0;
     return true;
 }
+
+// A single-device probe accepts exactly one switchable application endpoint.
+// Skip the Green Power proxy endpoint, which does not represent a lamp.
+typedef struct {
+    uint8_t list[16],count,selected,profile;
+} lh_inventory_endpoints_t;
+static inline bool lh_inventory_endpoints(lh_inventory_endpoints_t *out,const uint8_t *list,unsigned count){
+    if(!out || !list || !count || count>17)return false;
+    lh_inventory_endpoints_t item={0};
+    bool proxy=false;
+    for(unsigned i=0;i<count;i++){
+        uint8_t ep=list[i];
+        if(ep==242 && !proxy){proxy=true;continue;}
+        if(!ep || ep>240 || item.count>=16 || memchr(item.list,ep,item.count))return false;
+        item.list[item.count++]=ep;
+    }
+    if(!item.count)return false;
+    *out=item;
+    return true;
+}
+static inline bool lh_inventory_descriptor(lh_inventory_endpoints_t *item,uint8_t ep,
+                                          bool power,bool level,bool color){
+    if(!ep || !memchr(item->list,ep,item->count))return false;
+    if(!power)return true;
+    if(item->selected || (color && !level))return false;
+    item->selected=ep;
+    // Profile numbers follow the managed lane ABI. The probe must still
+    // verify the actual attributes, including XY or CT for color devices.
+    item->profile=color?4:level?2:3;
+    return true;
+}

@@ -237,3 +237,31 @@ test("Zigbee administration reports bounded admission separately from device ver
     assert.throws(()=>request(["zigbee-open","0"]),/revision/);
     assert.throws(()=>request(["zigbee-open","42","120"]),/Usage/);
 });
+
+test("network probe produces revision-bound evidence accepted by the migration parser",async t=>{
+    const {parseMigrationInventory}=await import("./migration-inventory.mjs");
+    const {key,psk}=fixture(t);
+    const revision="42";
+    const baseline={ok:true,revision,coordinator:"0123456789abcdef",pan:"1234567890abcdef",
+        ieee:"fedcba9876543210",endpoint:1,profile:1};
+    const variants=[{profile:1},{profile:2},{profile:3},{profile:4,endpoint:240},
+        {revision:"43"},{coordinator:baseline.ieee},{ieee:"ffffffffffffffff"},
+        {pan:"0000000000000000"},{endpoint:0},{endpoint:241},{profile:0},{profile:"4"}];
+    let i=0;
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],23);
+        assert.equal(data.readBigUInt64BE(1),42n);
+        assert.deepEqual(data.subarray(9),Buffer.alloc(36));
+        return JSON.stringify({...baseline,...variants[i++]})+"\n";
+    });
+    const run=()=>administer(loopback,key,["zigbee-probe",revision],port);
+    for(const kind of ["white","level","outlet","rgb"]){
+        const {profile,endpoint,zigbeeNetwork,zigbeeProbes}=await run();
+        const inventory=parseMigrationInventory({fabricPeers:["owned local_node=8 reservations=0/64"],
+            matterInspections:[],zigbeeNetwork,zigbeeProbes});
+        assert.equal(profile,kind);
+        assert.equal(inventory.zigbee.get(baseline.ieee+":"+endpoint),kind);
+    }
+    while(i<variants.length)await assert.rejects(run(),/Invalid device response/);
+    assert.throws(()=>request(["zigbee-probe","42","1"]),/Usage/);
+});
