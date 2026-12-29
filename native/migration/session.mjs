@@ -1,4 +1,5 @@
 // Host-only migration bookkeeping; no device commands or rule evaluation.
+import { isDeepStrictEqual } from 'node:util';
 import { check, isId } from './inventory.mjs';
 const profiles = ['outlet','level','white','rgb'];
 const roleId = /^[a-z][a-z0-9-]{0,39}$/;
@@ -52,6 +53,7 @@ export function recordPair(session, result) {
     check(!session.network || result.network.every((value,i)=>value===session.network[i]), 'Zigbee network changed');
     const {lamp}=result;
     check(lamp?.peer?.type==='zigbee' && ieee(lamp.peer.ieee) && lamp.peer.ieee!==result.network[0] && Number.isInteger(lamp.endpoint) && lamp.endpoint>=1 && lamp.endpoint<=240 && covers(lamp.profile,device.expected) && covers(lamp.profile,device.profile), 'Capability or identity mismatch; no mapping recorded');
+    check(device.profile!=='outlet' || lamp.profile==='outlet','A dimmable endpoint cannot identify a gateway plug');
     // Do not mistake a reannouncement of an already mapped device for the
     // accessory just reset. One physical device per wizard enrollment.
     check(!session.baseline.lamps.some(item=>item.peer.type==='zigbee' && item.peer.ieee.toLowerCase()===lamp.peer.ieee) && !session.paired.some(item=>item.lamp.peer.ieee===lamp.peer.ieee), 'Zigbee device is already mapped');
@@ -83,4 +85,22 @@ export function candidate(session) {
 export function outstanding(session) {
     const paired=new Set(session.paired.map(item=>item.id));
     return session.devices.filter(device=>!paired.has(device.id));
+}
+
+// Advance the same private ledger only after a separately reviewed apply.
+// A hub can retain stale records long after a device has left its network.
+export function advance(session,config,inventory) {
+    const expected=candidate(session);
+    check(config.revision===(BigInt(session.revision)+1n).toString() &&
+        isDeepStrictEqual(config.topology,expected),'Applied revision or topology does not match the reviewed migration');
+    const applied=[...(session.applied ?? []),...session.paired.map(({id})=>{
+        const {name,role,model}=session.devices.find(d=>d.id===id);
+        return {id,name,role,model,revision:config.revision};
+    })];
+    const moved=new Set(applied.map(d=>d.id));
+    const remaining=inventory.devices.filter(d=>!moved.has(d.id));
+    check(outstanding(session).every(old=>remaining.some(d=>d.id===old.id && d.model===old.model && d.type===old.type)),
+        'Outstanding gateway device missing or changed; reconcile inventory before advancing');
+    const next=initialize(config,{devices:remaining,groups:inventory.groups});
+    return {...next,network:session.network,applied,originalGroups:session.originalGroups ?? session.groups};
 }
