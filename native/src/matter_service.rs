@@ -212,6 +212,7 @@ impl<C: Crypto> Client<'_, C> {
             return Ok((on, u8::from(on), ColorProfile::BrightnessOnly));
         }
         let capabilities = match lamp.capabilities {
+            _ if lamp.config.external_color => Cap::empty(),
             Some(capabilities) => capabilities,
             None => {
                 let capabilities = self
@@ -353,24 +354,13 @@ impl<C: Crypto> Client<'_, C> {
                     .await
             }
             Command::Rgb(rgb) if lamp.capabilities.is_some_and(|cap| cap.contains(Cap::XY)) => {
-                let [r, g, b] = rgb.map(|value| {
-                    let c = f64::from(value) / 255.0;
-                    if c <= 0.04045 {
-                        c / 12.92
-                    } else {
-                        ((c + 0.055) / 1.055).powf(2.4)
-                    }
-                });
-                let x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
-                let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
-                let z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
-                let total = x + y + z;
+                let (x, y) = badlicht::rgb_xy(rgb);
                 exchange
                     .color_control()
                     .move_to_color(endpoint, |request| {
                         request
-                            .color_x((65536.0 * x / total).round() as u16)?
-                            .color_y((65536.0 * y / total).round() as u16)?
+                            .color_x(x)?
+                            .color_y(y)?
                             .transition_time(0)?
                             .options_mask(color)?
                             .options_override(color)?
@@ -383,24 +373,7 @@ impl<C: Crypto> Client<'_, C> {
                     .capabilities
                     .is_some_and(|cap| cap.contains(Cap::HUE_SATURATION)) =>
             {
-                let [r, g, b] = rgb.map(f64::from);
-                let high = r.max(g).max(b);
-                let span = high - r.min(g).min(b);
-                let (hue, saturation) = if span == 0.0 {
-                    (0, 0)
-                } else {
-                    let segment = if high == r {
-                        (g - b) / span
-                    } else if high == g {
-                        2.0 + (b - r) / span
-                    } else {
-                        4.0 + (r - g) / span
-                    };
-                    (
-                        (segment.rem_euclid(6.0) * 254.0 / 6.0).round() as u8,
-                        (span * 254.0 / high).round() as u8,
-                    )
-                };
+                let (hue, saturation) = badlicht::rgb_hs(rgb);
                 exchange
                     .color_control()
                     .move_to_hue_and_saturation(endpoint, |request| {
@@ -491,7 +464,9 @@ impl<C: Crypto> Client<'_, C> {
                 states.insert(lamp.config.id.clone(), on);
             }
         }
-        let adjustment = lamp.controller.observe_with_profile(on, level, profile);
+        let adjustment = lamp
+            .config
+            .observe_matter(&mut lamp.controller, on, level, profile);
         if !service.dry_run
             && let Some(command) = adjustment
         {

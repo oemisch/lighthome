@@ -7,6 +7,7 @@
 #include "sdkconfig.h"
 #include "esp_console.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "mbedtls/base64.h"
@@ -77,12 +78,28 @@ static esp_err_t event(esp_http_client_event_t *e){
     }
     return ESP_OK;
 }
+// Single-flight worker publishes numeric diagnostics only. Never log URLs,
+// certificates, response bodies or commissioning input.
+static struct { int error,tls,flags,status,bytes,ms,largest,stack; } diag;
+static int dcl_status(int argc,char **argv){
+    (void)argv;
+    if(argc!=1)return 1;
+    portENTER_CRITICAL(&clock_lock);
+    __typeof__(diag) copy=diag;
+    portEXIT_CRITICAL(&clock_lock);
+    printf("dcl_error=%d tls=%d flags=%d http=%d bytes=%d ms=%d largest=%d stack=%d\n",
+        copy.error,copy.tls,copy.flags,copy.status,copy.bytes,copy.ms,copy.largest,copy.stack);
+    return 0;
+}
 static int https_get(const char *url,const char *accept,uint8_t *out,size_t cap){
     uint64_t now;
     if(!out||!cap||cap>MAX_BODY||!lh_wifi_ready()||!lh_dcl_trusted_time(&now))return -1;
+    int64_t start=esp_timer_get_time();
+    __typeof__(diag) report={.error=ESP_ERR_NO_MEM,
+        .largest=heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)};
     response_t response={.out=out,.cap=cap,.deadline=esp_timer_get_time()+15LL*1000000};
     esp_http_client_config_t config={
-        .url=url,.method=HTTP_METHOD_GET,.timeout_ms=5000,.disable_auto_redirect=true,
+        .url=url,.method=HTTP_METHOD_GET,.timeout_ms=10000,.disable_auto_redirect=true,
         .max_authorization_retries=-1,.transport_type=HTTP_TRANSPORT_OVER_SSL,
         .crt_bundle_attach=esp_crt_bundle_attach,.event_handler=event,.user_data=&response,
     };
@@ -91,13 +108,19 @@ static int https_get(const char *url,const char *accept,uint8_t *out,size_t cap)
     if(client){
         if(esp_http_client_set_header(client,"Accept",accept)==ESP_OK&&
            esp_http_client_set_header(client,"Accept-Encoding","identity")==ESP_OK&&
-           esp_http_client_perform(client)==ESP_OK&&!response.failed&&
+           (report.error=esp_http_client_perform(client))==ESP_OK&&!response.failed&&
            esp_http_client_get_status_code(client)==200&&
            esp_http_client_is_complete_data_received(client)&&
            esp_timer_get_time()<=response.deadline&&lh_dcl_trusted_time(&now)&&response.len>0)
             result=(int)response.len;
+        report.status=esp_http_client_get_status_code(client);
+        esp_http_client_get_and_clear_last_tls_error(client,&report.tls,&report.flags);
         esp_http_client_cleanup(client);
     }
+    report.bytes=response.len;
+    report.ms=(esp_timer_get_time()-start)/1000;
+    report.stack=uxTaskGetStackHighWaterMark(NULL);
+    portENTER_CRITICAL(&clock_lock);diag=report;portEXIT_CRITICAL(&clock_lock);
     if(result<0)lh_wipe(out,cap);
     return result;
 }
@@ -111,9 +134,9 @@ int lh_dcl_get(const char *path,uint8_t *out,size_t cap){
 }
 // One outstanding heap-owned worker request. Cancellation cannot leave a
 // FreeRTOS task writing into a dropped Rust future or caller's stack.
-typedef struct {atomic_int state;bool crl;int result;char path[2048];uint8_t body[MAX_BODY];} lookup_t;
+typedef struct {atomic_int state;void *reserve;bool crl;int result;char path[2048];uint8_t body[MAX_BODY];} lookup_t;
 static atomic_bool lookup_busy;
-static void free_lookup(lookup_t *job){free(job);atomic_store(&lookup_busy,false);}
+static void free_lookup(lookup_t *job){free(job->reserve);free(job);atomic_store(&lookup_busy,false);}
 static void lookup_task(void *ptr){
     lookup_t *job=ptr;
     job->result=job->crl?https_get(job->path,"application/pkix-crl, application/octet-stream",job->body,sizeof(job->body)):
@@ -122,16 +145,24 @@ static void lookup_task(void *ptr){
     if(!atomic_compare_exchange_strong(&job->state,&running,1))free_lookup(job);
     vTaskDelete(NULL);
 }
-void *lh_dcl_begin(const char *path,bool crl){
+static void *begin_lookup(const char *path,bool crl,bool probe){
     if(!(crl?lh_crl_url_allowed(path):lh_dcl_allowed_path(path)))return NULL;
     bool available=false;
     if(!atomic_compare_exchange_strong(&lookup_busy,&available,true))return NULL;
+    portENTER_CRITICAL(&clock_lock);diag=(__typeof__(diag)){.error=-1};portEXIT_CRITICAL(&clock_lock);
     lookup_t *job=calloc(1,sizeof(*job));
     if(!job){atomic_store(&lookup_busy,false);return NULL;}
+    // Model the internal stack used by the real pairing worker and keep
+    // this contiguous block free from TLS allocations until cleanup.
+    if(probe){
+        job->reserve=heap_caps_malloc(48*1024,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+        if(!job->reserve){free_lookup(job);return NULL;}
+    }
     atomic_init(&job->state,0);job->crl=crl;strcpy(job->path,path);
     if(xTaskCreate(lookup_task,"matter-dcl",12288,job,4,NULL)!=pdPASS){free_lookup(job);return NULL;}
     return job;
 }
+void *lh_dcl_begin(const char *path,bool crl){return begin_lookup(path,crl,false);}
 int lh_dcl_poll(void *ptr,uint8_t *out,size_t cap){
     lookup_t *job=ptr;
     if(!job||!out)return -1;
@@ -180,8 +211,22 @@ int lh_dcl_pem_der(const char *pem,size_t len,uint8_t *out,size_t cap){
     mbedtls_x509_crt_free(&cert);free(text);
     return result;
 }
+// Exercise only the same allowlisted, public MainNet paths used in pairing.
+// No trust material is installed or cached. Release transfers cleanup to
+// the worker if the console returns before completion.
+static int dcl_probe(int argc,char **argv){
+    uint64_t now;
+    if(argc!=2||lh_matter_route_busy()||!lh_dcl_trusted_time(&now))return 1;
+    void *job=begin_lookup(argv[1],false,true);
+    if(!job)return 1;
+    lh_dcl_release(job);
+    puts("DCL probe queued");
+    return 0;
+}
 void lh_dcl_register_console(void){
     const esp_console_cmd_t cmds[]={
+        {.command="dcl-probe",.help="Probe a public MainNet PKI path without enrollment",.func=dcl_probe},
+        {.command="dcl-status",.help="Last trust lookup transport diagnostics",.func=dcl_status},
         {.command="commission-time-set",.help="Set physically verified current UTC epoch for pairing (20-minute trust window)",.func=clock_set},
         {.command="commission-time-status",.help="Show pairing clock validity",.func=clock_status},
     };

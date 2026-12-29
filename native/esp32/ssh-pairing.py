@@ -82,7 +82,7 @@ def parser_for_cli():
     plan.add_argument("revision", type=bounded_decimal(0, 2**64 - 1))
     plan.add_argument("node", type=bounded_decimal(1, MAX_NODE))
     plan.add_argument("endpoint", type=bounded_decimal(1, 65535))
-    plan.add_argument("profile", choices=("white", "level", "outlet"))
+    plan.add_argument("profile", choices=("white", "level", "outlet", "rgb"))
     plan.add_argument("name", type=match_arg(ROLE), help="topology role ID")
     plan.add_argument("inspection", type=match_arg(TOKEN), help="successful inspection operation ID")
     apply = commands.add_parser("apply", help="apply the reviewed digest at the expected revision")

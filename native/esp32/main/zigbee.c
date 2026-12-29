@@ -1,4 +1,7 @@
+#include "radio_log.h"
 #include "zigbee.h"
+#include "config.h"
+#include "wifi.h"
 // Bench-only coordinator. No automatic pairing, device writes or network reset.
 // Uses the ESP Zigbee SDK 1.x supported application and ZCL APIs.
 #include <stdbool.h>
@@ -12,7 +15,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_console.h"
+#include "esp_coexist.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_partition.h"
 #include "esp_zigbee_core.h"
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
@@ -27,6 +33,7 @@ static atomic_bool started;
 static atomic_bool ready;
 static atomic_bool sdk_running;
 static atomic_bool resume_only;
+static lh_join_window_t join_window;
 static bool formation_requested; // stack-task only while running
 // Public failure codes, no network identity. Once esp_zb_init has run there
 // is no supported deinit API: refuse reinitialization until a deliberate
@@ -34,13 +41,15 @@ static bool formation_requested; // stack-task only while running
 static atomic_uint startup_failure;
 enum {ZB_FAIL_ENDPOINT=1,ZB_FAIL_REGISTER,ZB_FAIL_CHANNEL,ZB_FAIL_START,
       ZB_FAIL_LOOP_EXIT,ZB_FAIL_INITIALIZATION,ZB_FAIL_FORMATION,ZB_FAIL_CLOSE,
-      ZB_FAIL_NO_SAVED_NETWORK,ZB_FAIL_SIGNAL,ZB_FAIL_LOCAL_LEAVE,ZB_FAIL_UNEXPECTED_FORMATION};
+      ZB_FAIL_NO_SAVED_NETWORK,ZB_FAIL_SIGNAL,ZB_FAIL_LOCAL_LEAVE,ZB_FAIL_UNEXPECTED_FORMATION,
+      ZB_FAIL_PARTITIONS,ZB_FAIL_COEX};
 
 static void unavailable(unsigned failure){
     atomic_store(&ready,false);
     formation_requested=false;
     lh_watch_network_ready(false);
     atomic_store(&startup_failure,failure);
+    lh_radio_record(LH_ZB_FAILURE,failure,atomic_load(&resume_only));
 }
 
 static void begin_bdb(uint8_t mode,unsigned failure){
@@ -59,6 +68,7 @@ static void finish_network(void)
         lh_watch_network_ready(true);
         atomic_store(&startup_failure,0);
         atomic_store(&ready,true);
+        lh_radio_record(LH_ZIGBEE_READY,esp_zb_get_current_channel(),0);
         ESP_LOGI(TAG, "Coordinator ready (joining closed)");
     } else {
         unavailable(ZB_FAIL_CLOSE);
@@ -80,6 +90,13 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
 
     switch (*id) {
     case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
+        // The build option only links the arbiter. The coordinator needs
+        // runtime arbitration before enabling continuous 802.15.4 reception.
+        if (esp_coex_wifi_i154_enable() != ESP_OK) {
+            unavailable(ZB_FAIL_COEX);
+            ESP_LOGE(TAG, "Wi-Fi and Zigbee coexistence initialization failed");
+            return;
+        }
         begin_bdb(ESP_ZB_BDB_MODE_INITIALIZATION,ZB_FAIL_INITIALIZATION);
         break;
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
@@ -112,6 +129,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
         break;
     case ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE: {
         const esp_zb_zdo_signal_device_annce_params_t *device = esp_zb_app_signal_get_params(id);
+        if (device) lh_join_observe(&join_window,esp_timer_get_time(),device->device_short_addr,device->ieee_addr);
         if (device) ESP_LOGI(TAG, "Bench node announced; short address 0x%04x", device->device_short_addr);
         break;
     }
@@ -153,6 +171,10 @@ static esp_err_t action(esp_zb_core_action_callback_id_t callback, const void *m
 static void zigbee_task(void *arg)
 {
     (void)arg;
+    // Reserve the coordinator slot immediately, defer radio activity only.
+    // The console, station recovery and Matter tasks continue independently.
+    for (unsigned elapsed=0;lh_zb_wait_station(atomic_load(&resume_only),lh_wifi_ready(),elapsed);elapsed+=250)
+        vTaskDelay(pdMS_TO_TICKS(250));
     esp_zb_cfg_t config = {
         .esp_zb_role = ESP_ZB_DEVICE_TYPE_COORDINATOR,
         .install_code_policy = false, // Standard Zigbee commissioning for consumer lamps.
@@ -185,6 +207,14 @@ static esp_err_t zigbee_start(bool resume)
     if (atomic_exchange(&started, true)) return ESP_ERR_INVALID_STATE;
     atomic_store(&resume_only,resume);
     atomic_store(&startup_failure,0);
+    // The pinned SDK asserts if either DATA_FAT lookup fails.
+    if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "zb_storage") ||
+        !esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "zb_fct")) {
+        atomic_store(&startup_failure,ZB_FAIL_PARTITIONS);
+        atomic_store(&started,false);
+        ESP_LOGE(TAG,"Zigbee requires data/fat partitions zb_storage and zb_fct");
+        return ESP_ERR_NOT_FOUND;
+    }
     esp_zb_platform_config_t platform = {
         .radio_config = {.radio_mode = ZB_RADIO_MODE_NATIVE},
         .host_config = {.host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE},
@@ -202,7 +232,12 @@ static esp_err_t zigbee_start(bool resume)
 }
 
 esp_err_t lh_zigbee_start(void) {return zigbee_start(false);}
-esp_err_t lh_zigbee_resume(void) {return zigbee_start(true);}
+esp_err_t lh_zigbee_resume(void) {
+    esp_err_t result=zigbee_start(true);
+    lh_radio_record(LH_ZB_RESUME,result,atomic_load(&startup_failure));
+    return result;
+}
+bool lh_zigbee_started(void) {return atomic_load(&started);}
 
 static int start_command(int argc, char **argv)
 {
@@ -215,9 +250,14 @@ static int start_command(int argc, char **argv)
 
 static int status_command(int argc,char **argv){
     (void)argv;if(argc!=1)return 1;
-    printf("zigbee_started=%d stack_running=%d network_ready=%d resume_only=%d startup_failure=%u\n",
+    unsigned channel=0;
+    if (atomic_load(&ready) && esp_zb_lock_acquire(0)) {
+        channel=esp_zb_get_current_channel();
+        esp_zb_lock_release();
+    }
+    printf("zigbee_started=%d stack_running=%d network_ready=%d resume_only=%d startup_failure=%u channel=%u\n",
         atomic_load(&started),atomic_load(&sdk_running),atomic_load(&ready),
-        atomic_load(&resume_only),atomic_load(&startup_failure));
+        atomic_load(&resume_only),atomic_load(&startup_failure),channel);
     return 0;
 }
 
@@ -242,10 +282,19 @@ static int join_command(int argc, char **argv)
 {
     (void)argv;
     if (argc != 1 || !lock_ready()) return 1;
+    join_window=(lh_join_window_t){0};
     esp_err_t err = esp_zb_bdb_open_network(60);
+    if(err==ESP_OK)join_window.until_us=esp_timer_get_time()+60000000LL;
     esp_zb_lock_release();
     printf("60-second lab join window: %s\n", esp_err_to_name(err));
     return err != ESP_OK;
+}
+
+bool lh_zigbee_confirm_closed(void) {
+    if (!lock_ready()) return false;
+    bool ok=!esp_zb_bdb_is_factory_new() && esp_zb_bdb_close_network()==ESP_OK;
+    esp_zb_lock_release();
+    return ok;
 }
 
 static int close_command(int argc, char **argv)
@@ -253,6 +302,7 @@ static int close_command(int argc, char **argv)
     (void)argv;
     if (argc != 1 || !lock_ready()) return 1;
     esp_err_t err = esp_zb_bdb_close_network();
+    if(err==ESP_OK)join_window.until_us=0;
     esp_zb_lock_release();
     printf("close join window: %s\n", esp_err_to_name(err));
     return err != ESP_OK;
@@ -325,15 +375,26 @@ static int network_identity_command(int argc,char **argv){
     return !ok;
 }
 
-// One in-flight descriptor query. The SDK owns the callback lifetime; no
-// reusable heap context or secret material. If the callback never arrives,
-// the stopped inventory command remains busy until board restart.
-static struct {bool pending;uint16_t address;uint8_t endpoint;uint8_t ieee[8];} inspect;
+static int join_result_command(int argc,char **argv){
+    (void)argv;
+    if(argc!=1 || !lock_ready())return 1;
+    uint8_t ieee[8];char text[17];
+    if(join_window.ambiguous)puts("join_result=ambiguous");
+    else if(!join_window.address)puts("join_result=empty");
+    else if(!inventory_identity(join_window.address,ieee,text) || memcmp(ieee,join_window.ieee,8))
+        puts("join_result=unresolved");
+    else printf("join_result=one short=0x%04x ieee=%s\n",join_window.address,text);
+    esp_zb_lock_release();
+    return 0;
+}
+
+// Queries and callbacks run under the SDK lock. The context is an opaque
+// sequence number, never a pointer to a temporary buffer.
+static struct {lh_inventory_query_t query;uint16_t address;uint8_t endpoint;uint8_t ieee[8];} inspect;
+static bool inspecting(void){return lh_inventory_busy(&inspect.query,esp_timer_get_time());}
 static void inspect_callback(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_1_t *desc,void *context)
 {
-    (void)context;
-    if(!inspect.pending)return;
-    inspect.pending=false;
+    if(!lh_inventory_finish(&inspect.query,esp_timer_get_time(),(uintptr_t)context))return;
     uint8_t ieee[8];char text[17];
     if(status!=ESP_ZB_ZDP_STATUS_SUCCESS || !desc ||
        desc->endpoint!=inspect.endpoint ||
@@ -358,9 +419,7 @@ static void inspect_callback(esp_zb_zdp_status_t status,esp_zb_af_simple_desc_1_
 }
 static void endpoints_callback(esp_zb_zdp_status_t status,uint8_t count,uint8_t *list,void *context)
 {
-    (void)context;
-    if(!inspect.pending)return;
-    inspect.pending=false;
+    if(!lh_inventory_finish(&inspect.query,esp_timer_get_time(),(uintptr_t)context))return;
     uint8_t ieee[8];char text[17];
     if(status!=ESP_ZB_ZDP_STATUS_SUCCESS || !count || !list ||
        !inventory_identity(inspect.address,ieee,text) ||
@@ -377,16 +436,17 @@ static int endpoints_command(int argc,char **argv)
     unsigned long address;
     if(argc!=2 || !number(argv[1],1,0xfff7,&address) ||
         lh_matter_route_busy() || !lock_ready())return 1;
-    if(inspect.pending || lh_watch_active()) {
+    if(inspecting() || lh_watch_active()) {
         esp_zb_lock_release();puts("Stop watches or wait for existing inventory request");return 1;
     }
     char text[17];
     if(!inventory_identity((uint16_t)address,inspect.ieee,text)) {
         esp_zb_lock_release();puts("Unknown Zigbee identity");return 1;
     }
-    inspect.address=(uint16_t)address;inspect.endpoint=0;inspect.pending=true;
+    inspect.address=(uint16_t)address;inspect.endpoint=0;uintptr_t token=lh_inventory_begin(&inspect.query,esp_timer_get_time());
+    if(!token){esp_zb_lock_release();return 1;}
     esp_zb_zdo_active_ep_req_param_t req={.addr_of_interest=inspect.address};
-    esp_zb_zdo_active_ep_req(&req,endpoints_callback,NULL);
+    esp_zb_zdo_active_ep_req(&req,endpoints_callback,(void *)token);
     esp_zb_lock_release();
     puts("Read-only Zigbee active endpoint list requested");
     return 0;
@@ -396,7 +456,7 @@ static int inspect_command(int argc,char **argv)
     unsigned long address,endpoint;
     if(argc!=3 || !number(argv[1],1,0xfff7,&address) || !number(argv[2],1,240,&endpoint) ||
         lh_matter_route_busy() || !lock_ready())return 1;
-    if(inspect.pending || lh_watch_active()) {
+    if(inspecting() || lh_watch_active()) {
         esp_zb_lock_release();
         puts("Stop watches or wait for existing inventory request");
         return 1;
@@ -405,9 +465,10 @@ static int inspect_command(int argc,char **argv)
     if(!inventory_identity((uint16_t)address,inspect.ieee,text)) {
         esp_zb_lock_release();puts("Unknown Zigbee identity");return 1;
     }
-    inspect.address=(uint16_t)address;inspect.endpoint=(uint8_t)endpoint;inspect.pending=true;
+    inspect.address=(uint16_t)address;inspect.endpoint=(uint8_t)endpoint;uintptr_t token=lh_inventory_begin(&inspect.query,esp_timer_get_time());
+    if(!token){esp_zb_lock_release();return 1;}
     esp_zb_zdo_simple_desc_req_param_t req={.addr_of_interest=inspect.address,.endpoint=inspect.endpoint};
-    esp_zb_zdo_simple_desc_req(&req,inspect_callback,NULL);
+    esp_zb_zdo_simple_desc_req(&req,inspect_callback,(void *)token);
     esp_zb_lock_release();
     puts("Read-only Zigbee endpoint descriptor requested");
     return 0;
@@ -418,10 +479,10 @@ static int inspect_command(int argc,char **argv)
 static int probe_command(int argc,char **argv){
     unsigned long address,endpoint;
     if(argc!=4||!number(argv[1],1,0xfff7,&address)||!number(argv[2],1,240,&endpoint)||lh_matter_route_busy())return 1;
-    uint8_t profile=!strcmp(argv[3],"white")?1:!strcmp(argv[3],"level")?2:!strcmp(argv[3],"outlet")?3:0;
+    uint8_t profile=!strcmp(argv[3],"white")?1:!strcmp(argv[3],"level")?2:!strcmp(argv[3],"outlet")?3:!strcmp(argv[3],"rgb")?4:0;
     if(!profile||!lock_ready())return 1;
     uint8_t ieee[8];char text[17],coordinator[17],pan[17];
-    bool begun=!inspect.pending&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
+    bool begun=!inspecting()&&!lh_watch_active()&&network_identity(coordinator,pan)&&inventory_identity((uint16_t)address,ieee,text)&&
         lh_watch_probe_begin(ieee,(uint8_t)endpoint,profile);
     esp_zb_lock_release();
     if(!begun){puts("Stop watches or wait for existing inventory request; probe refused");return 1;}
@@ -452,6 +513,32 @@ static int probe_command(int argc,char **argv){
     }
     puts(ended?"Zigbee probe incomplete; no capability verified":"Zigbee probe cleanup unavailable; lane remains read-only. Stop watches before retrying.");
     return 1;
+}
+
+// Re-probe the actual device before proposing an additive configuration.
+// Never accept an IEEE address supplied by the console as proof of identity.
+static int stage_command(int argc,char **argv){
+    unsigned long address,endpoint;
+    if(argc!=6 || !*argv[1] || !number(argv[3],1,0xfff7,&address) ||
+       !number(argv[4],1,240,&endpoint) || lh_matter_route_busy())return 1;
+    for(const char *p=argv[1];*p;p++)if(*p<'0'||*p>'9')return 1;
+    errno=0;uint64_t revision=strtoull(argv[1],NULL,10);
+    if(errno || revision==UINT64_MAX || !lock_ready())return 1;
+    uint8_t ieee[8];char text[17];
+    bool ok=!join_window.ambiguous && join_window.address==address &&
+        join_window.until_us<=esp_timer_get_time() &&
+        inventory_identity((uint16_t)address,ieee,text) && !memcmp(ieee,join_window.ieee,8);
+    esp_zb_lock_release();
+    if(!ok){puts("No unambiguous closed admission window");return 1;}
+    char *args[]={"zigbee-probe",argv[3],argv[4],argv[5]};
+    if(probe_command(4,args))return 1;
+    if(!lock_ready())return 1;
+    uint8_t current[8];char actual[17];
+    ok=inventory_identity((uint16_t)address,current,actual) && !memcmp(current,ieee,8);
+    esp_zb_lock_release();
+    if(!ok)return 1;
+    uint8_t profile=!strcmp(argv[5],"white")?1:!strcmp(argv[5],"level")?2:!strcmp(argv[5],"outlet")?3:4;
+    return !lh_config_stage_zigbee(revision,text,(uint8_t)endpoint,profile,argv[2]);
 }
 
 static int power_command(int argc, char **argv)
@@ -545,14 +632,16 @@ void lh_zigbee_register_console(void)
         {.command = "zigbee-start", .help = "Start isolated bench coordinator", .func = start_command},
         {.command = "zigbee-status", .help = "Inspect coordinator startup and network readiness (no secrets)", .func = status_command},
         {.command = "zigbee-join", .help = "Allow test device joins for 60 seconds", .func = join_command},
+        {.command = "zigbee-join-result", .help = "Check announcements in last explicit admission window", .func = join_result_command},
         {.command = "zigbee-close", .help = "Close joining now", .func = close_command},
         {.command = "zigbee-find", .help = "Find OnOff server at a just-announced short address", .hint = "0x1234", .func = find_command},
         {.command = "zigbee-identify", .help = "Resolve a bench short address to stable IEEE identity", .hint = "0x1234", .func = identify_command},
         {.command = "zigbee-network-identity", .help = "Read public coordinator and network tokens for isolated migration", .func = network_identity_command},
         {.command = "zigbee-endpoints", .help = "List active endpoints at a known bench address (stopped routing)", .hint = "0x1234", .func = endpoints_command},
         {.command = "zigbee-inspect", .help = "Read endpoint cluster descriptor (stopped routing)", .hint = "0x1234 1", .func = inspect_command},
+        {.command = "zigbee-plan", .help = "Recheck and stage one lamp: REVISION ROLE SHORT ENDPOINT PROFILE", .func = stage_command},
         {.command = "zigbee-probe", .help = "Verify actual read-only profile attributes (stopped routing/watches)", .hint = "0x1234 1 white", .func = probe_command},
-        {.command = "zigbee-watch", .help = "Select lamp for wheel position 1-3 (white/level/outlet)", .hint = "0x1234 1 white [position]", .func = watch_command},
+        {.command = "zigbee-watch", .help = "Select lamp for wheel position 1-3 (white/rgb/level/outlet)", .hint = "0x1234 1 white [position]", .func = watch_command},
         {.command = "zigbee-unwatch", .help = "Disable bench automation", .func = unwatch_command},
         {.command = "zigbee-watch-status", .help = "Inspect current observation/command state", .func = watch_status_command},
         {.command = "zigbee-wheel", .help = "Synthetic single wheel event (up/down/power)", .hint = "up", .func = wheel_command},
@@ -562,12 +651,21 @@ void lh_zigbee_register_console(void)
         ESP_ERROR_CHECK(esp_console_cmd_register(&commands[i]));
 }
 
-// The watch state is serialized by the vendor stack lock. These functions
-// never perform network I/O; commands are emitted by the Zigbee scheduler.
-static bool route_lock(void) {
-    if (!atomic_load(&ready) || !esp_zb_lock_acquire(pdMS_TO_TICKS(50))) return false;
-    if (!atomic_load(&ready)) { esp_zb_lock_release(); return false; }
-    return true;
+// The watch state and Zigbee SDK calls are serialized by the vendor lock.
+typedef enum { ROUTE_UNAVAILABLE, ROUTE_LOCKED, ROUTE_BUSY } route_lock_result_t;
+static route_lock_result_t route_lock_result(void)
+{
+    if (!atomic_load(&ready)) return ROUTE_UNAVAILABLE;
+    if (!esp_zb_lock_acquire(pdMS_TO_TICKS(50))) return ROUTE_BUSY;
+    if (!atomic_load(&ready)) {
+        esp_zb_lock_release();
+        return ROUTE_UNAVAILABLE;
+    }
+    return ROUTE_LOCKED;
+}
+static bool route_lock(void)
+{
+    return route_lock_result()==ROUTE_LOCKED;
 }
 bool lh_zigbee_route_begin(uint8_t mask)
 {
@@ -620,6 +718,218 @@ bool lh_zigbee_managed_send(unsigned slot,uint64_t stamp,lh_command_t cmd){
     bool ok=lh_watch_managed_send(slot,stamp,cmd);
     esp_zb_lock_release();return ok;
 }
+
+// Keep the snapshot lock until the caller consumes it, so another writer
+// cannot intervene between choosing and queuing an explicit toggle target.
+static uint8_t bridge_lock_snapshot(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                    lh_managed_reading_t *reading)
+{
+    if (!ieee) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    route_lock_result_t locked=route_lock_result();
+    if (locked==ROUTE_BUSY) return LH_ZIGBEE_BRIDGE_RETRY;
+    if (locked!=ROUTE_LOCKED) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    uint8_t result=LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    if (lh_watch_managed_bridge_snapshot(slot,ieee,endpoint,reading)) {
+        if (reading->valid && !reading->busy) return LH_ZIGBEE_BRIDGE_OK;
+        result=LH_ZIGBEE_BRIDGE_RETRY;
+    }
+    esp_zb_lock_release();
+    return result;
+}
+
+uint8_t lh_zigbee_bridge_observe(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,bool rgb,uint16_t out[8])
+{
+    if (!out || !ieee || !atomic_load(&ready)) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    if (!esp_zb_lock_acquire(0)) return LH_ZIGBEE_BRIDGE_RETRY;
+    uint8_t status=LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t r;
+    lh_rgb_reading_t color={0};
+    if (atomic_load(&ready) && lh_watch_managed_bridge_snapshot(slot,ieee,endpoint,&r)) {
+        if (r.busy && r.valid) status=LH_ZIGBEE_BRIDGE_RETRY;
+        else if (r.valid && (!rgb || lh_watch_managed_rgb_snapshot(slot,ieee,endpoint,&color))) {
+            out[0]=r.on; out[1]=r.level; out[2]=color.mode;
+            out[3]=color.x; out[4]=color.y; out[5]=r.mired; out[6]=r.min; out[7]=r.max;
+            status=LH_ZIGBEE_BRIDGE_OK;
+        }
+    }
+    esp_zb_lock_release();
+    return status;
+}
+
+uint8_t lh_zigbee_bridge_power_read(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,uint8_t *on)
+{
+    if (!on) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result==LH_ZIGBEE_BRIDGE_OK) {
+        *on=reading.on;
+        esp_zb_lock_release();
+    }
+    return result;
+}
+
+uint8_t lh_zigbee_bridge_power_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                     uint8_t operation,uint64_t *ticket,uint8_t *requested_on)
+{
+    if (!ticket || !requested_on || operation>LH_ZIGBEE_BRIDGE_TOGGLE) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    bool on=operation==LH_ZIGBEE_BRIDGE_TOGGLE ? !reading.on : operation==LH_ZIGBEE_BRIDGE_SET_ON;
+    uint64_t queued=lh_watch_managed_power_begin(slot,ieee,endpoint,reading.stamp,on);
+    if (queued) {
+        *ticket=queued;
+        *requested_on=on;
+    }
+    esp_zb_lock_release();
+    return queued ? LH_ZIGBEE_BRIDGE_OK : LH_ZIGBEE_BRIDGE_WRITE_REJECTED;
+}
+
+uint8_t lh_zigbee_bridge_level_read(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,uint8_t *level)
+{
+    if (!level) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    if (!lh_watch_managed_dimmable(slot) || reading.level<1 || reading.level>254)
+        result=LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    else *level=reading.level;
+    esp_zb_lock_release();
+    return result;
+}
+
+uint8_t lh_zigbee_bridge_level_begin(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,
+                                     uint8_t level,uint16_t transition_ds,uint8_t with_on_off,uint64_t *ticket)
+{
+    if (!ticket || level<1 || level>254 || transition_ds>10 || with_on_off>1) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    if (!lh_watch_managed_dimmable(slot)) {
+        esp_zb_lock_release();
+        return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    }
+    // Decide and queue against the same fresh, idle observation under the SDK lock.
+    if (!with_on_off && !reading.on) {
+        esp_zb_lock_release();
+        return LH_ZIGBEE_BRIDGE_IGNORED_OFF;
+    }
+    uint64_t queued=lh_watch_managed_level_begin(slot,ieee,endpoint,reading.stamp,level,transition_ds,with_on_off);
+    if (queued) *ticket=queued;
+    esp_zb_lock_release();
+    return queued ? LH_ZIGBEE_BRIDGE_OK : LH_ZIGBEE_BRIDGE_WRITE_REJECTED;
+}
+
+uint8_t lh_zigbee_bridge_white_read(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,
+                                    uint16_t *mired,uint16_t *minimum,uint16_t *maximum,uint8_t *on)
+{
+    if (!mired || !minimum || !maximum || !on) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    // The white observation already validated all three attributes together.
+    if (!lh_watch_managed_white(slot)) result=LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    else {
+        *mired=reading.mired;
+        *minimum=reading.min;
+        *maximum=reading.max;
+        *on=reading.on;
+    }
+    esp_zb_lock_release();
+    return result;
+}
+
+uint8_t lh_zigbee_bridge_white_begin(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,
+                                     uint16_t mired,uint16_t transition_ds,uint64_t *ticket)
+{
+    if (!ticket) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    if (!lh_watch_managed_white(slot)) {
+        esp_zb_lock_release();
+        return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    }
+    uint64_t queued=lh_watch_managed_white_begin(slot,ieee,endpoint,reading.stamp,mired,transition_ds);
+    if (queued) *ticket=queued;
+    esp_zb_lock_release();
+    return queued ? LH_ZIGBEE_BRIDGE_OK : LH_ZIGBEE_BRIDGE_WRITE_REJECTED;
+}
+
+uint8_t lh_zigbee_bridge_rgb_read(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,
+                                  uint16_t *x,uint16_t *y,uint16_t *mired,uint16_t *minimum,
+                                  uint16_t *maximum,uint8_t *mode,uint8_t *on)
+{
+    if (!x || !y || !mired || !minimum || !maximum || !mode || !on) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    lh_rgb_reading_t rgb;
+    if (!lh_watch_managed_rgb_snapshot(slot,ieee,endpoint,&rgb)) result=LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    else {
+        *x=rgb.x;
+        *y=rgb.y;
+        *mired=rgb.reading.mired;
+        *minimum=rgb.reading.min;
+        *maximum=rgb.reading.max;
+        *mode=rgb.mode;
+        *on=rgb.reading.on;
+    }
+    esp_zb_lock_release();
+    return result;
+}
+
+uint8_t lh_zigbee_bridge_rgb_begin(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,
+                                   uint8_t mode,uint16_t first,uint16_t second,
+                                   uint16_t transition_ds,uint64_t *ticket)
+{
+    if (!ticket) return LH_ZIGBEE_BRIDGE_UNAVAILABLE;
+    lh_managed_reading_t reading;
+    uint8_t result=bridge_lock_snapshot(slot,ieee,endpoint,&reading);
+    if (result!=LH_ZIGBEE_BRIDGE_OK) return result;
+    uint64_t queued=lh_watch_managed_rgb_begin(slot,ieee,endpoint,reading.stamp,mode,first,second,transition_ds);
+    if (queued) *ticket=queued;
+    esp_zb_lock_release();
+    return queued ? LH_ZIGBEE_BRIDGE_OK : LH_ZIGBEE_BRIDGE_WRITE_REJECTED;
+}
+
+static uint8_t bridge_ticket_status(unsigned slot,const uint8_t *ieee,uint8_t endpoint,
+                                    uint64_t ticket,uint8_t (*lookup)(unsigned,uint64_t))
+{
+    if (!ieee || !ticket) return LH_ZIGBEE_BRIDGE_TICKET_UNKNOWN;
+    route_lock_result_t locked=route_lock_result();
+    if (locked==ROUTE_BUSY) return LH_ZIGBEE_BRIDGE_TICKET_LOCK_BUSY;
+    if (locked!=ROUTE_LOCKED) return LH_ZIGBEE_BRIDGE_TICKET_UNKNOWN;
+    uint8_t status=LH_ZIGBEE_BRIDGE_TICKET_UNKNOWN;
+    if (lh_watch_managed_matches(slot,ieee,endpoint)) {
+        switch (lookup(slot,ticket)) {
+        case LH_WRITE_PENDING: status=LH_ZIGBEE_BRIDGE_TICKET_PENDING; break;
+        case LH_WRITE_CONFIRMED: status=LH_ZIGBEE_BRIDGE_TICKET_CONFIRMED; break;
+        case LH_WRITE_FAILED: status=LH_ZIGBEE_BRIDGE_TICKET_FAILED; break;
+        }
+    }
+    esp_zb_lock_release();
+    return status;
+}
+
+uint8_t lh_zigbee_bridge_power_status(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,uint64_t ticket)
+{
+    return bridge_ticket_status(slot,ieee,endpoint,ticket,lh_watch_managed_power_status);
+}
+uint8_t lh_zigbee_bridge_level_status(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,uint64_t ticket)
+{
+    return bridge_ticket_status(slot,ieee,endpoint,ticket,lh_watch_managed_level_status);
+}
+uint8_t lh_zigbee_bridge_white_status(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,uint64_t ticket)
+{
+    return bridge_ticket_status(slot,ieee,endpoint,ticket,lh_watch_managed_white_status);
+}
+
+uint8_t lh_zigbee_bridge_rgb_status(uint32_t slot,const uint8_t *ieee,uint8_t endpoint,uint64_t ticket)
+{
+    return bridge_ticket_status(slot,ieee,endpoint,ticket,lh_watch_managed_rgb_status);
+}
+
 void lh_zigbee_managed_stop(void){
     if(atomic_load(&sdk_running)&&esp_zb_lock_acquire(portMAX_DELAY)){
         lh_watch_managed_stop();

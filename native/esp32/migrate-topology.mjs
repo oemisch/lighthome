@@ -8,7 +8,7 @@ import { verifyMigrationInventory } from "./migration-inventory.mjs";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const fields = (value, allowed) => object(value) && Object.keys(value).every(key => allowed.includes(key));
 const require = (condition, message) => { if (!condition) throw new Error(message); };
-const nodeId = value => {
+export const nodeId = value => {
     require(typeof value === "string" && /^[0-9]{1,20}$/.test(value), "Expected decimal Matter node string");
     const id = BigInt(value);
     require(id > 0n && id <= 0xffffffefffffffffn, "Invalid operational Matter node");
@@ -23,6 +23,29 @@ function assignments(items, roles, allowed) {
     }
     return result;
 }
+function defaultBridgeEndpoint({peer, endpoint}) {
+    // Must match the firmware projection: FNV-1a over the canonical
+    // most-significant-byte-first IEEE bytes and one Zigbee endpoint byte.
+    const bytes = Buffer.from(peer.ieee, "hex");
+    let hash = 0x811c9dc5;
+    for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
+    hash = Math.imul(hash ^ endpoint, 0x01000193);
+    return 2 + (hash >>> 0) % 65533;
+}
+
+function validateBridgeEndpoints(lamps) {
+    if (!lamps.some(lamp => lamp.bridgeEndpoint !== undefined)) return;
+    const endpoints = new Map();
+    for (const lamp of lamps) {
+        if (lamp.peer.type !== "zigbee") continue;
+        const explicit = lamp.bridgeEndpoint !== undefined;
+        const endpoint = lamp.bridgeEndpoint ?? defaultBridgeEndpoint(lamp);
+        const prior = endpoints.get(endpoint);
+        require(prior === undefined || (!explicit && !prior), "Duplicate bridge endpoint");
+        endpoints.set(endpoint, explicit);
+    }
+}
+
 export function migrateTopology(source, mapping, evidence) {
     // An agent config snapshot contains raw and effective; recompute effective
     // locally rather than trusting a possibly inconsistent derived section.
@@ -30,18 +53,25 @@ export function migrateTopology(source, mapping, evidence) {
     const { lamps, wheels, colorProfile } = parseConfiguration(raw);
     require(lamps.size <= 16 && wheels.size <= 8, "Topology exceeds ESP32 capacity");
     require(fields(mapping, ["lamps", "wheels"]), "Expected lamps and wheels mappings");
-    const lampMap = assignments(mapping.lamps, lamps, ["id", "peer", "endpoint", "profile"]);
+    const lampMap = assignments(mapping.lamps, lamps, ["id", "peer", "endpoint", "profile", "bridgeEndpoint"]);
     const wheelMap = assignments(mapping.wheels, wheels, ["id", "node"]);
     const endpoints = new Set(), lampNodes = new Set(), wheelNodes = new Set();
     const out = {lamps: [], wheels: [], colorProfile};
     for (const [id, lamp] of lamps) {
-        const {peer, endpoint, profile} = lampMap.get(id);
+        const {peer, endpoint, profile, bridgeEndpoint} = lampMap.get(id);
         require(object(peer), "Expected explicit physical peer");
         let address;
         if (peer.type === "zigbee") {
             require(fields(peer, ["type", "ieee"]) && typeof peer.ieee === "string" &&
                 /^[0-9a-f]{16}$/i.test(peer.ieee) && !/^(0{16}|f{16})$/i.test(peer.ieee), "Invalid Zigbee IEEE address");
             address = {type: "zigbee", ieee: peer.ieee.toLowerCase()};
+        } else if (peer.type === "tradfri") {
+            require(fields(peer, ["type", "id"]) && Number.isInteger(peer.id) &&
+                peer.id > 0 && peer.id <= 0xffffffff && peer.id === lamp.gatewayId && endpoint === 1,
+                "Expected the original TRADFRI gateway ID and endpoint 1");
+            // The inventory document covers Matter and direct Zigbee only.
+            require(evidence === undefined, "Gateway peers require separate live gateway verification");
+            address = {type: "tradfri", id: peer.id};
         } else {
             require(peer.type === "matter" && fields(peer, ["type", "node"]), "Invalid Matter peer");
             address = {type: "matter", node: nodeId(peer.node)};
@@ -49,13 +79,20 @@ export function migrateTopology(source, mapping, evidence) {
         }
         require(Number.isInteger(endpoint) && endpoint >= 1 && endpoint <= (address.type === "zigbee" ? 240 : 65534),
             "Invalid physical endpoint");
-        require(["white", "level", "outlet"].includes(profile) &&
+        if (bridgeEndpoint !== undefined) {
+            require(address.type === "zigbee", "bridgeEndpoint requires a Zigbee lamp");
+            require(Number.isInteger(bridgeEndpoint) && bridgeEndpoint >= 2 && bridgeEndpoint <= 65534,
+                "Invalid bridgeEndpoint");
+        }
+        require(["white", "rgb", "level", "outlet"].includes(profile) &&
             (profile === "outlet") === (lamp.onOffOnly === true), "Profile must preserve source switching/dimming semantics");
-        const key = `${address.type}:${address.node ?? address.ieee}:${endpoint}`;
+        const key = `${address.type}:${address.node ?? address.ieee ?? address.id}:${endpoint}`;
         require(!endpoints.has(key), "Duplicate physical lamp endpoint");
         endpoints.add(key);
-        out.lamps.push({id, peer: address, endpoint, profile, enabled: lamp.enabled !== false});
+        out.lamps.push({id, peer: address, endpoint, profile, enabled: lamp.enabled !== false,
+            ...(bridgeEndpoint === undefined ? {} : {bridgeEndpoint})});
     }
+    validateBridgeEndpoints(out.lamps);
     for (const [id, wheel] of wheels) {
         const node = nodeId(wheelMap.get(id).node);
         require(!lampNodes.has(node) && !wheelNodes.has(node), "Wheel node collides with existing role");

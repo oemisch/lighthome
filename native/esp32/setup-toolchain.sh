@@ -18,12 +18,13 @@ fi
 "$CARGO_HOME/bin/rustup" target add riscv32imac-unknown-none-elf
 
 idf="$tools/esp-idf"
+idf_version=v5.5.6
 if [[ ! -d "$idf/.git" ]]; then
-    git clone --branch v5.5.1 --depth 1 --recurse-submodules --shallow-submodules \
+    git clone --branch "$idf_version" --depth 1 --recurse-submodules --shallow-submodules \
         https://github.com/espressif/esp-idf.git "$idf"
 fi
-if [[ "$(git -C "$idf" describe --tags --exact-match 2>/dev/null || true)" != v5.5.1 ]]; then
-    echo "Unexpected ESP-IDF checkout; refusing to alter it: $idf" >&2
+if [[ "$(git -C "$idf" describe --tags --exact-match 2>/dev/null || true)" != "$idf_version" ]]; then
+    echo "Expected ESP-IDF $idf_version; leaving the existing checkout at $idf intact." >&2
     exit 1
 fi
 git -C "$idf" submodule update --init --recursive

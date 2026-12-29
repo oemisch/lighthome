@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#define lh_config_passive_valid mock_config_passive_valid
 #define lh_config_boot_valid mock_config_boot_valid
 #define lh_config_owned_peers_valid mock_config_owned_peers_valid
 #include "../main/vault.c"
@@ -11,9 +12,34 @@ static bool fail_commit=false,wrong_wifi=false;
 static uint64_t revision=7,topology_node=10;
 static int64_t clock_us=100;
 static unsigned boot_wifi,boot_matter,boot_zigbee,nonce_counter;
+static unsigned boot_lab_wifi;
 static unsigned fail_wifi_starts,fail_matter_starts,fail_zigbee_starts,boot_delay_ms;
 static uint8_t device_key_variant;
 static envelope_t persisted, pending;
+static uint8_t bridge[BRIDGE_MAX+32],bridge_pending[BRIDGE_MAX+32];
+static size_t bridge_size,bridge_pending_size;
+static uint8_t probe[BRIDGE_MAX+32],probe_pending[BRIDGE_MAX+32];
+static size_t probe_size,probe_pending_size;
+static gateway_envelope_t gateway,gateway_pending;
+static size_t gateway_size,gateway_pending_size;
+static bool cancel_gateway;
+static envelope_t successor,successor_pending;
+static size_t successor_size,successor_pending_size;
+static uint8_t admin[64],admin_pending[64];
+static size_t admin_size,admin_pending_size;
+static bool valid_admin;
+bool lh_hidden_input(const char *prompt,char *out,size_t cap){
+    if(!strcmp(prompt,"Admin PSK")){
+        assert(cap==65);
+        for(unsigned i=0;i<32;i++)snprintf(out+i*2,3,"%02x",valid_admin?i:0);
+        return true;
+    }
+    if(!strcmp(prompt,"Gateway identity")){assert(cap==129);strcpy(out,"synthetic_id");return true;}
+    assert(!strcmp(prompt,"Gateway PSK")&&cap==65);
+    if(cancel_gateway)return false;
+    strcpy(out,"synthetic_generated_key");
+    return true;
+}
 static bool present, pending_present;
 static size_t persisted_size,pending_size;
 static uint8_t topology_byte='x';
@@ -53,6 +79,12 @@ bool lh_matter_pair_mobile(const lh_matter_request_t *r,const uint8_t issuer[32]
     assert(r->scope==1);
     return lh_matter_pair(r,issuer,request->node,request->mode);
 }
+bool lh_matter_maintenance_begin(void){
+    if(radio_busy)return false;
+    radio_busy=true;
+    return true;
+}
+void lh_matter_maintenance_end(void){assert(radio_busy);radio_busy=false;}
 bool lh_matter_route_busy(void){return radio_busy;}
 bool lh_wifi_capture(lh_wifi_credentials_t *c){
     assert(wifi);strcpy(c->ssid,wrong_wifi?"OTHER_SYNTHETIC_WIFI":ssid);strcpy(c->password,password);c->band=1;return true;
@@ -72,13 +104,19 @@ bool lh_matter_owned_fabric(lh_matter_request_t *r,uint8_t issuer[32],bool creat
 bool lh_wifi_start_saved(const lh_wifi_credentials_t *c){
     assert(!strcmp(c->ssid,ssid)&&!strcmp(c->password,password));boot_wifi++;if(fail_wifi_starts){fail_wifi_starts--;return false;}return true;
 }
+void lh_wifi_lab_autostart(void){boot_lab_wifi++;}
 bool lh_matter_start_saved(const lh_matter_request_t *r){
+    if(r->target_position==3)assert(r->peer_node==30&&r->target_profile==1&&r->local_node==10);
     assert(r->action==9&&r->target_node==revision&&((r->local_node==10&&r->key[0]==0x71)||(r->local_node==20&&r->key[0]==0x33)));boot_matter++;if(fail_matter_starts){fail_matter_starts--;return false;}return true;
 }
 esp_err_t lh_zigbee_resume(void){boot_zigbee++;if(fail_zigbee_starts){fail_zigbee_starts--;return ESP_FAIL;}return ESP_OK;}
 int lh_config_load(uint8_t *out,size_t cap,uint64_t *rev){assert(cap>=1);out[0]=topology_byte;*rev=revision;return 1;}
 bool lh_config_boot_valid(const uint8_t *data,size_t len,uint64_t local,bool *zb){
     assert(len==1&&data[0]==topology_byte);*zb=true;return local==topology_node;
+}
+bool lh_config_passive_valid(const uint8_t *data,size_t len,uint64_t local,uint64_t node){
+    assert(len==1&&data[0]==topology_byte);
+    return local==10 && node==30;
 }
 static bool owned_topology_confirmed=true;
 bool lh_config_owned_peers_valid(const uint8_t *data,size_t len,uint64_t local,const lh_peer_ledger_t *ledger){
@@ -87,10 +125,42 @@ bool lh_config_owned_peers_valid(const uint8_t *data,size_t len,uint64_t local,c
 esp_err_t nvs_flash_init_partition(const char *p){assert(!strcmp(p,PART));return ESP_OK;}
 esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handle_t *h){
     assert(!strcmp(p,PART)&&!strcmp(n,NS));*h=mode;
+    successor_pending=successor;successor_pending_size=successor_size;
+    memcpy(admin_pending,admin,admin_size);admin_pending_size=admin_size;
+    gateway_pending=gateway;gateway_pending_size=gateway_size;
+    memcpy(probe_pending,probe,probe_size);probe_pending_size=probe_size;
+    memcpy(bridge_pending,bridge,bridge_size);bridge_pending_size=bridge_size;
     pending=persisted;pending_present=present;pending_size=persisted_size;owned_pending=owned_persisted;owned_pending_present=owned_present;owned_pending_size=owned_size;return ESP_OK;
 }
 esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
+    if(!strcmp(k,admin_slot.key)){
+        if(!admin_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out){assert(*size>=admin_size);memcpy(out,admin,admin_size);}
+        *size=admin_size;return ESP_OK;
+    }
+    if(!strcmp(k,NEXT_KEY)){
+        if(!successor_size)return ESP_ERR_NVS_NOT_FOUND;
+        assert(*size>=successor_size);
+        memcpy(out,&successor,successor_size);*size=successor_size;return ESP_OK;
+    }
+    if(!strcmp(k,PROBE_KEY)){
+        assert(h==NVS_READONLY || (h==NVS_READWRITE && !out));
+        if(!probe_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out && *size<probe_size)return ESP_FAIL;
+        if(out)memcpy(out,probe,probe_size);
+        *size=probe_size;return ESP_OK;
+    }
     assert(h==NVS_READONLY);
+    if(!strcmp(k,GATEWAY_KEY)){
+        if(!gateway_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out){assert(*size>=gateway_size);memcpy(out,&gateway,gateway_size);}
+        *size=gateway_size;return ESP_OK;
+    }
+    if(!strcmp(k,BRIDGE_KEY)){
+        if(!bridge_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(*size<bridge_size)return ESP_FAIL;
+        *size=bridge_size;memcpy(out,bridge,bridge_size);return ESP_OK;
+    }
     if(!strcmp(k,OWNED_KEY)){
         if(!owned_present)return ESP_ERR_NVS_NOT_FOUND;
         assert(*size>=owned_size);*size=owned_size;
@@ -101,14 +171,49 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
 }
 esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
     assert(h==NVS_READWRITE);
+    if(!strcmp(k,admin_slot.key)){
+        assert(!admin_size && size==sizeof(admin_pending));
+        memcpy(admin_pending,in,size);admin_pending_size=size;return ESP_OK;
+    }
+    if(!strcmp(k,NEXT_KEY)){
+        assert(size==sizeof(successor_pending));
+        memcpy(&successor_pending,in,size);successor_pending_size=size;return ESP_OK;
+    }
+    if(!strcmp(k,GATEWAY_KEY)){
+        assert(!gateway_size&&size==sizeof(gateway_pending));
+        memcpy(&gateway_pending,in,size);gateway_pending_size=size;return ESP_OK;
+    }
+    if(!strcmp(k,PROBE_KEY)){
+        assert(!probe_size && size<=sizeof(probe_pending));
+        memcpy(probe_pending,in,size);probe_pending_size=size;return ESP_OK;
+    }
+    if(!strcmp(k,BRIDGE_KEY)){
+        assert(size<=sizeof(bridge_pending));memcpy(bridge_pending,in,size);
+        bridge_pending_size=size;return ESP_OK;
+    }
     if(!strcmp(k,OWNED_KEY)){
         assert(size==sizeof(owned_pending));memcpy(&owned_pending,in,size);owned_pending_present=true;owned_pending_size=size;return ESP_OK;
     }
     assert(!strcmp(k,KEY)&&size==sizeof(pending));
     memcpy(&pending,in,size);pending_present=true;pending_size=size;return ESP_OK;
 }
-esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){assert(h==NVS_READWRITE&&!strcmp(k,KEY));pending_present=false;return ESP_OK;}
-esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)return ESP_FAIL;persisted=pending;present=pending_present;persisted_size=pending_size;owned_persisted=owned_pending;owned_present=owned_pending_present;owned_size=owned_pending_size;return ESP_OK;}
+esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){
+    assert(h==NVS_READWRITE);
+    if(!strcmp(k,PROBE_KEY)){
+        if(!probe_size)return ESP_ERR_NVS_NOT_FOUND;
+        probe_pending_size=0;return ESP_OK;
+    }
+    if(!strcmp(k,NEXT_KEY)){
+        if(!successor_size)return ESP_ERR_NVS_NOT_FOUND;
+        successor_pending_size=0;return ESP_OK;
+    }
+    assert(!strcmp(k,KEY));pending_present=false;return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)return ESP_FAIL;
+    memcpy(admin,admin_pending,admin_pending_size);admin_size=admin_pending_size;
+    successor=successor_pending;successor_size=successor_pending_size;
+    memcpy(probe,probe_pending,probe_pending_size);probe_size=probe_pending_size;
+    gateway=gateway_pending;gateway_size=gateway_pending_size;memcpy(bridge,bridge_pending,bridge_pending_size);bridge_size=bridge_pending_size;persisted=pending;present=pending_present;persisted_size=pending_size;owned_persisted=owned_pending;owned_present=owned_pending_present;owned_size=owned_pending_size;return ESP_OK;}
 void nvs_close(nvs_handle_t h){(void)h;}
 void mbedtls_gcm_init(mbedtls_gcm_context *c){memset(c,0,sizeof(*c));}
 void mbedtls_gcm_free(mbedtls_gcm_context *c){lh_wipe(c,sizeof(*c));}
@@ -153,6 +258,124 @@ static int review(int (*fn)(int,char **),int argc,char **argv){
     if(candidate)assert(boot_plan_id(reviewed));
     return result;
 }
+static void test_bridge_store(void){
+    uint8_t data[128]={0},out[128];
+    memset(data,0x6a,sizeof(data));
+    assert(lh_bridge_vault_load(out,sizeof(out))==0);
+    key_protected=false;
+    assert(lh_bridge_vault_load(out,sizeof(out))<0&&!lh_bridge_vault_save(data,sizeof(data)));
+    key_protected=true;
+    wifi=false;assert(!lh_bridge_vault_save(data,sizeof(data)));wifi=true;
+    assert(lh_bridge_vault_save(data,sizeof(data))&&!present&&!owned_present);
+    assert(memcmp(bridge+32,data,sizeof(data)));
+    assert(lh_bridge_vault_load(out,sizeof(out))==128&&!memcmp(data,out,sizeof(data)));
+    assert(lh_bridge_vault_load(out,64)<0);
+    fail_commit=true;assert(!lh_bridge_vault_save(data,64));fail_commit=false;
+    assert(lh_bridge_vault_load(out,sizeof(out))==128);
+    bridge[50]^=1;assert(lh_bridge_vault_load(out,sizeof(out))<0);bridge[50]^=1;
+    for(size_t i=0;i<sizeof(out);i++)assert(out[i]==0);
+    device_key_variant++;assert(lh_bridge_vault_load(out,sizeof(out))<0);device_key_variant--;
+    assert(lh_bridge_vault_load(out,sizeof(out))==128);
+}
+static void test_bridge_probe(void){
+    uint8_t data[BRIDGE_MAX+1],out[BRIDGE_MAX],saved[128+32];
+    assert(bridge_size==sizeof(saved));
+    memcpy(saved,bridge,sizeof(saved));
+    memset(data,0x52,sizeof(data));
+    assert(lh_bridge_probe_clear() && lh_bridge_probe_load(out,sizeof(out))==0);
+    assert(!lh_bridge_probe_save(data,0) && !lh_bridge_probe_save(data,sizeof(data)));
+    fail_commit=true;assert(!lh_bridge_probe_save(data,1) && !probe_size);fail_commit=false;
+    assert(lh_bridge_probe_save(data,BRIDGE_MAX));
+    assert(memcmp(probe+32,data,BRIDGE_MAX) && memcmp(probe,bridge,4));
+    assert(!lh_bridge_probe_save(data,1) && lh_bridge_probe_load(out,BRIDGE_MAX-1)==-1);
+    assert(lh_bridge_probe_load(out,sizeof(out))==BRIDGE_MAX && !memcmp(data,out,BRIDGE_MAX));
+    device_key_variant++;assert(lh_bridge_probe_load(out,sizeof(out))==-1);device_key_variant--;
+    probe[55]^=1;
+    assert(lh_bridge_probe_load(out,sizeof(out))==-1 && !lh_bridge_probe_save(data,2));
+    for(size_t i=0;i<sizeof(out);i++)assert(!out[i]);
+    fail_commit=true;assert(!lh_bridge_probe_clear() && probe_size);fail_commit=false;
+    assert(lh_bridge_probe_clear() && lh_bridge_probe_load(out,sizeof(out))==0);
+    assert(lh_bridge_probe_save(data,128));
+    assert(!crypt_record(probe,probe+32,out,128,probe_slot.magic,bridge_slot.domain,false));
+    memcpy(probe,bridge,bridge_size);
+    assert(lh_bridge_probe_load(out,sizeof(out))==-1);
+    assert(lh_bridge_probe_clear() && lh_bridge_probe_clear() && !probe_size);
+    assert(bridge_size==sizeof(saved) && !memcmp(bridge,saved,sizeof(saved)));
+    assert(lh_bridge_vault_load(out,sizeof(out))==128 && out[0]==0x6a);
+    lh_gateway_credentials_t g;
+    assert(lh_gateway_load(&g) && present && owned_present);
+}
+static void test_gateway(void){
+    char digest[65];
+    char *stage[]={"gateway-plan","7","192.0.2.1"};
+    char *commit[]={"gateway-apply","7",digest};
+    lh_gateway_credentials_t g,empty={0};
+    assert(!lh_gateway_load(&g)&&gateway_read(&g)==0);
+    key_protected=false;assert(gateway_plan(3,stage));key_protected=true;
+    cancel_gateway=true;assert(gateway_plan(3,stage));cancel_gateway=false;
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    assert(!contains(&gateway_candidate,sizeof(gateway_candidate),"synthetic_generated_key"));
+    assert(!gateway_plan(3,stage)&&gateway_apply(3,commit)&&!gateway_size);
+    assert(plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    assert(gateway_apply(3,commit));
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    revision++;assert(gateway_apply(3,commit)&&!gateway_size);revision--;
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    topology_byte++;assert(gateway_apply(3,commit)&&!gateway_size);topology_byte--;
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    clock_us+=PLAN_TTL_US;assert(gateway_apply(3,commit)&&!gateway_size);
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    fail_commit=true;assert(gateway_apply(3,commit)&&!gateway_size);fail_commit=false;
+    assert(!gateway_plan(3,stage)&&plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest));
+    assert(!gateway_apply(3,commit)&&!present&&!owned_present&&gateway_size==sizeof(gateway));
+    assert(!contains(&gateway,sizeof(gateway),"synthetic_generated_key")&&gateway_plan(3,stage));
+    revision++;assert(lh_gateway_load(&g)&&!strcmp(g.ip,stage[2])&&!strcmp(g.identity,"synthetic_id")&&
+        !strcmp(g.psk,"synthetic_generated_key"));revision--;
+    gateway.ciphertext[0]^=1;
+    assert(!lh_gateway_load(&g)&&!memcmp(&g,&empty,sizeof(g))&&gateway_plan(3,stage));
+    gateway.ciphertext[0]^=1;
+    device_key_variant++;assert(!lh_gateway_load(&g)&&!memcmp(&g,&empty,sizeof(g)));device_key_variant--;
+    assert(lh_gateway_load(&g));
+}
+static void test_admin(void){
+    uint8_t key[32],zero[32]={0};
+    assert(!lh_admin_key(key));
+    assert(provision_admin(1,NULL) && !admin_size);
+    valid_admin=true;
+    fail_commit=true;assert(provision_admin(1,NULL) && !admin_size);fail_commit=false;
+    assert(!provision_admin(1,NULL) && lh_admin_key(key));
+    for(unsigned i=0;i<32;i++)assert(key[i]==i);
+    assert(memcmp(admin+32,key,32) && provision_admin(1,NULL));
+    admin[35]^=1;assert(!lh_admin_key(key) && !memcmp(key,zero,32));admin[35]^=1;
+    device_key_variant++;assert(!lh_admin_key(key));device_key_variant--;
+    assert(lh_admin_key(key));
+}
+static void test_remote_boot(void){
+    envelope_t original=persisted;
+    assert(!lh_vault_prepare_remote(6,&topology_byte,1,false));
+    assert(lh_vault_prepare_remote(7,&topology_byte,1,false) && !successor_size);
+    fail_commit=true;assert(!lh_vault_prepare_remote(7,&topology_byte,1,true));fail_commit=false;
+    assert(lh_vault_prepare_remote(7,&topology_byte,1,true) && successor_size);
+    assert(!lh_remote_rebind(8) && !memcmp(&original,&persisted,sizeof(original)));
+    revision=8;
+    radio_busy=true;assert(!lh_remote_rebind(8));radio_busy=false;
+    topology_byte++;assert(!lh_remote_rebind(8));topology_byte--;
+    successor.tag[0]^=1;assert(!lh_remote_rebind(8));successor.tag[0]^=1;
+    present=false;assert(!lh_remote_rebind(8));present=true;
+    assert(!memcmp(&original,&persisted,sizeof(original)));
+    wifi=false; // Power loss between apply and rebind. Recovery precedes radio startup.
+    lh_vault_autostart();
+    wifi=true;
+    assert(boot_matter==1 && boot_wifi==1 && boot_zigbee==1);
+    credentials_t after;
+    assert(load(&after)==BOOT_IMPORTED && after.revision==8 && after.matter.target_node==8 &&
+        after.matter.target_profile==1 && after.matter.target_position==1 && after.matter.key[0]==0x71);
+    assert(lh_remote_rebind(8) && !radio_busy);
+    persisted=original;
+    assert(lh_remote_rebind(8) && !radio_busy);
+    persisted=original;revision=7;successor_size=0;
+    boot_matter=boot_wifi=boot_zigbee=0;
+}
 int main(void){
     char *plan7[]={"boot-plan","7","10","1234"};
     char *apply7[]={"boot-apply","7",reviewed};
@@ -160,7 +383,10 @@ int main(void){
     char *apply8[]={"boot-apply","8",reviewed};
     char *off[]={"boot-disable"};
     lh_vault_register_console();
-    lh_vault_autostart();assert(!boot_wifi);
+    test_admin();
+    test_bridge_store();
+    test_gateway();
+    lh_vault_autostart();assert(!boot_wifi&&boot_lab_wifi==1);
     char *test[]={"vault-self-test"};assert(!self_test(1,test)&&!present);
     key_protected=false;assert(review(plan,4,plan7)==1);key_protected=true;
     second_key=true;assert(review(plan,4,plan7)==1);second_key=false;
@@ -185,6 +411,46 @@ int main(void){
     assert(!review(plan,4,plan7));fail_commit=true;assert(apply(3,apply7)==1&&!present);fail_commit=false;
     assert(!review(plan,4,plan7));assert(!apply(3,apply7)&&present);
     assert(!contains(&persisted,sizeof(persisted),ssid)&&!contains(&persisted,sizeof(persisted),password));
+    char *behavior[]={"boot-behavior-plan","7","auto","resume"};
+    credentials_t inspected={0};
+    assert(!review(behavior_plan,4,behavior));
+    assert(load(&inspected)==BOOT_IMPORTED && !inspected.matter.target_profile);
+    topology_byte='y';assert(apply(3,apply7));assert(review(behavior_plan,4,behavior));topology_byte='x';
+    assert(!review(behavior_plan,4,behavior) && !apply(3,apply7));
+    assert(load(&inspected)==BOOT_IMPORTED && inspected.matter.target_profile==1 &&
+        inspected.matter.target_position==1 && inspected.matter.key[0]==0x71);
+    test_remote_boot();
+    char *watch[]={"boot-watch","7","30"};
+    envelope_t before_watch=persisted;
+    assert(!boot_start(3,watch)&&boot_matter==1&&boot_zigbee==1);
+    assert(!memcmp(&persisted,&before_watch,sizeof(persisted)));
+    watch[2]="10";assert(boot_start(3,watch));watch[2]="0";assert(boot_start(3,watch));
+    watch[2]="30";assert(boot_start(2,watch));watch[1]="8";assert(boot_start(3,watch));watch[1]="7";
+    assert(boot_matter==1&&boot_zigbee==1);
+    boot_matter=boot_zigbee=0;
+    char *persist_watch[]={"boot-watch-plan","7","30"};
+    persist_watch[2]="10";assert(review(watch_plan,3,persist_watch)&&!candidate);
+    persist_watch[2]="0";assert(review(watch_plan,3,persist_watch)&&!candidate);
+    persist_watch[2]="30";persist_watch[1]="8";assert(review(watch_plan,3,persist_watch)&&!candidate);
+    persist_watch[1]="7";radio_busy=true;assert(review(watch_plan,3,persist_watch)&&!candidate);radio_busy=false;
+    assert(!review(watch_plan,3,persist_watch));
+    topology_byte='y';assert(apply(3,apply7));topology_byte='x';
+    assert(!memcmp(&persisted,&before_watch,sizeof(persisted)));
+    assert(!review(watch_plan,3,persist_watch)&&!apply(3,apply7));
+    assert(load(&inspected)==BOOT_IMPORTED && inspected.matter.target_position==3 &&
+        inspected.matter.peer_node==30 && inspected.matter.target_profile==1);
+    lh_vault_autostart();assert(boot_matter==1&&boot_wifi==1&&boot_zigbee==1);
+    boot_matter=boot_wifi=boot_zigbee=0;
+    assert(review(behavior_plan,4,behavior)&&!candidate);
+    persist_watch[2]="off";assert(!review(watch_plan,3,persist_watch)&&!apply(3,apply7));
+    assert(load(&inspected)==BOOT_IMPORTED && inspected.matter.target_position==1 &&
+        !inspected.matter.peer_node && inspected.matter.target_profile==1);
+    behavior[2]="default";behavior[3]="topology";
+    assert(!review(behavior_plan,4,behavior) && !apply(3,apply7));
+    assert(load(&inspected)==BOOT_IMPORTED && !inspected.matter.target_profile &&
+        !inspected.matter.target_position);
+    assert(boot_start(3,watch)==1&&!boot_matter);
+    lh_wipe(&inspected,sizeof(inspected));
     envelope_t saved=persisted;
     // The old record is decryptable but its origin cannot be authenticated.
     // It may be explicitly reauthorized, never silently armed or erased.
@@ -206,6 +472,12 @@ int main(void){
     topology_byte='x';assert(!review(plan,4,plan7));
     topology_byte='y';assert(apply(3,apply7)==1&&!candidate&&!memcmp(&saved,&persisted,sizeof(saved)));
     topology_byte='x';
+    char *issuer_check_args[]={"fabric-check"};
+    assert(!fabric_check(1,issuer_check_args)&&!owned_present&&!memcmp(&saved,&persisted,sizeof(saved)));
+    radio_busy=true;assert(fabric_check(1,issuer_check_args)==1);radio_busy=false;
+    wifi=false;assert(fabric_check(1,issuer_check_args)==1);wifi=true;
+    key_protected=false;assert(fabric_check(1,issuer_check_args)==1);key_protected=true;
+    valid_identity=false;assert(fabric_check(1,issuer_check_args)==1&&!owned_present);valid_identity=true;
     char *create[]={"fabric-create","1234"};
     owned_t owned={0};
     wifi=false;assert(fabric_create(2,create)==1&&!owned_present);wifi=true;
@@ -213,11 +485,14 @@ int main(void){
     fail_commit=true;assert(fabric_create(2,create)==1&&!owned_present);fail_commit=false;
     assert(!fabric_create(2,create)&&owned_present&&owned_load(&owned)==1&&owned.matter.local_node==20&&owned.issuer[0]==0x44);
     owned_envelope_t owned_saved=owned_persisted;
+    assert(!fabric_check(1,issuer_check_args)&&!memcmp(&owned_saved,&owned_persisted,sizeof(owned_saved)));
+    valid_identity=false;assert(fabric_check(1,issuer_check_args)==1);valid_identity=true;
     assert(fabric_create(2,create)==1&&!memcmp(&owned_saved,&owned_persisted,sizeof(owned_saved)));
     assert(!memcmp(&saved,&persisted,sizeof(saved)));
     char *owned7[]={"boot-plan-owned","7"};
     topology_node=20;assert(review(plan_owned,2,owned7)==1&&!candidate&&!memcmp(&saved,&persisted,sizeof(saved)));topology_node=10;
     owned_persisted.header[16]^=1;assert(owned_load(&owned)==-1&&owned.issuer[0]==0);
+    assert(fabric_check(1,issuer_check_args)==1);
     assert(fabric_create(2,create)==1);owned_persisted=owned_saved;
     device_key_variant=1;assert(owned_load(&owned)==-1);device_key_variant=0;
     assert(owned_load(&owned)==1);
@@ -292,7 +567,9 @@ int main(void){
     lh_vault_autostart();assert(!boot_wifi);
     assert(!review(rebind,2,rebind8)&&!apply(3,apply8)&&memcmp(saved.nonce,persisted.nonce,sizeof(saved.nonce)));
     // AP not yet ready at boot: driver and reconnecting controller still start.
+    unsigned lab_before_full_boot=boot_lab_wifi;
     wifi=false;lh_vault_autostart();assert(boot_wifi==1&&boot_matter==1&&boot_zigbee==1);
+    assert(boot_lab_wifi==lab_before_full_boot);
     // Transient startup allocation failures recover without an AP or any
     // changes to the authenticated boot record. A permanently failing driver
     // never starts either radio consumer, and must return to the console.
@@ -320,6 +597,7 @@ int main(void){
     assert(!review(plan_owned,2,owned8));owned_persisted.header[16]^=1;
     assert(apply(3,apply8)==1&&!present);owned_persisted.header[16]^=1;
     owned_topology_confirmed=true;assert(!review(plan_owned,2,owned8)&&!apply(3,apply8)&&present);
+    persist_watch[1]="8";persist_watch[2]="30";assert(review(watch_plan,3,persist_watch)&&!candidate);
     credentials_t check;assert(load(&check)==BOOT_OWNED&&check.matter.local_node==20&&check.matter.key[0]==0x33);
     lh_wipe(&check,sizeof(check));
     char *start8[]={"boot-start","8"},*start7[]={"boot-start","7"};
@@ -349,6 +627,8 @@ int main(void){
     owned_persisted=original_issuer;lh_wipe(&owned,sizeof(owned));
     memcpy(persisted.magic,imported_magic,4);
     assert(load(&check)==-1&&boot_start(2,start8)==1);persisted=owned_boot_saved;
+    test_bridge_probe();
+    assert(!memcmp(&owned_persisted,&original_issuer,sizeof(original_issuer)));
     assert(!memcmp(&persisted,&owned_boot_saved,sizeof(persisted)));
     // A genuine legacy owned record needs explicit plan/apply and keeps
     // the same identity and authenticated peer ledger.
@@ -359,5 +639,5 @@ int main(void){
     lh_wipe(&check,sizeof(check));
     assert(!memcmp(&owned_persisted,&original_issuer,sizeof(original_issuer)));
     assert(!boot_start(2,start8)&&boot_matter==prior+1);
-    puts("Vault host: real AES-GCM envelope, wrong tag/key, expiry, failed commit, stale revision, rebind, offline boot and bounded startup retry, issuer upgrade, durable peer reservations, authenticated boot origin, exact plan ID, authenticated topology hash and legacy reauthorization passed");
+    puts("Vault host: isolated create-only bridge probe, real AES-GCM envelope, wrong tag/key, expiry, failed commit, stale revision, rebind, offline boot and bounded startup retry, issuer upgrade, durable peer reservations, authenticated boot origin, exact plan ID, authenticated topology hash and legacy reauthorization passed");
 }

@@ -3,7 +3,30 @@
 #include "peer_journal.h"
 void lh_vault_register_console(void);
 void lh_vault_autostart(void);
+// Dedicated transport key. Wipe immediately after configuring TLS.
+bool lh_admin_key(uint8_t out[32]);
+// Caller owns config guard. Persist only during apply under maintenance lease.
+bool lh_vault_prepare_remote(uint64_t base,const uint8_t *json,size_t len,bool persist);
+bool lh_remote_rebind(uint64_t revision);
 bool lh_vault_peer_confirmed(uint64_t node);
 bool lh_vault_mobile_registration_allowed(void);
 bool lh_vault_public_peers(uint64_t *local,lh_peer_ledger_t *ledger);
 bool lh_vault_mobile_pair(const lh_matter_mobile_request_t *request);
+
+// Bridge snapshot only. Load returns <0 on failure, 0 if absent, else size.
+int lh_bridge_vault_load(uint8_t *out,size_t cap);
+bool lh_bridge_vault_save(const uint8_t *data,size_t len);
+
+// Separate diagnostic snapshot (1..8192 bytes). Same load convention.
+// Save only when absent. Clear is idempotent and only affects the probe.
+int lh_bridge_probe_load(uint8_t *out,size_t cap);
+bool lh_bridge_probe_save(const uint8_t *data,size_t len);
+bool lh_bridge_probe_clear(void);
+
+bool lh_vault_allows_lab_observer(void);
+
+// Generated gateway identity and session key, never the printed setup code.
+// Load authenticates the complete record. Wipe immediately after DTLS setup.
+typedef struct { char ip[16], identity[129], psk[65]; } lh_gateway_credentials_t;
+bool lh_gateway_load(lh_gateway_credentials_t *out);
+bool lh_remote_resume(uint64_t revision);

@@ -49,7 +49,7 @@ bool lh_matter_operation(const char *id,lh_matter_operation_t *out){
     }
     if(strcmp(id,ID_B))return false;
     *out=(lh_matter_operation_t){.state=PAIR_SUCCEEDED,.mode=PAIR_INSPECT,.node=17,
-        .endpoint_count=1,.endpoints={{.endpoint=2,.profile=1}}};
+        .endpoint_count=2,.endpoints={{.endpoint=2,.profile=1},{.endpoint=3,.flags=0x57,.profile=4}}};
     return true;
 }
 bool lh_matter_cancel_operation(const char *id){
@@ -65,7 +65,8 @@ int lh_config_load(uint8_t *p,size_t n,uint64_t *revision){
 }
 lh_config_registration_result_t lh_config_registration_plan(uint64_t rev,uint64_t node,
     uint16_t endpoint,uint8_t profile,const char *id,char digest[65]){
-    assert(rev==1&&node==17&&endpoint==2&&profile==1&&!strcmp(id,"desk-light"));
+    assert(rev==1&&node==17&&!strcmp(id,"desk-light"));
+    assert((endpoint==2&&profile==1)||(endpoint==3&&profile==4));
     strcpy(digest,DIGEST);return LH_CONFIG_REGISTRATION_OK;
 }
 lh_config_registration_result_t lh_config_registration_apply(uint64_t rev,const char *digest,
@@ -90,6 +91,11 @@ int main(void){
     check("/v1/operation?id=" ID_A,NULL,"200","running");
     check("/v1/cancel","{\"id\":\"" ID_A "\"}","200","cancelled");
     check("/v1/operation?id=" ID_B,NULL,"200","\"profile\":\"white\"");
+    check("/v1/operation?id=" ID_B,NULL,"200","\"profile\":\"rgb\"");
+    check("/v1/register/plan","{\"revision\":\"1\",\"node\":\"17\",\"endpoint\":2,\"profile\":\"rgb\","
+        "\"name\":\"desk-light\",\"inspection\":\"" ID_B "\"}","409","inspection_required");
+    check("/v1/register/plan","{\"revision\":\"1\",\"node\":\"17\",\"endpoint\":3,\"profile\":\"rgb\","
+        "\"name\":\"desk-light\",\"inspection\":\"" ID_B "\"}","200","\"profile\":\"rgb\"");
     const char *plan="{\"revision\":\"1\",\"node\":\"17\",\"endpoint\":2,\"profile\":\"white\","
         "\"name\":\"desk-light\",\"inspection\":\"" ID_B "\"}";
     check("/v1/register/plan",plan,"200",DIGEST);

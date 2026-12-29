@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-from console_sync import synchronize_console, wait_for
+from console_sync import configure_console, synchronize_console, wait_for
 
 PROMPTS = (
     ("Lab controller private key (hex)", "privateKey", 32, 32),
@@ -65,8 +65,14 @@ def route_target(raw, wheel_peer, zigbee_mask, role, address, port, endpoint, po
     return f" {unicast(address)} {port} {target} {endpoint} {position} {profile}"
 
 
-def command_for(action, address, port, peer, endpoint, node, vendor, target=""):
+def command_for(action, address, port, peer, endpoint, node, vendor, target="", bridge_revision=None):
     """Build public console arguments only; boot-plan/matter-run use a revision."""
+    if action == "monitor-zigbee":
+        if target or bridge_revision is None or not 1 <= bridge_revision < 2**64:
+            raise ValueError("monitor-zigbee requires a positive bridge revision")
+        target = f" {bridge_revision}"
+    elif bridge_revision is not None:
+        raise ValueError("bridge revision only applies to monitor-zigbee")
     if action in ("managed", "boot-plan"):
         command = "matter-run" if action == "managed" else "boot-plan"
         return f"{command} {endpoint} {node} {vendor}\r"
@@ -86,8 +92,9 @@ def main():
     parser.add_argument("ipv6")
     parser.add_argument("role")
     parser.add_argument("endpoint", type=int)
-    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "up", "down", "toggle", "route", "managed", "boot-plan"))
+    parser.add_argument("action", choices=("read", "on", "off", "watch", "white", "rgb", "monitor", "monitor-bridge", "monitor-zigbee", "up", "down", "toggle", "route", "managed", "boot-plan"))
     parser.add_argument("--port", type=int, default=5540)
+    parser.add_argument("--bridge-revision", type=int)
     parser.add_argument("--target-role")
     parser.add_argument("--target-ipv6")
     parser.add_argument("--target-port", type=int, default=5540)
@@ -98,7 +105,7 @@ def main():
                         help="Allow Enter fallback only after visually confirming a blank ordinary board prompt")
     args = parser.parse_args()
     address = unicast(args.ipv6)
-    detached = args.action in ("route", "managed")
+    detached = args.action in ("route", "managed", "monitor", "monitor-bridge", "monitor-zigbee")
     if ((args.action not in ("route","managed","boot-plan") and not 1 <= args.endpoint <= 65535)
             or (args.action in ("managed","boot-plan") and not 1 <= args.endpoint < 2**64)
             or not 1 <= args.port <= 65535 or sys.stdin.isatty()):
@@ -114,14 +121,12 @@ def main():
     elif any(x is not None for x in (args.target_role,args.target_ipv6,args.target_endpoint,args.target_position)):
         parser.error("target options require route action")
     del raw
+    command = command_for(args.action,address,args.port,peer,args.endpoint,node,vendor,target,args.bridge_revision)
     import serial
     port = serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=3)
-    port.dtr = False
-    port.rts = False
-    port.port = args.serial_port
+    configure_console(port, args.serial_port)
     with port:
         synchronize_console(port, args.console_idle)
-        command = command_for(args.action,address,args.port,peer,args.endpoint,node,vendor,target)
         port.write(command.encode("ascii"))
         prompts_done=False
         try:
@@ -160,7 +165,7 @@ def main():
                     print(line,flush=True)
                     print(f"Review, then separately use boot-apply {args.endpoint} {plan_id} within five minutes.",flush=True)
                     success=True
-                if args.action=="managed" and re.fullmatch(r"Matter controller started lamps=\d+ wheels=\d+ \(connecting\)",line):
+                if args.action in ("managed","monitor","monitor-bridge", "monitor-zigbee") and re.fullmatch(r"Matter controller started lamps=\d+ wheels=\d+ \(connecting\)",line):
                     print(line,flush=True)
                     return 0
                 if detached:
@@ -169,11 +174,11 @@ def main():
                         print("Matter route failed (stage "+failed.group(1)+")",flush=True)
                         return 1
                 if re.fullmatch(
-                    r"Matter (?:OnOff readback=[01]|white test completed|white on=[01] level=\d+ mired=\d+ range=\d+-\d+|wheel watch completed|wheel endpoint=\d+ kind=\d+ count=\d+|wheel subscribed \(max interval=\d+\); turn/press for 60 seconds\.|task stack remaining=\d+ bytes|request failed \(stage -?\d+\))",
+                    r"Matter (?:OnOff readback=[01]|RGB read completed|RGB on=[01] level=\d+ mode=\d+ first=\d+ second=\d+ range=\d+-\d+|white test completed|white on=[01] level=\d+ mired=\d+ range=\d+-\d+|wheel watch completed|wheel endpoint=\d+ kind=\d+ count=\d+|wheel subscribed \(max interval=\d+\); turn/press for 60 seconds\.|task stack remaining=\d+ bytes|request failed \(stage -?\d+\)|UDP send failed errno=\d+|CASE failed reason=(?:timeout|transport|no_shared_fabric|authentication|other))",
                     line,
                 ):
                     print(line, flush=True)
-                    if line.startswith("Matter OnOff readback=") or line in ("Matter wheel watch completed", "Matter white test completed"):
+                    if line.startswith("Matter OnOff readback=") or line in ("Matter wheel watch completed", "Matter white test completed", "Matter RGB read completed"):
                         success = True
                     if line.startswith("Matter request failed"):
                         return 1

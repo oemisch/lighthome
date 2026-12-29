@@ -3,6 +3,8 @@
 use alloc::{boxed::Box, collections::VecDeque};
 #[path="managed.rs"]
 mod managed;
+#[path="matter_rgb.rs"]
+mod matter_rgb;
 #[path="discovery.rs"]
 mod discovery;
 use core::num::NonZeroU8;
@@ -24,6 +26,7 @@ use rs_matter::{
 };
 
 unsafe extern "C" {
+    fn lh_radio_matter(kind:i32,result:i32,elapsed_ms:i32);
     fn lh_matter_now() -> u64;
     fn lh_matter_delay();
     fn lh_matter_random(buf: *mut u8, len: usize);
@@ -33,6 +36,7 @@ unsafe extern "C" {
     fn lh_matter_route_ready();
     fn lh_matter_route_continue() -> bool;
     fn lh_matter_route_stopping() -> bool;
+    fn lh_matter_case_error(reason: *const core::ffi::c_char);
     fn lh_zigbee_route_begin(mask:u8) -> bool;
     fn lh_zigbee_route_alive(mask:u8) -> bool;
     fn lh_zigbee_route_batch(inputs:*const RouteInput,count:usize) -> bool;
@@ -62,7 +66,7 @@ impl Driver for Clock {
     }
 }
 embassy_time_driver::time_driver_impl!(static CLOCK: Clock = Clock(critical_section::Mutex::new(RefCell::new(Queue::new()))));
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     // All network I/O is nonblocking. Periodic polling also services the
     // timer queue; the FreeRTOS scheduler remains free to run Wi-Fi/Zigbee.
     let mut future = core::pin::pin!(future);
@@ -89,7 +93,7 @@ fn poll_pinned<F:Future<Output=u64>>(future:core::pin::Pin<&mut F>)->u64{
         ||unsafe{lh_matter_delay()}).unwrap_or(0)
 }
 
-struct EspRng;
+pub(crate) struct EspRng;
 impl TryRng for EspRng {
     type Error = Infallible;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
@@ -106,7 +110,7 @@ impl TryRng for EspRng {
 impl TryCryptoRng for EspRng {}
 
 #[derive(Clone, Copy)]
-struct Udp(i32);
+pub(crate) struct Udp(pub(crate) i32);
 impl NetworkSend for Udp {
     async fn send_to(&mut self, data: &[u8], addr: Address) -> Result<(), Error> {
         let Address::Udp(SocketAddr::V6(addr)) = addr else { return Err(ErrorCode::NoNetworkInterface.into()); };
@@ -135,7 +139,7 @@ impl NetworkReceive for Udp {
     }
 }
 
-struct ControllerOnly;
+pub(crate) struct ControllerOnly;
 impl DeviceAttestation for ControllerOnly {
     fn cert_declaration(&self) -> &[u8] { &[] }
     fn pai(&self) -> &[u8] { &[] }
@@ -355,6 +359,8 @@ async fn inventory<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,
             if let Ok(caps)=Exchange::initiate_with_transport(matter,crypto,index,node,TransportPreference::Mrp).await?
                 .color_control().color_capabilities_read(endpoint).await{
                 flags|=16; // capability read succeeded
+                use color_control::ColorCapabilitiesBitmap as Cap;
+                if caps.intersects(Cap::XY | Cap::HUE_SATURATION) { flags |= 64; }
                 if caps.contains(color_control::ColorCapabilitiesBitmap::COLOR_TEMPERATURE){flags|=32;}
             }
         }
@@ -367,7 +373,8 @@ async fn inventory<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,
                 matches!(s.get_session_mode(),SessionMode::Case{..})&&!s.is_expired()&&
                 s.get_local_fabric_idx()==index.get()&&s.get_peer_node_id()==Some(node)).map(|s|s.id()));
             if let Some(session)=session {
-                for profile in [1u8,2,3] {
+                for profile in [4u8,1,2,3] {
+                    if profile == 4 && flags & 0x57 != 0x57 { continue; }
                     if (profile==1&&(flags&0x37)!=0x37)||(profile==2&&flags&2==0){continue;}
                     if matches!(select(read_lamp(matter,crypto,session,endpoint,profile),Timer::after_secs(5)).await,Either::First(Ok(_))){verified=profile;break;}
                 }
@@ -380,11 +387,38 @@ async fn inventory<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,
     crate::commission::stage(18);Ok(())
 }
 
+/// Notify peers while the old UDP transport is still polled. CloseSession
+/// has no acknowledgement. The counts describe local queueing only.
+pub(crate) async fn close_operational_sessions(
+    matter: &Matter<'_>, crypto: &impl Crypto, index: NonZeroU8,
+) -> (i32,i32) {
+    use rs_matter::sc::{SCStatusCodes,complete_with_status};
+    let ids=matter.transport().with_sessions(|sessions|sessions.iter()
+        .filter(|s|matches!(s.get_session_mode(),SessionMode::Case{..}) &&
+            s.get_local_fabric_idx()==index.get() && s.get_peer_node_id().is_some() &&
+            !s.is_expired() && !s.is_defunct())
+        .map(|s|s.id()).collect::<alloc::vec::Vec<_>>());
+    let mut queued=0;
+    let drain=async {
+        for &id in &ids {
+            let Ok(mut exchange)=Exchange::initiate_for_session(matter.transport(),crypto,id) else {continue;};
+            if complete_with_status(&mut exchange,SCStatusCodes::CloseSession,&[]).await.is_ok(){
+                queued+=1;
+            }
+        }
+        // Give the network runner time to drain its last non-reliable frame.
+        if queued>0 {Timer::after_millis(100).await;}
+    };
+    let _=select(drain,Timer::after_millis(750)).await;
+    (queued,ids.len() as i32)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 {
     let Some(r) = (unsafe { request.as_ref() }) else { return -1 };
     let (Some(root),Some(noc),Some(icac)) = (r.root.get(..r.root_len as usize),r.noc.get(..r.noc_len as usize),r.icac.get(..r.icac_len as usize)) else { return -1 };
-    if root.is_empty() || noc.is_empty() || r.action>9 || r.local_node==r.peer_node { return -1; }
+    if root.is_empty() || noc.is_empty() || r.action>14 || r.local_node==r.peer_node { return -1; }
+    let managed_controller=matches!(r.action,9|11..=14);
     let secret=CanonPkcSecretKeyRef::new(&r.key);
     let crypto=default_crypto(EspRng,secret);
     let details=BasicInfoConfig::new();
@@ -394,7 +428,7 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     }.into(),&ControllerOnly,0));
     let storage=unsafe { storage.assume_init() };
     let matter=&*storage;
-    if r.action==9 && validate_local_identity(matter,&crypto,r,root,noc,icac).is_err(){return -2;}
+    if managed_controller && validate_local_identity(matter,&crypto,r,root,noc,icac).is_err(){return -2;}
     let index=match matter.with_state(|state| {
         let f=state.fabrics.add(&crypto,secret,root,noc,icac,Some(CanonAeadKeyRef::new(&r.ipk)),r.vendor,r.local_node)?;
         if f.node_id()!=r.local_node { return Err(ErrorCode::InvalidData.into()); }
@@ -403,9 +437,19 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     let ip=Ipv6Addr::from(r.address);
     let addr=SocketAddr::V6(SocketAddrV6::new(ip,r.port,0,if ip.is_unicast_link_local(){r.scope}else{0}));
     let transaction=async {
-        if r.action==9 {return managed::run(matter,&crypto,index,r).await;}
+        if managed_controller {return managed::run(matter,&crypto,index,r).await;}
         let exchange=Exchange::initiate_plaintext(matter.transport(),&crypto,Address::Udp(addr)).await.map_err(|_|-3)?;
-        CaseInitiator::perform(matter,exchange,&crypto,index,r.peer_node,None).await.map_err(|_|-4)?;
+        CaseInitiator::perform(matter,exchange,&crypto,index,r.peer_node,None).await.map_err(|error| {
+            let reason = match error.code() {
+                ErrorCode::TxTimeout | ErrorCode::RxTimeout => c"timeout",
+                ErrorCode::StdIoError | ErrorCode::NoNetworkInterface => c"transport",
+                ErrorCode::NoSharedTrustRoots => c"no_shared_fabric",
+                ErrorCode::InvalidAuthKey | ErrorCode::InvalidSignature => c"authentication",
+                _ => c"other",
+            };
+            unsafe { lh_matter_case_error(reason.as_ptr()) };
+            -4
+        })?;
         let session=matter.transport().with_sessions(|sessions| sessions.iter()
             .find(|s| matches!(s.get_session_mode(),SessionMode::Case {..}) && s.get_local_fabric_idx()==index.get() && s.get_peer_node_id()==Some(r.peer_node))
             .map(|s|s.id())).ok_or(-5)?;
@@ -439,9 +483,15 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
                 }
             }
         }
+        if r.action == 10 {
+            let sample = matter_rgb::read(matter, &crypto, session, r.endpoint).await.map_err(|_| -15)?;
+            sample.report();
+            return Ok(5);
+        }
         if r.action >= 4 {
             return white_test(matter,&crypto,session,r.endpoint,r.action).await.map_err(|_|-14);
         }
+        if !matches!(r.action,0..=2) { return Err(-1); }
         if r.action != 0 {
             let exchange=Exchange::initiate_for_session(matter.transport(),&crypto,session).map_err(|_|-6)?;
             let client=exchange.on_off();
@@ -452,8 +502,13 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
     };
     let result=block_on(async {
         let deadline=async {
-            if r.action==9 {
-                while !unsafe{lh_matter_route_stopping()} {Timer::after_millis(100).await;}
+            if managed_controller {
+                while !unsafe{lh_matter_route_stopping()} {
+                    // Tear down exchanges and CASE state with the old link.
+                    // The controller worker reopens UDP after IPv6 returns.
+                    if !unsafe{lh_matter_route_continue()} { return -10; }
+                    Timer::after_millis(100).await;
+                }
                 4
             } else if r.action==8 {
                 // Stop also works during CASE/subscription setup. Keep the
@@ -468,11 +523,24 @@ pub unsafe extern "C" fn lh_matter_run(request: *const Request, fd: i32) -> i32 
                 -11
             }
         };
-        match select(matter.run(&crypto,Udp(fd),Udp(fd),NoNetwork),select(transaction,deadline)).await {
+        let application=async {
+            // Drop active commands and subscriptions before opening any
+            // shutdown exchanges. Keep the network runner alive until done.
+            match select(transaction,deadline).await {
+                Either::First(Ok(on))=>on,
+                Either::First(Err(stage))=>stage,
+                Either::Second(code)=>{
+                    if managed_controller && code==4 {
+                        let (queued,total)=close_operational_sessions(matter,&crypto,index).await;
+                        unsafe{lh_radio_matter(16,queued,total)};
+                    }
+                    code
+                }
+            }
+        };
+        match select(matter.run(&crypto,Udp(fd),Udp(fd),NoNetwork),application).await {
             Either::First(_) => -10,
-            Either::Second(Either::First(Ok(on))) => on,
-            Either::Second(Either::First(Err(stage))) => stage,
-            Either::Second(Either::Second(code)) => code,
+            Either::Second(code) => code,
         }
     });
     result
@@ -580,7 +648,23 @@ impl Drop for ZigbeeRoute {
 
 async fn connect_peer<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,node:u64,addr:SocketAddr)->Result<u32,i32> {
     let ex=Exchange::initiate_plaintext(matter.transport(),crypto,Address::Udp(addr)).await.map_err(|_|-3)?;
-    CaseInitiator::perform(matter,ex,crypto,index,node,None).await.map_err(|_|-4)?;
+    CaseInitiator::perform(matter,ex,crypto,index,node,None).await.map_err(|e| match e.code() {
+        ErrorCode::TxTimeout | ErrorCode::RxTimeout => -11,
+        ErrorCode::StdIoError | ErrorCode::NoNetworkInterface => -12,
+        ErrorCode::NoSharedTrustRoots => -13,
+        ErrorCode::InvalidAuthKey | ErrorCode::InvalidSignature => -14,
+        ErrorCode::Busy => -15,
+        ErrorCode::Invalid => -16,
+        ErrorCode::InvalidOpcode | ErrorCode::InvalidProto => -17,
+        ErrorCode::InvalidState | ErrorCode::InvalidInState => -18,
+        ErrorCode::NoSpaceSessions | ErrorCode::NoSession => -19,
+        ErrorCode::NoSpaceExchanges | ErrorCode::NoExchange => -20,
+        ErrorCode::NoMemory | ErrorCode::PacketPoolExhaust | ErrorCode::BufferTooSmall => -21,
+        ErrorCode::InvalidData => -22,
+        ErrorCode::InvalidTime => -23,
+        ErrorCode::InvalidPeerAddr => -24,
+        _ => -4,
+    })?;
     matter.transport().with_sessions(|sessions|sessions.iter()
         .find(|s|matches!(s.get_session_mode(),SessionMode::Case {..}) && s.get_local_fabric_idx()==index.get() && s.get_peer_node_id()==Some(node))
         .map(|s|s.id())).ok_or(-5)
@@ -589,6 +673,9 @@ async fn connect_peer<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,nod
 #[derive(Clone,Copy)]
 struct Reading { on:bool,level:u8,profile:crate::ColorProfile }
 async fn read_lamp<C:Crypto>(matter:&Matter<'_>,crypto:&C,session:u32,ep:u16,profile:u8)->Result<Reading,Error> {
+    if profile == 4 {
+        return matter_rgb::read(matter, crypto, session, ep).await.map(|s| s.reading);
+    }
     if profile==1 {
         let w=read_white(matter,crypto,session,ep).await?;
         return Ok(Reading {on:w.on,level:w.level,profile:w.profile()});

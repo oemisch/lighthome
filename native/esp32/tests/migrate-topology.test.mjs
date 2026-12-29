@@ -88,3 +88,107 @@ test("inventory rejects wrong Zigbee network, insufficient readback and duplicat
         assert.throws(()=>migrateTopology(source(),mapping(),e));
     }
 });
+
+test("Zigbee RGB migration requires verified RGB evidence for the same endpoint", () => {
+    const m=mapping(), e=inventory();
+    m.lamps[1].profile="rgb";
+    assert.throws(()=>migrateTopology(source(),m,e),/insufficient lamp/);
+    e.zigbeeProbes[0]=e.zigbeeProbes[0].replace("profile=white","profile=rgb");
+    assert.equal(migrateTopology(source(),m,e).lamps[1].profile,"rgb");
+    m.lamps[1].profile="white";
+    assert.throws(()=>migrateTopology(source(),m,e),/insufficient lamp/);
+    m.lamps[1].profile="level";
+    assert.equal(migrateTopology(source(),m,e).lamps[1].profile,"level");
+});
+
+test("Matter RGB migration requires coherent capabilities and a verified readback", () => {
+    const m=mapping(), e=inventory();
+    const endpoints=e.matterInspections[0];
+    const white=endpoints[1];
+    m.lamps[0].profile="rgb";
+    assert.throws(()=>migrateTopology(source(),m,e),/insufficient lamp/);
+    const rgb=white.replace("verified=white","rgb=yes verified=rgb");
+    for (const invalid of [
+        rgb.replace(" rgb=yes",""),
+        rgb.replace("rgb=yes","rgb=no"),
+        rgb.replace("level=1","level=0"),
+        rgb.replace("color=1","color=0"),
+        rgb.replace("temperature=yes","temperature=unknown"),
+        rgb.replace("verified=rgb","verified=level"),
+    ]) {
+        endpoints[1]=invalid;
+        assert.throws(()=>migrateTopology(source(),m,e));
+    }
+    for (const valid of [rgb,rgb.replace("temperature=yes","temperature=no")]) {
+        endpoints[1]=valid;
+        assert.equal(migrateTopology(source(),m,e).lamps[0].profile,"rgb");
+    }
+    m.lamps[0].profile="white";
+    assert.throws(()=>migrateTopology(source(),m,e),/insufficient lamp/);
+    m.lamps[0].profile="level";
+    assert.equal(migrateTopology(source(),m,e).lamps[0].profile,"level");
+});
+
+test("migration preserves an explicit Zigbee bridge endpoint without changing inventory evidence", () => {
+    const m=mapping(), raw=source();
+    raw.lamps[1].enabled=false;
+    m.lamps[1].bridgeEndpoint=42;
+    const out=migrateTopology(raw,m,inventory());
+    assert.equal(out.lamps[1].bridgeEndpoint,42);
+    assert.equal(out.lamps[1].endpoint,1);
+    assert.equal(out.lamps[1].enabled,false);
+    assert(!Object.hasOwn(out.lamps[0],"bridgeEndpoint"));
+    assert(!Object.hasOwn(out.lamps[2],"bridgeEndpoint"));
+    for (const invalid of [0,1,65535,1.5,"42",null]) {
+        m.lamps[1].bridgeEndpoint=invalid;
+        assert.throws(()=>migrateTopology(raw,m),/Invalid bridgeEndpoint/);
+    }
+    delete m.lamps[1].bridgeEndpoint;
+    m.lamps[0].bridgeEndpoint=42;
+    assert.throws(()=>migrateTopology(raw,m),/requires a Zigbee lamp/);
+});
+
+test("explicit bridge mapping rejects reserved collisions, matching the firmware projection vector", () => {
+    const m=mapping(), raw=source();
+    raw.lamps[1].enabled=false;
+    // Both endpoints hash to 40910 in the Rust bridge_projection fixture.
+    m.lamps[1].peer.ieee="000000000000096B";
+    m.lamps[2].peer.ieee="0000000000002080";
+    assert(!Object.hasOwn(migrateTopology(raw,m).lamps[1],"bridgeEndpoint"));
+    for (const i of [1,2]) {
+        m.lamps[i].bridgeEndpoint=40910;
+        assert.throws(()=>migrateTopology(raw,m),/Duplicate bridge endpoint/);
+        delete m.lamps[i].bridgeEndpoint;
+    }
+    m.lamps[2].bridgeEndpoint=2;
+    assert.equal(migrateTopology(raw,m).lamps[2].bridgeEndpoint,2);
+    m.lamps[1].bridgeEndpoint=2;
+    assert.throws(()=>migrateTopology(raw,m),/Duplicate bridge endpoint/);
+});
+
+test("gateway draft keeps original accessory IDs and requires separate gateway inspection", () => {
+    const raw = source(), m = mapping();
+    m.lamps[1].peer = {type:"tradfri",id:1001};
+    m.lamps[2].peer = {type:"tradfri",id:1002};
+    const out = migrateTopology(raw,m);
+    assert.deepEqual(out.lamps.slice(1).map(l => l.peer),m.lamps.slice(1).map(l => l.peer));
+    assert.deepEqual(out.wheels[0].positions[0], {
+        dim:["reading-lamp","accent-light"],power:["reading-lamp","accent-light","seasonal-outlet"]
+    });
+    const inventory = JSON.parse(readFileSync(new URL("../examples/migration-inventory.example.json", import.meta.url)));
+    assert.throws(() => migrateTopology(raw,m,inventory),/gateway verification/);
+    for (const change of [
+        draft => draft.lamps[1].peer.id = 1002,
+        draft => draft.lamps[1].peer.id = "1001",
+        draft => draft.lamps[1].peer.ieee = "0102030405060708",
+        draft => draft.lamps[0].peer = {type:"tradfri",id:101},
+        draft => draft.lamps[1].endpoint = 2,
+        draft => draft.lamps[1].bridgeEndpoint = 22,
+    ]) {
+        const draft = structuredClone(m);
+        change(draft);
+        assert.throws(() => migrateTopology(raw,draft));
+    }
+    raw.lamps[1].gatewayId = m.lamps[1].peer.id = 0x100000000;
+    assert.throws(() => migrateTopology(raw,m));
+});

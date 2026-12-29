@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from console_sync import synchronize_console, wait_for
+from console_sync import configure_console, synchronize_console, wait_for
 
 MAX_BYTES = 8192
 SUMMARY = re.compile(r"config plan base=(\d+) changed=([01]) lamps=(\d+) wheels=(\d+) diff\.colorProfile=([01])")
@@ -100,9 +100,7 @@ def main():
         candidate = pack(source.read(256 * 1024 + 1))
     import serial
     port = serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=3)
-    port.dtr = False
-    port.rts = False
-    port.port = args.serial_port
+    configure_console(port, args.serial_port)
     with port:
         try:
             revision, changed, summary, effective, digest = stage(port, candidate, args.console_idle)

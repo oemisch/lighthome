@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn lh_mdns_close(fd:i32);
     fn lh_wifi_scope()->u32;
     fn lh_wifi_ready()->bool;
+    fn lh_thread_route_hint(address:*const u8)->i32;
 }
 struct Socket(i32);
 impl Drop for Socket {fn drop(&mut self){unsafe{lh_mdns_close(self.0)}}}
@@ -77,19 +78,26 @@ pub(super) async fn commissionable_candidates(matter:&Matter<'_>,mut filter:Comm
     filter.commissioning_mode_only=true;
     let mut found=crate::discovery_policy::UniqueCommissionable::default();
     let query=MdnsBrowseQuery::Commissionable(filter);
-    match select(matter.transport().browse(&query,2500,|entry|{
-        if let MdnsBrowseMatch::Commissionable{id}=entry{found.observe(id);}
-    }),Timer::after_secs(10)).await {
-        Either::First(result)=>result?,
-        Either::Second(())=>return Err(ErrorCode::Failure.into()),
+    for pass in 1..=2 {
+        match select(matter.transport().browse(&query,7500,|entry|{
+            if let MdnsBrowseMatch::Commissionable{id}=entry{found.observe(id);}
+        }),Timer::after_secs(10)).await {
+            Either::First(result)=>result?,
+            Either::Second(())=>return Err(ErrorCode::Failure.into()),
+        }
+        if !found.retry_empty(pass){break;}
+        Timer::after_millis(500).await;
     }
     let id=found.sole().ok_or(ErrorCode::NotFound)?;
-    let resolved=match select(matter.transport().resolve(MatterRemoteService::Commissionable{id},2500),
+    let resolved=match select(matter.transport().resolve(MatterRemoteService::Commissionable{id},5000),
         Timer::after_secs(6)).await {
         Either::First(result)=>result?,
         Either::Second(())=>return Err(ErrorCode::Failure.into()),
     };
-    let addrs=crate::discovery_policy::candidates(resolved.addrs.iter().copied(),None,unsafe{lh_wifi_scope()});
+    let mut addrs=crate::discovery_policy::candidates(resolved.addrs.iter().copied(),None,unsafe{lh_wifi_scope()});
     if addrs.is_empty(){return Err(ErrorCode::NotFound.into());}
+    // Prefer a live Thread route as in the managed controller. This only
+    // orders addresses for the single matching instance, before PASE.
+    crate::discovery_policy::prefer_routed(&mut addrs,|ip|unsafe{lh_thread_route_hint(ip.as_ptr())>0});
     Ok(addrs)
 }

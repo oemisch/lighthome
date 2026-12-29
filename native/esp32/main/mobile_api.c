@@ -125,7 +125,7 @@ static esp_err_t unavailable(httpd_req_t *r){
 static esp_err_t unknown_endpoint(httpd_req_t *r){
     return json(r,"404 Not Found","{\"error\":\"unknown_endpoint\"}");
 }
-static const char *const profiles[]={"none","white","level","outlet"};
+static const char *const profiles[]={"none","white","level","outlet","rgb"};
 static const char *const modes[]={"network","wifi","thread","inspect","reconcile"};
 static const char *const states[]={"idle","running","succeeded","failed","cancelled"};
 static esp_err_t operation_response(httpd_req_t *r,const char *id,bool accepted){
@@ -275,7 +275,7 @@ static bool inspected(const char *id,uint64_t node,uint16_t endpoint,uint8_t pro
     return false;
 }
 static uint8_t profile_number(const char *profile){
-    for(uint8_t i=1;i<4;i++)if(!strcmp(profile,profiles[i]))return i;
+    for(uint8_t i=1;i<sizeof(profiles)/sizeof(profiles[0]);i++)if(!strcmp(profile,profiles[i]))return i;
     return 0;
 }
 static bool safe_role(const char *name){

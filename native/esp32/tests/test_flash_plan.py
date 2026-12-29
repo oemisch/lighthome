@@ -45,6 +45,63 @@ class FlashPlan(unittest.TestCase):
     def write_manifest(self):
         (self.build / "flasher_args.json").write_text(json.dumps(self.manifest))
 
+    def prepare_ota(self):
+        self.manifest["flash_files"]["0x660000"] = "ota_data_initial.bin"
+        self.manifest["otadata"] = {"offset": "0x660000", "file": "ota_data_initial.bin", "encrypted": "false"}
+        self.write_manifest()
+        (self.build / "flash_args").write_text(self.args + " 0x660000 ota_data_initial.bin")
+        (self.build / "ota_data_initial.bin").write_bytes(b"\xff" * 8192)
+        (self.build / "partition_table/partition-table.bin").write_bytes(table(module.OTA_PARTITIONS))
+        for directory in (self.build, self.build / "bootloader"):
+            (directory / "config").mkdir()
+            (directory / "config/sdkconfig.json").write_text(json.dumps({
+                "BOOTLOADER_APP_ROLLBACK_ENABLE": True,
+                "PARTITION_TABLE_FILENAME": "partitions-ota.csv",
+            }))
+
+    def test_explicit_ota_bootstrap_only(self):
+        self.prepare_ota()
+        self.assertEqual([x[0] for x in module.verify_plan(self.build, ota=True)],
+                         [0x2000, 0x8000, 0x40000, 0x660000])
+        with self.assertRaisesRegex(ValueError, "unexpected flash files"):
+            module.verify_plan(self.build)
+        with self.assertRaisesRegex(ValueError, "layout changed"):
+            module.verify_partition_table(table(module.PARTITIONS), ota=True)
+
+    def test_ota_requires_rollback_bootloader_and_app(self):
+        self.prepare_ota()
+        for directory in (self.build, self.build / "bootloader"):
+            path = directory / "config/sdkconfig.json"
+            original = json.loads(path.read_text())
+            for key, value in [("BOOTLOADER_APP_ROLLBACK_ENABLE", False), ("BOOTLOADER_APP_ANTI_ROLLBACK", True)]:
+                path.write_text(json.dumps({**original, key: value}))
+                with self.assertRaisesRegex(ValueError, "rollback profile"):
+                    module.verify_plan(self.build, ota=True)
+            path.write_text(json.dumps(original))
+
+    def test_ota_metadata_blank_exact_size(self):
+        self.prepare_ota()
+        for contents in (b"\xff" * 4096, bytes(8192)):
+            (self.build / "ota_data_initial.bin").write_bytes(contents)
+            with self.assertRaisesRegex(ValueError, "two erased sectors"):
+                module.verify_plan(self.build, ota=True)
+
+    def test_ota_must_fit_both_slots(self):
+        self.prepare_ota()
+        with (self.build / "lighthome_esp32.bin").open("r+b") as handle:
+            handle.truncate(0x480001)
+        with self.assertRaisesRegex(ValueError, "exceeds reserved region"):
+            module.verify_plan(self.build, ota=True)
+
+    def test_ota_cannot_relocate_data_or_slots(self):
+        self.prepare_ota()
+        for name in ("lh_config", "lh_vault", "zb_storage", "otadata", "ota_0", "ota_1"):
+            changed = dict(module.OTA_PARTITIONS)
+            kind, subtype, offset, size, flags = changed[name]
+            changed[name] = (kind, subtype, offset + 0x10000, size, flags)
+            with self.assertRaisesRegex(ValueError, "layout changed"):
+                module.verify_partition_table(table(changed), ota=True)
+
     def test_valid_plan(self):
         result = module.verify_plan(self.build)
         self.assertEqual(len(result), 3)
@@ -53,6 +110,12 @@ class FlashPlan(unittest.TestCase):
     def test_persistent_region_cannot_move_even_with_valid_checksum(self):
         changed = dict(module.PARTITIONS)
         changed["lh_vault"] = (1, 2, 0x660000, 0x10000, 0)
+        (self.build / "partition_table/partition-table.bin").write_bytes(table(changed))
+        with self.assertRaisesRegex(ValueError, "layout changed"):
+            module.verify_plan(self.build)
+
+    def test_rejects_old_zigbee_factory_subtype(self):
+        changed = dict(module.PARTITIONS, zb_fct=(1, 0x80, 0x30000, 0x1000, 0))
         (self.build / "partition_table/partition-table.bin").write_bytes(table(changed))
         with self.assertRaisesRegex(ValueError, "layout changed"):
             module.verify_plan(self.build)

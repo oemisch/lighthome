@@ -26,6 +26,7 @@ static uint8_t *candidate;
 static size_t candidate_len;
 static uint64_t candidate_base;
 static int64_t staged_at;
+static bool remote_candidate;
 static uint64_t registration_node;
 static uint16_t registration_endpoint;
 static uint8_t registration_profile;
@@ -84,7 +85,7 @@ static void discard(void) {
     // the staging buffer. Nothing is written before validated apply.
     if(candidate){lh_wipe(candidate,LH_CONFIG_MAX+1);free(candidate);}
     candidate=NULL;candidate_len=0;candidate_base=0;staged_at=0;
-    registration_node=0;registration_endpoint=0;registration_profile=0;
+    remote_candidate=false;registration_node=0;registration_endpoint=0;registration_profile=0;
 }
 static int64_t plan_remaining_us(void){
     if(!candidate)return 0;
@@ -122,23 +123,13 @@ static int show(int argc,char **argv) {
     } else puts("Configuration storage unavailable or invalid; not erased.");
     free(current);return n<0;
 }
-static int plan_locked(int argc,char **argv) {
-    (void)argv;
-    if (registration_node && plan_live()) return 1;
-    discard();
-    if (argc!=1 || !available || lh_matter_route_busy()) return 1;
-    uint8_t *current=malloc(LH_CONFIG_MAX);
-    candidate=calloc(1,LH_CONFIG_MAX+1);
-    if (!current||!candidate) goto failed;
-    uint64_t rev=0;int n=lh_config_load(current,LH_CONFIG_MAX,&rev);
-    if (n<0 || !lh_hidden_input("Candidate topology JSON (single line)",(char*)candidate,LH_CONFIG_MAX+1)) goto failed;
-    candidate_len=strlen((char*)candidate);
+static bool describe_plan(const uint8_t *current,int n,uint64_t rev){
     uint8_t lamps,wheels;
-    if (!lh_config_summary(candidate,candidate_len,&lamps,&wheels)) goto failed;
+    if (!lh_config_summary(candidate,candidate_len,&lamps,&wheels)) return false;
     uint8_t effective[512];
     size_t effective_len=lh_config_effective_color(candidate,candidate_len,effective,sizeof(effective));
     char digest[65];
-    if (!effective_len || !plan_digest(digest)) goto failed;
+    if (!effective_len || !plan_digest(digest)) return false;
     candidate_base=rev;
     bool changed=(size_t)n!=candidate_len || memcmp(current,candidate,candidate_len)!=0;
     printf("config plan base=%" PRIu64 " changed=%u lamps=%u wheels=%u diff.colorProfile=%u\n",
@@ -147,6 +138,53 @@ static int plan_locked(int argc,char **argv) {
     puts("Candidate topology to be applied:");
     fwrite(candidate,1,candidate_len,stdout);puts("");
     printf("plan.sha256=%s\n",digest);
+    return true;
+}
+
+size_t lh_config_append_zigbee(const uint8_t *old,size_t n,const uint8_t *address,
+    uint8_t endpoint,uint8_t profile,const uint8_t *id,size_t id_len,uint8_t *out,size_t cap);
+
+bool lh_config_stage_zigbee(uint64_t expected,const char address[17],uint8_t endpoint,
+                            uint8_t profile,const char *role){
+    if(!role || !address || expected==UINT64_MAX || !acquire_config())return false;
+    bool ok=false;
+    uint8_t *current=NULL;
+    if(!available || plan_live() || lh_matter_route_busy())goto done;
+    discard();
+    current=malloc(LH_CONFIG_MAX);
+    if(!current)goto done;
+    uint64_t revision=0;
+    int n=lh_config_load(current,LH_CONFIG_MAX,&revision);
+    if(n<0 || revision!=expected)goto done;
+    candidate=calloc(1,LH_CONFIG_MAX+1);
+    if(!candidate)goto done;
+    candidate_len=lh_config_append_zigbee(current,n,(const uint8_t *)address,endpoint,profile,
+        (const uint8_t *)role,strnlen(role,41),candidate,LH_CONFIG_MAX);
+    if(!candidate_len || lh_config_color_changed(n?current:NULL,n,candidate,candidate_len) ||
+       !describe_plan(current,n,revision)){
+        discard();goto done;
+    }
+    staged_at=esp_timer_get_time();
+    ok=true;
+done:
+    free(current);
+    release_config();
+    return ok;
+}
+
+static int plan_locked(int argc,char **argv) {
+    (void)argv;
+    if ((registration_node || remote_candidate) && plan_live()) return 1;
+    discard();
+    if (argc!=1 || !available || lh_matter_route_busy()) return 1;
+    uint8_t *current=malloc(LH_CONFIG_MAX);
+    candidate=calloc(1,LH_CONFIG_MAX+1);
+    if (!current||!candidate) goto failed;
+    uint64_t rev=0;int n=lh_config_load(current,LH_CONFIG_MAX,&rev);
+    if (n<0 || !lh_hidden_input("Candidate topology JSON (single line)",(char*)candidate,LH_CONFIG_MAX+1)) goto failed;
+    candidate_len=strlen((char*)candidate);
+    if(!describe_plan(current,n,rev))goto failed;
+    bool changed=(size_t)n!=candidate_len || memcmp(current,candidate,candidate_len)!=0;
     free(current);
     if(!changed) discard();
     else{staged_at=esp_timer_get_time();puts("Topology plan expires in 5 minutes; apply separately against the base revision.");}
@@ -195,8 +233,64 @@ static bool matches_plan(uint64_t expected,const char *digest) {
         digest && plan_digest(actual) && strcmp(digest,actual)==0;
 }
 
+// No controller pause for inspection. Keep independent registrations and USB
+// plans intact, including when a network client retries a lost plan response.
+bool lh_remote_plan(uint64_t revision,const uint8_t *json,size_t len,char result[256]) {
+    if(!result)return false;
+    result[0]=0;
+    if(!json || !len || len>LH_CONFIG_MAX || !revision || revision==UINT64_MAX ||
+       !acquire_config())return false;
+    bool ok=false,changed=false;
+    uint8_t *current=NULL;
+    if(!available || (plan_live() && !remote_candidate))goto done;
+    discard();
+    current=malloc(LH_CONFIG_MAX);
+    uint64_t actual=0;
+    int n=current?lh_config_load(current,LH_CONFIG_MAX,&actual):-1;
+    uint8_t lamps,wheels;
+    if(n<=0 || actual!=revision || !lh_config_summary(json,len,&lamps,&wheels) ||
+       !lh_vault_prepare_remote(revision,json,len,false))goto done;
+    candidate=calloc(1,LH_CONFIG_MAX+1);
+    if(!candidate)goto done;
+    memcpy(candidate,json,len);
+    candidate_len=len;
+    candidate_base=revision;
+    remote_candidate=true;
+    changed=(size_t)n!=len || memcmp(current,json,len)!=0;
+    char digest[65];
+    if(plan_digest(digest)){
+        int written=snprintf(result,256,
+            "{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"changed\":%s,\"lamps\":%u,\"wheels\":%u,"
+            "\"diff.colorProfile\":%s,\"digest\":\"%s\"}",
+            revision,changed?"true":"false",lamps,wheels,
+            lh_config_color_changed(current,n,json,len)?"true":"false",digest);
+        ok=written>0 && written<256;
+    }
+    if(ok && changed)staged_at=esp_timer_get_time();
+    else discard();
+done:
+    free(current);
+    release_config();
+    return ok;
+}
+
+bool lh_remote_apply(uint64_t revision,const char *digest) {
+    if(!acquire_config())return false;
+    bool ok=false;
+    if(remote_candidate && matches_plan(revision,digest) && lh_matter_maintenance_begin()){
+        // First seal the exact reviewed successor. A reset on either side of
+        // the topology write can therefore still recover a matching boot.
+        ok=lh_vault_prepare_remote(revision,candidate,candidate_len,true) &&
+            commit_candidate(revision)==LH_CONFIG_REGISTRATION_OK;
+        discard();
+        lh_matter_maintenance_end();
+    }
+    release_config();
+    return ok;
+}
+
 static int apply_locked(int argc,char **argv) {
-    if (registration_node) return 1;
+    if (registration_node || remote_candidate) return 1;
     uint64_t expected;
     if (argc!=3 || !parse_revision(argv[1],&expected) || !matches_plan(expected,argv[2]) ||
         !lh_matter_maintenance_begin()) {

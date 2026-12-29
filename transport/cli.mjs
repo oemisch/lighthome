@@ -1,3 +1,4 @@
+import { clearDiscoveryPlaceholder, pairingCategories } from "./pairing-diagnostics.mjs";
 import { appendFileSync } from "node:fs";
 import { access, mkdir, writeFile, rm } from "node:fs/promises";
 import { constants } from "node:fs";
@@ -12,7 +13,9 @@ const work = process.env.BADLICHT_STATE_DIR ?? fileURLToPath(new URL("../.local/
 const storage = join(work, "badlicht-fabric");
 const lock = join(work, "badlicht-in-betrieb");
 const binary = process.env.BADLICHT_BINARY ?? fileURLToPath(new URL("../target/debug/badlicht", import.meta.url));
-const fabricLabel = process.platform === "linux" ? "Badlicht Pi" : "Badlicht Mac";
+const espLab = process.platform === "darwin" && process.env.LIGHTHOME_ESP_LAB === "1" &&
+    Boolean(process.env.BADLICHT_STATE_DIR);
+const fabricLabel = espLab ? "LightHome ESP" : process.platform === "linux" ? "Badlicht Pi" : "Badlicht Mac";
 process.umask(0o077);
 
 const [mode, role, ...extra] = process.argv.slice(2);
@@ -107,6 +110,7 @@ async function main() {
         }
 
         if (mode === "koppeln") {
+            if (espLab) await clearDiscoveryPlaceholder(controller.peers, role);
             if (peerFor(role)) {
                 console.log(`${roles.get(role).name} ist bereits mit ${fabricLabel} gekoppelt.`);
                 return;
@@ -120,7 +124,12 @@ async function main() {
                 process.exitCode = 2;
                 return;
             }
+            // Manual codes carry only the short discriminator. Matter.js
+            // 0.18.2 auto-selects a long discriminator for QR discovery only.
+            const { ManualPairingCodeCodec } = await import("@matter/main/types");
+            const { shortDiscriminator } = ManualPairingCodeCodec.decode(code);
             const discovery = controller.peers.commission({
+                shortDiscriminator,
                 id: role,
                 pairingCode: code,
                 discoveryCapabilities: { onIpNetwork: true, ble: false },
@@ -330,7 +339,14 @@ async function main() {
             console.error("Der Rad-Test konnte nicht aktiviert werden. Die Lichtsteuerung bleibt aktiv.");
         });
         await stopped.promise;
-    } catch {
+    } catch (error) {
+        if (mode === "koppeln") {
+            const categories = pairingCategories(error);
+            for (const category of categories) console.error("category=" + category);
+            if (categories.includes("MaximumCommissionedFabricsReachedError")) {
+                failure = "Alle Matter-Plätze dieses Geräts sind belegt. Verbundene Dienste prüfen.";
+            }
+        }
         console.error(failure);
         process.exitCode = 1;
     } finally {

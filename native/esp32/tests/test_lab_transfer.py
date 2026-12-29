@@ -12,6 +12,26 @@ spec.loader.exec_module(module)
 
 
 class LabTransfer(unittest.TestCase):
+    def test_monitor_uses_one_endpoint_without_saved_topology(self):
+        self.assertEqual(module.command_for("monitor","fd00::20",5540,456,1,123,65521),
+                         "matter-power fd00::20 5540 456 1 monitor 123 65521\r")
+
+    def test_monitor_bridge_keeps_single_peer(self):
+        self.assertEqual(module.command_for("monitor-bridge","fd00::20",5540,456,1,123,65521),
+                         "matter-power fd00::20 5540 456 1 monitor-bridge 123 65521\r")
+
+    def test_physical_monitor_requires_explicit_revision(self):
+        args = ("fd00::20",5540,456,1,123,65521)
+        self.assertEqual(module.command_for("monitor-zigbee",*args,bridge_revision=7),
+                         "matter-power fd00::20 5540 456 1 monitor-zigbee 123 65521 7\r")
+        for rev in (None,0,-1,2**64):
+            with self.assertRaises(ValueError):
+                module.command_for("monitor-zigbee",*args,bridge_revision=rev)
+        with self.assertRaises(ValueError):
+            module.command_for("monitor-bridge",*args,bridge_revision=1)
+        with self.assertRaises(ValueError):
+            module.command_for("monitor-zigbee",*args,target=" extra",bridge_revision=1)
+
     def make_export(self):
         return {
             "localNodeId": "123", "vendorId": 65521, "peers": {"bench": "456"},

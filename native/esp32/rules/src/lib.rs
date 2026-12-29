@@ -8,8 +8,18 @@ mod peer_journal;
 #[cfg(any(test,feature="matter-firmware"))]
 mod cancel_poll;
 pub mod config;
+pub mod gateway_codec;
+mod gateway_coap;
+#[cfg(any(test,feature="matter-firmware"))]
+mod hub_policy;
 #[cfg(any(test,feature="matter-firmware"))]
 mod discovery_policy;
+#[cfg(any(test,feature="matter-firmware"))]
+mod matter_rgb_policy;
+#[cfg(any(test,feature="matter-firmware"))]
+mod managed_policy;
+#[cfg(any(test,feature="matter-firmware"))]
+mod wheel_trial;
 #[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
 mod fabric;
 #[cfg(any(feature = "matter-firmware", all(test, feature = "discovery-tests")))]
@@ -32,6 +42,28 @@ mod ble_commissioning;
 mod commission;
 #[cfg(feature = "matter-firmware")]
 mod matter;
+#[cfg(feature = "matter-firmware")]
+mod bridge_onoff;
+#[cfg(feature = "matter-firmware")]
+mod bridge_level;
+#[cfg(feature = "matter-firmware")]
+mod bridge_color;
+#[cfg(any(test,feature="matter-firmware"))]
+mod bridge_color_policy;
+#[cfg(feature = "matter-firmware")]
+mod bridge_router;
+#[cfg(feature = "matter-firmware")]
+mod bridge_reports;
+#[cfg(any(test,feature="matter-firmware"))]
+mod bridge_store;
+#[cfg(any(test,feature="matter-firmware"))]
+mod bridge_start;
+#[cfg(feature = "matter-firmware")]
+mod bridge_mdns;
+#[cfg(feature = "matter-firmware")]
+mod bridge_test;
+#[cfg(feature = "matter-firmware")]
+mod bridge_zigbee;
 #[cfg(feature = "matter-firmware")]
 #[path = "../../../src/wheel.rs"]
 mod wheel;

@@ -1,10 +1,51 @@
 # LightHome ESP32-C5 — experimental bench firmware
 
-**Not a replacement for the running Linux service yet.** This project is isolated
-from the Pi deployment, existing device configuration, and Matter fabric.
-Nothing here uses SSH, the installed controller, the existing TRÅDFRI gateway,
-or any household credentials. Keep the Pi and gateway running while validating
-with a spare factory-new test lamp.
+The firmware supports Matter controllers and an optional original IKEA
+TRÅDFRI gateway on the local network. Direct Zigbee remains experimental.
+Use a single active controller for each automation. Preserve existing
+pairings and validate wheel response before retiring the old installation.
+
+## Existing TRÅDFRI hub over Wi-Fi
+
+The managed controller can reach the original gateway on UDP 5684 through
+mbedTLS DTLS with its own generated PSK. Keep the hub powered and its local
+IPv4 address stable. Reserve the address in the router if needed. No reset
+of Zigbee accessories or Apple Home commissioning is involved.
+
+1. Provision a separate gateway client using the hidden terminal flow in
+   `transport/tradfri-setup.mjs`. Its private state directory must remain
+   outside Git. Only the generated client identity and PSK go to the board.
+   Never submit the printed setup code to the serial console.
+2. With the gateway worker inactive, use `gateway-read IPv4 ID [ID ...]`
+   (up to eight IDs) and answer the two hidden prompts through a trusted
+   local USB connection with echo disabled. Verify each instance against
+   the source inventory. Profiles 1 through 4 mean RGB, white, fixed
+   dimmer and outlet. Zero means unavailable and negatives indicate failure.
+3. Check `gateway-status` for an absent record. Stage `gateway-plan REV IPv4`
+   with the same hidden inputs. Check the revision and address. Apply
+   `gateway-apply REV PLAN_ID` and verify `gateway_record=1`. The encrypted
+   device-bound record is separate from the topology and boot credentials.
+   This provisioning flow cannot replace an existing record.
+4. In the offline mapping, use a lamp peer such as
+   `{"type":"tradfri","id":1001}` with endpoint 1. This ID belongs to the
+   gateway and must equal the corresponding source gatewayId. Do not assign
+   a bridge endpoint. Check each profile and wheel group manually against
+   live gateway reads. The direct Zigbee inventory schema cannot prove
+   gateway membership. Keep disabled roles disabled.
+5. Check the candidate echo, revision, effective color profile and digest
+   through the normal topology plan. Apply with the controller stopped.
+   Rebind the encrypted start record to the new revision via
+   `boot-rebind-plan`, review and apply separately, then start.
+   Check `gateway-worker-status`, `matter-status` and the fresh lamp mask
+   after a restart. No setup prompt or Mac relay is needed on reboot.
+
+A separate FreeRTOS task owns the shared DTLS socket. The Rust dispatcher
+can process independent targets while another lamp is awaiting readback.
+Each enabled gateway device polls every two seconds after its last read.
+`radio-log` distinguishes `hub_command` (acknowledgement) from
+`hub_readback` (observed state). Field a is the one-based lamp slot,
+negative on failure. Field b measures milliseconds from command processing,
+excluding the physical wheel and any prior queue delay.
 
 ## Architecture
 
@@ -39,7 +80,11 @@ with a spare factory-new test lamp.
   checks the subscription ID and CASE peer. Experimental board-owned commissioning
   now uses independent production trust checks; the existing separately commissioned
   lab fabric remains the fallback for initial physical tests. The external Thread border router supplies the IPv6
-  route to Thread lamps/remotes. Native Thread and Zigbee on this one radio is
+  route to Thread lamps/remotes. The C5 learns advertised Thread ULA `/64`
+  routes on Wi-Fi via the ESP-IDF lwIP hooks; `wifi-status` reports the number
+  of active learned routes, Wi-Fi channel and station RSSI. When rebuilding from
+  an existing `sdkconfig`, enable the custom `ND6_GET_GW` and `IP6_INPUT` hooks
+  to match `sdkconfig.defaults`. Native Thread and Zigbee on this one radio is
   not assumed. Fresh boards start only on explicit request; an authenticated
   opt-in vault can resume the saved topology after power loss.
 
@@ -90,12 +135,13 @@ source; the component cache remains ignored. Alternatively, if using a
 system-installed toolchain:
 
 Install a stable Rust toolchain with the RISC-V bare-metal target and activate
-ESP-IDF v5.5.1 (the selected Zigbee SDK 1.6.8 release is based on this version).
+ESP-IDF v5.5.6, the project's pinned patch release. The ESP32-C5 revision 1.2
+requires ESP-IDF 5.5.2 or newer in the 5.5 series.
 The SDK component manager resolves the pinned Zigbee libraries during the build.
 
 ```sh
 rustup target add riscv32imac-unknown-none-elf
-# Activate your separately installed ESP-IDF 5.5.1:
+# Activate your separately installed ESP-IDF 5.5.6:
 . /path/to/esp-idf/export.sh
 native/esp32/build.sh
 ```
@@ -120,20 +166,71 @@ responses, stale state, changing network addresses, timeouts and stopping.
 These are simulated transport tests, not physical Zigbee tests. The firmware
 build separately compiles and links against the actual installed RISC-V SDK.
 
+## Optional OTA build and recovery layout
+
+See [LAN maintenance](ADMIN.md) for private key provisioning, the Node
+client, SSH via a trusted host, revision-checked configuration, trial updates,
+rollback, radio diagnostics and wheel timing counters. The USB-only factory
+profile leaves the LAN maintenance service disabled.
+
+For a wheel with an IPv6 ULA and no matching advertised route, the
+controller waits up to nine seconds for the border router. It continues
+as soon as the route arrives. An on-link ULA remains eligible after this
+bounded wait. This check is independent for each peer.
+
+A wheel that reports Secure Channel Busy waits out the full 16-bit delay
+range before retrying. Other lanes remain active. Short station outages
+allow the current subscription to survive for up to five seconds if the
+underlying session and subscription are still valid. No commands are replayed.
+
+```sh
+native/esp32/build-local.sh --ota
+python3 native/esp32/verify-flash-plan.py native/esp32/build/firmware --ota
+python3 native/esp32/tests/test_flash_plan.py
+```
+
+The local wrapper passes `--ota` to `build.sh`. Both standard and OTA builds
+reuse `build/firmware`. The most recent build replaces the previous binaries.
+The OTA build uses its own `build/firmware/sdkconfig.ota`. Omit the option
+to build the standard bench layout again. Keep each reviewed recovery image
+and its hashes outside the build directory. A build never accesses a device.
+
+`partitions-ota.csv` keeps factory, NVS, PHY, both Zigbee partitions,
+configuration and vault at their original offsets and sizes. It adds
+two sectors of OTA metadata at `0x660000` and two 4.5 MiB application
+slots at `0x670000` and `0xaf0000`, within the existing 16 MiB layout.
+The verifier requires application rollback in the bootloader and firmware,
+checks slot capacity and rejects changed persistent offsets. This profile
+does not enable eFuse anti-rollback. Artifact hashes identify a build and
+provide no proof of who published it.
+
+**Bootstrap only.** Before migration, confirm the installed layout, check
+that the new ranges are unused and secure a verified recovery backup.
+The initial USB installation requires a matching rollback bootloader,
+partition table and factory image. ESP-IDF's generated flash plan also
+initializes two erased metadata sectors. **Never replay this plan for an
+update** since it resets the boot selection. Never flash the bench partition
+table over an OTA installation. Keep USB recovery available until a healthy
+boot, a failed trial returning to a known good image and preservation of
+stored pairings have been tested. Subsequent updates must target only the
+inactive application slot, retain the previous image and confirm a trial
+boot only after the device passes its health checks.
+
 ## First board session (only after the build passes)
 
 Use the [first-board acceptance checklist](FIRST_BOARD.md) for staged verification
 and migration go/no-go criteria.
 
-Confirm this is the newly purchased C5, not another connected device. The
-following command flashes the ESP itself; never use `erase_flash` to update it.
+Confirm this is the newly purchased C5 with a fresh standard bench build.
+The following command flashes the ESP itself. Never use `erase_flash` to update it.
 
 ```sh
 cd native/esp32
+python3 verify-flash-plan.py build/firmware || exit 1
 idf.py -B build/firmware -p /dev/cu.usbmodemXXXX flash monitor
 ```
 
-A fresh or unarmed board starts a USB serial console without starting the radio.
+A fresh board starts a USB serial console without starting the radio.
 Expected boot result is `rules_self_test=0`. Use:
 
 1. `status` — report free internal heap, largest block, PSRAM size and free PSRAM
@@ -141,7 +238,52 @@ Expected boot result is `rules_self_test=0`. Use:
    measured task-stack high-water mark.
 2. `rules-test` — repeat the synthetic on-device rule test.
 3. `zigbee-start` — explicitly create/resume the independent lab network.
-4. Wait for the coordinator-ready message. `zigbee-join` opens a 60-second
+4. Wait for the coordinator-ready message. For an isolated board with an
+   idle USB prompt, `python3 native/esp32/zigbee-spare.py "$PORT" --console-idle --check-only`
+   checks readiness without opening admission. For the first unpaired spare
+   only, replace `--check-only` with `--join-spare --stage-role test-light`.
+   This opens admission for up to 60 seconds and attempts to close immediately
+   after a single resolved announcement. A rejoin also generates an announcement.
+   Verify the intended device before applying anything. Ambiguous announcements,
+   multiple switchable endpoints, changed network or IEEE identities, and
+   unverified attributes abort selection. Descriptor queries expire after
+   15 seconds and stale callbacks cannot satisfy later queries.
+
+   Use `--last` to inspect the last window again without opening a new one
+   during this boot. The helper never switches a lamp. Without `--stage-role`
+   it does not stage a plan. For an existing topology supply
+   `--expected-revision REVISION` from the last reviewed `config-show`.
+   The default is zero for an empty board. The helper checks the revision,
+   available slots, role and pending plans before admission. The board's
+   `zigbee-plan REVISION ROLE SHORT ENDPOINT PROFILE` requires one resolved
+   announcement from a closed window, repeats the attribute probe and
+   appends one device in Rust. It preserves current bindings, disabled
+   entries and color settings, rejects bridge ID collisions and leaves
+   existing plans intact. The helper checks the full candidate against
+   the original configuration plus that device and verifies its digest.
+   Review the digest, role, confirmed profile, and effective curve.
+   Apply separately with `config-apply REVISION SHA256` within five minutes or
+   discard with `config-cancel`. Verify with `config-show` before testing
+   `matter-bridge-zigbee-check --all`. No controller activation is implicit.
+
+   When the saved imported automatic controller is running,
+   use `--resume-controller --expected-revision REVISION` with `--check-only`
+   to verify readiness without opening admission or stopping the worker.
+   A temporary wheel trial must be inactive. If a passive wheel is saved,
+   its subscription must be live. This mode expects Zigbee resume enabled.
+   With `--join-spare`, the worker continues during admission. Only a
+   resolved candidate allows a pause after the window closes. With `--last`,
+   no new admission window is opened. The helper rechecks identity before
+   inspection and attempts to restore the saved worker even on a failed
+   probe. It checks fresh samples for every enabled lamp and outlet, all
+   mapped wheels and any saved passive subscription after restoring. A USB disconnect or host crash can interrupt
+   recovery. If interrupted, inspect `matter-status`, `config-show` and
+   `boot-status` before restarting the same saved revision with `boot-start`.
+   A staged append is never applied by this helper. Review separately,
+   stop the worker and confirm idle before applying. A topology change
+   requires a new protected boot plan before automatic operation resumes.
+
+   For manual enrollment, `zigbee-join` opens a 60-second
    window. Pair **only a spare Zigbee lamp**, not a device still on the IKEA hub.
 5. `zigbee-close` closes the join window early. Use the short address announced
    in this session with `zigbee-find 0x1234` (synthetic example).
@@ -156,12 +298,17 @@ Expected boot result is `rules_self_test=0`. Use:
    Never store short addresses as durable identities. This manual test does not
    correlate a readback to a prior request; run just one operation at a time.
 7. To test the actual rules with this one explicitly selected lamp, enter
-   `zigbee-watch 0x1234 1 white` (or `level` for a dimmable non-white lamp,
-   `outlet` for on/off only). The coordinator resolves the short address to
+   `zigbee-watch 0x1234 1 white` (or `rgb` for a lamp with readable XY color
+   and color mode, `level` for brightness only, `outlet` for on/off only).
+   The coordinator resolves the short address to
    the device's stable IEEE identity for the session and re-resolves it before
    every request. It polls every two seconds and requires a complete baseline
    before issuing any command. `zigbee-watch-status` shows readiness.
    For white mode the lamp must report valid physical color-temperature limits.
+   The `rgb` profile uses the shared sunset curve and transitions to adjustable
+   white at brighter levels when the lamp reports temperature support and valid
+   limits. It confirms the target CIE XY coordinates in XY mode or the target
+   temperature in temperature mode.
 8. Test `zigbee-wheel up`, `zigbee-wheel down`, and `zigbee-wheel power`.
    They are synthetic single-wheel events, not physical Matter subscriptions.
    Expect a Rust command followed by readback confirmation, and a temperature
@@ -187,9 +334,11 @@ Keep the pinned rs-matter commissioner's test-attestation bypass disabled.
 For initial physical tests, use the existing matter.js commissioning path on
 your Mac with its unchanged library defaults, then stop that controller
 before handing its **new lab identity** to the board. No simultaneous use of
-the same fabric identity, and never use the live Pi's fabric. The lab copy
-exists only in ESP RAM for one request; repeated requests re-import it.
-Bench commands do not log the setup code, private key or IPK, or write them to NVS. The optional boot vault below stores only authenticated ciphertext.
+the same fabric identity, and never use the live Pi's fabric. Normal bench requests keep the lab copy only in ESP RAM for the
+duration of the request. They never log setup codes or private material.
+The opt-in boot vault stores authenticated ciphertext. The separate
+[plaintext lab observer](#optional-plaintext-single-lamp-observer-for-an-isolated-test-board)
+is a deliberate single-lamp exception requiring its own plan and apply.
 
 1. With the new C5 on USB, start `wifi-start` at its console. SSID and WPA2/WPA3
    password are entered in hidden prompts (disable terminal local echo).
@@ -204,6 +353,280 @@ Bench commands do not log the setup code, private key or IPK, or write them to N
    monotonic timer over IPv6 loopback before importing any fabric. For radio
    comparison use `wifi-start 5g` (or `2g` / `auto`). Thread reachability generally requires a routable
    IPv6 path via the external border router. Start with Zigbee stopped.
+
+   For an explicitly authorized bench network, `wifi-lab-save` saves the
+   currently connected Wi-Fi settings in **plaintext NVS**, without eFuse
+   provisioning. `wifi-lab-status` reports whether a record is present.
+   On subsequent boots the board starts Wi-Fi from that record when no
+   valid, armed controller record takes precedence. With saved Wi-Fi and
+   an existing ready coordinator, `zigbee-lab-resume on` closes joining and
+   saves a single opt-in flag. Automatic coordinator resume gives the station
+   up to 45 seconds to acquire link-local IPv6 before starting the Zigbee
+   radio. The console remains available during that wait. The board restores
+   only an existing SDK network with joining closed. It never forms one.
+   Inspect with `zigbee-lab-resume`, disable with `zigbee-lab-resume off`.
+   `wifi-lab-forget` removes both records. Radio events `zb_resume` report
+   the immediate SDK result and failure stage. `zb_failure` records the
+   asynchronous failure stage and whether formation was prohibited.
+   A station task retries
+   association with backoff and restarts the Wi-Fi driver after repeated
+   failures, leaving the station configuration in memory. `wifi-status`
+   reports attempts, driver restarts, immediate connect errors and timeouts.
+   When set to automatic, successive recovery restarts rotate between
+   automatic (0), 2.4 GHz (2), 5 GHz (1) and automatic again. With Zigbee
+   active, a timed-out full automatic scan schedules this fallback after
+   the retry delay. A failed last-channel hint still gets a full scan.
+   The 60-second minimum between restarts remains in force. A healthy link
+   stays in place. Explicit band choices remain fixed. `band_policy` shows
+   the requested setting and `active_band` the current scan policy. Automatic
+   selection favors 5 GHz within an 6 dB signal gap. On disconnect, try the
+   last associated channel first using a fast scan. After a failed attempt
+   return to full scanning. Neither hint changes the saved record.
+   The lab record starts only Wi-Fi. Use
+   `wifi-lab-forget` to remove it before the next boot. This does not secure
+   old flash bytes against physical recovery. Use the protected boot vault
+   for credentials that need flash confidentiality.
+   `wifi-lab-band 5g`, `2g` or `auto` lets you try another band with the saved
+   lab credentials and leaves the saved boot setting intact.
+   While disconnected, `wifi-lab-scan` checks which access points advertise
+   the saved network. It reports channels, signal strength and authentication
+   modes without printing network names, hardware addresses or credentials.
+   `restart` invokes the SDK software restart while controller operations are
+   idle. The boot console reports the reset reason for recovery tests. The
+   USB console can re-enumerate during the restart, so reconnect the serial
+   client if its open port disappears. For standalone power and outage testing,
+   power the board independently of the test computer.
+   The Wi-Fi profile enables lwIP's Router Advertisement Route Information
+   Option (RIO) support for Thread prefixes. `wifi-status` reports the number
+   of observed ULA /64 routes. The count can change after association as
+   border-router advertisements arrive.
+   With Wi-Fi ready, `matter-bridge-test` runs a synthetic bridge and a second
+   Matter controller over IPv6 loopback on the ESP. It checks CASE, endpoint
+   discovery of one simulated XY/CT light, one white-temperature light,
+   two dimmable lights and two outlets with sparse
+   endpoint IDs, isolation of their power states, brightness, XY and white temperature changes,
+   and reports task-stack margin. Stage -68 flags an XY write accepted by
+   a white-only endpoint or an unexpected white-temperature readback.
+   Stage -69 flags failure to turn a simulated dimmable light off after
+   a level change. The test rejects out-of-range levels
+   and mismatched confirmations before verifying the next successful write.
+   Before exiting, the test verifies that the bridge has an established
+   controller session (-73), the controller queues exactly one CloseSession
+   through the normal shutdown path (-74), and the bridge actually removes
+   that session within the bounded observation period (-75).
+   Before CASE the test uses rs-matter FabricPersist to serialize the
+   isolated bridge fabric, drops that Matter instance and runs startup on
+   a fresh one. It requires the same node ID, fabric ID and nonempty ACL.
+   The unchanged controller discovers the restored bridge by compressed
+   fabric ID and node ID before CASE. Two additional private IPv6 UDP sockets
+   exchange DNS-SD queries and replies on loopback. The adapter suppresses
+   announcements and requires an exact match for the expected loopback
+   address and port before using the discovered destination. No multicast
+   packets leave the board. Stages -63 through -67 indicate socket allocation,
+   mDNS worker failure, resolution failure, timeout or address mismatch.
+   Stages -59 through -62 indicate persistence, snapshot decoding,
+   startup or identity/ACL mismatch. The default diagnostic keeps its snapshot in RAM.
+   With routing stopped and Wi-Fi ready, `matter-bridge-test stage`
+   saves both synthetic identities in an isolated encrypted bridge_probe record
+   before CASE. After restarting, pause routing again and run
+   `matter-bridge-test verify` to require both saved identities and ACLs.
+   Use `matter-bridge-test clear` to remove only this test record. Neither
+   mode commissions a LAN bridge or changes household pairings.
+
+   The separate protected snapshot adapter targets the bridge_v1 blob
+   in lh_vault with a dedicated HMAC domain. It requires an already
+   provisioned hardware key. It is not enabled for lab boot or the
+   loopback test. The experimental bridge service supports a timed first
+   commissioning window and a closed restart with saved state. To enable
+   it on the LAN, the firmware still needs to supply device attestation
+   credentials and sockets and manage the service lifecycle. Apple Home
+   commissioning remains untested. No eFuse is programmed by this test.
+   The controller also subscribes to one lamp's OnOff attribute. Two
+   changes made outside Matter must arrive as unsolicited reports with
+   the expected path, subscription ID, state and changed data version.
+   The bridge samples existing observations every 250 ms, skipping busy
+   locks without initiating additional Zigbee requests. A change to power,
+   level or color invalidates its cluster. Loss or recovery of a previously
+   observed endpoint invalidates the entire endpoint. This diagnostic
+   reserves one subscription and creates no advertised accessory or Zigbee write.
+   The standard firmware also accepts `matter-bridge-test offline` with
+   Wi-Fi stopped and Zigbee inactive. It uses the SDK's non-radio entropy
+   source for that isolated test and releases it before returning.
+   With Wi-Fi and the Zigbee coordinator ready, and managed routing stopped,
+   `matter-bridge-zigbee-check ROLE` reads a configured direct Zigbee endpoint
+   through authenticated Matter loopback. Use `matter-bridge-zigbee-check --all`
+   to inspect all enabled direct Zigbee endpoints together on one fabric.
+   An empty selection or any failed binding fails the test. The probe
+   releases the acquired watches on exit. It checks the projected Matter
+   endpoint and device ID, reads power and (for lamps) brightness from
+   a fresh Zigbee observation, and exposes no write commands. Outlets
+   omit LevelControl. White-only lamps also expose ColorControl with
+   the measured physical limits and current temperature in mireds.
+   The test exercises MoveToColorTemperature at both limits, rejects
+   mismatches and invalid targets, and verifies that changing temperature
+   while off leaves the lamp off and its temperature unchanged. The Zigbee
+   adapter checks that the lamp is still on when verifying the command.
+   RGB probes use the current Zigbee snapshot to distinguish XY-only lamps
+   from XY lamps with physical color-temperature limits. The probe exposes
+   the corresponding ColorControl features alongside a dimmable or
+   temperature-light descriptor. It does not claim full Extended Color
+   Light support. Hue/saturation mode is not handled by the Zigbee bridge.
+   The test passes XY coordinates directly to the adapter without an sRGB
+   conversion. A successful write requires fresh confirmation of power,
+   mode and the exact coordinates or temperature. In XY mode the inactive
+   temperature is represented by zero. The real-device probe is read-only.
+   For brightness the bridge prototype supports MoveToLevel and
+   MoveToLevelWithOnOff for levels 1–254 with transitions of 0–10 deciseconds.
+   Plain MoveToLevel ignores an off light without sending a command or
+   issuing a write ticket. An on light receives the Zigbee level command
+   without OnOff. Stages -70 through -72 check the off case, rejected
+   mismatched confirmation, and successful dimming while on. A null
+   transition uses 0.2 s. The bridge rejects longer transitions and
+   unsupported option masks. Readback follows the transition and must
+   confirm both power and the requested level. Continuous movement and
+   Apple Home commissioning are still pending.
+   `wifi-udp-probe IPV6 PORT` separately checks three datagrams
+   against a local IPv6 echo listener for radio-coexistence diagnosis.
+   The coordinator enables Wi-Fi/802.15.4 arbitration at the SDK startup
+   signal before starting network initialization. Use `radio-sample` before
+   and after `zigbee-start` to compare FreeRTOS idle microseconds over a
+   1.5-second interval, available internal memory, largest contiguous block,
+   PSRAM and low-water marks. Compare the echo listener's receive count
+   with the ESP's confirmed returns to localize any packet loss.
+   For a read-only recovery test use the lab transfer action `monitor`
+   with one RGB-capable Matter endpoint. It runs the managed lamp lane
+   and discovery for up to three minutes with an in-memory topology,
+   no wheel subscriptions and no command dispatcher. Wait for
+   `matter-status` to show a fresh lamp mask of `0x0001`. On an isolated
+   test board, `wifi-lab-drop` disconnects the station once without changing
+   the AP or saved credentials. Check that the mask clears and returns
+   after IPv6 recovers, and verify `zigbee-status` and the UDP probe again.
+   A busy read can briefly clear the mask. Confirm the disconnect with
+   `wifi-status` and the increased connect attempt count. Use `matter-stop`
+   for early exit. This does not simulate loss of USB power or router reboot.
+   Alternatively, use `monitor-bridge` with that same single RGB endpoint.
+   After the first verified lamp sample, the same controller task runs
+   the six-device synthetic bridge test once on separate loopback sockets
+   and an independent temporary fabric. The live lamp remains read-only.
+   Inspect `radio-log` for repeated `bridge_sample` entries between
+   `bridge_start` and a successful `bridge_result`. A successful bridge
+   result alone says nothing about lamp freshness. Wi-Fi loss drops the
+   test sockets and a new test starts after controller recovery. The
+   three-minute monitor deadline covers all retries. Stop with `matter-stop`.
+   For the same read-only test against real Zigbee devices, use
+   `monitor-zigbee --bridge-revision REVISION` with the reviewed, applied
+   revision from `config-show`. The console syntax adds the revision after
+   the vendor ID. The board refuses a missing or stale revision before
+   prompting for the lab identity and checks the revision again every time
+   the controller acquires its Zigbee watches. All enabled direct Zigbee
+   devices must pass the same checks as `matter-bridge-zigbee-check --all`.
+   No synthetic fallback is used. A zero bridge result verifies the physical
+   reads through local Matter loopback. Check the separate sample count for
+   overlapping live Matter reads. The test exposes no LAN accessory.
+   The C5 takes one SDK software reset before initialization when the reset
+   source is a USB peripheral reset. The power-on and software reset paths
+   skip that step. Router solicitations are scheduled 4 and 40 seconds
+   after link-local readiness. A missing ULA route at single-lamp startup
+   or a CASE timeout without a matching route can request up to three
+   extra refreshes per association. All five refreshes share a 10-second
+   minimum spacing. A LAN address may precede the Thread route. The
+   first address with a live route hint gets priority, with other addresses
+   retained for fallback. Every address still requires authenticated CASE.
+   Offline Wi-Fi waits and a full 20-second watchdog cycle reset the Matter
+   retry delay. Short online failures still back off to 30 seconds.
+   On loss of Wi-Fi readiness, the managed controller discards its UDP
+   socket and sessions, then reconnects through the current interface.
+
+   `radio-log` reads a volatile ring of 96 events. Each record contains an
+   event number, milliseconds since boot, a fixed label and two integers.
+   Use the filtered USB collector only at an idle prompt, outside any hidden
+   input session. Keep captures outside the repository.
+
+   ```sh
+   python3 native/esp32/radio-log.py "$PORT" --console-idle --samples 10 --interval 3
+   ```
+
+   | Event | a | b |
+   | --- | --- | --- |
+   | connect, driver_start | SDK result | scan band policy |
+   | cancel, driver_stop | SDK result | attempt or restart count |
+   | associated | channel | authentication mode |
+   | disconnected | SDK reason | RSSI |
+   | channel, authmode | previous | current |
+   | scan | scan status | result count |
+   | scan_hint | SDK result | last channel or 0 for full scan |
+   | heap | free internal bytes | largest internal block |
+   | link_local | ready | interface index |
+   | global_ip, routes | address present or route count | unused |
+   | ip6_request | SDK result | attempt since loss of link-local |
+   | ip6_recover | disconnect result | ms without link-local |
+   | discovery | usable addresses including fallback | lookup duration in ms |
+   | peer_route | 1 matching RIO, 0 unknown, -1 previously lost | wait in ms |
+   | case_start | zero-based candidate index | unused |
+   | router_refresh | interface index | unused |
+   | zb_resume | task start result | immediate failure stage |
+   | zb_failure | failure stage | resume only |
+   | zigbee_ready | channel | unused |
+   | transport | controller return code | unused |
+   | auto_sample | level or -1 for off | active mode (HS 0, XY 1, white 2) |
+   | auto_value | hue, X or mired | saturation, Y or 0 |
+   | auto_color | 1 white, 2 RGB, negative if unconfirmed | command and readback ms |
+   | level_probe | 1 accepted, -1 unconfirmed | command duration ms |
+   | bridge_start | 0 synthetic, 1 configured Zigbee | unused |
+   | bridge_sample | consecutive read count during test | ms since previous sample |
+   | bridge_result | loopback result (0 success) | elapsed ms |
+   | case_result, lamp_read | result (0 success, -11 timeout) | elapsed ms |
+   | wheel_discovery | candidate count | elapsed ms |
+   | wheel_case_start | zero-based candidate index | unused |
+   | wheel_case_result | CASE result | elapsed ms |
+   | wheel_subscribe | 0 success, -3 exchange, -1 subscription, -11 timeout | elapsed ms |
+   | wheel_command | trial level 1, power 2, negative on failure | first input to response ms |
+   | wheel_readback | trial 1 confirmed, -1 unconfirmed | first input to readback ms |
+   | case_close | CloseSession reports queued locally | live CASE sessions selected |
+
+   On an explicit managed stop with the transport running, the controller
+   drops its application tasks, then sends a standard CloseSession on each
+   active CASE session of its fabric. The entire drain is capped at 750 ms.
+   These reports have no acknowledgement. A counter cannot prove delivery.
+   Link loss and abrupt power cuts still require normal session recovery.
+
+   The ESP-IDF build runs `prepare-transport.py` to apply a local receive
+   fix to the checksum-pinned rs-matter-transport 0.5.1 archive. Upstream
+   drops standalone CloseSession with NoExchange before handling the status.
+   For an encrypted CASE initiator CloseSession only, after normal packet
+   validation and replay checks, pass this status to the library's existing
+   close handler. No application exchange is allocated. The Cargo path
+   override is confined to this firmware build. Host builds and the global
+   cache stay unchanged. Recheck the loopback test before updating the pin
+   or removing this compatibility fix.
+
+   The managed wheel lane allows 15 seconds per CASE attempt. Lamp lanes
+   keep their independent eight-second deadline. CASE result categories
+   include timeout (-11), network (-12), no shared root (-13), authentication
+   (-14), busy (-15), invalid response or peer failure status (-16), protocol
+   (-17), state (-18), session (-19), exchange (-20), buffers (-21),
+   data (-22), time (-23), address (-24) and unclassified (-4). These
+   categories do not identify a specific root cause on their own.
+
+   The collector detects reboots using a per-boot random tag and reports
+   missing event sequence numbers as `radio_gap`. After 30 seconds without
+   link-local IPv6 the station requests reassociation at most once per
+   120 seconds. It keeps retrying address creation every five seconds.
+   By default, a topology without wheels omits the rules dispatcher and
+   runs read-only. The protected `boot-behavior-plan` auto mode below
+   explicitly enables color adjustments without wheel input. Both paths
+   keep the normal identity checks.
+
+   For 30 seconds after losing a station, the managed controller can wait
+   up to 2.5 seconds for the first candidate's previously advertised /64.
+   Ordinary LAN addresses and unknown prefixes proceed immediately. This
+   hint never selects a gateway or replaces CASE authentication.
+
+   A lamp event records the first read of a session or a failed read.
+   A successful connect call means the driver accepted the request. Look
+   for association, link-local readiness, CASE and a successful lamp read
+   before counting an end-to-end recovery. A cancellation can itself yield
+   a disconnect event. Sequence numbers restart on reboot.
 2. On the Mac, in a **new terminal** at the repository root, create a private
    independent lab directory. The supplied synthetic configuration has a
    lamp role `reading-lamp` and wheel role `living-room-wheel`.
@@ -247,14 +670,67 @@ Bench commands do not log the setup code, private key or IPK, or write them to N
    `down`, `toggle` (one synthetic wheel event through the Rust engine).
    The bench refuses incomplete white observations or out-of-range values and
    confirms the resulting level, power and adaptive temperature by reading
-   the device again. If the light is in RGB mode use a white-capable lamp in
-   white mode instead. Nonzero failures are stage codes, not promises of a write.
+   the device again. Use the read-only `rgb` action for a color-capable lamp.
+   It reports power, level and the active channels. Mode 0 reports hue and
+   saturation, mode 1 reports X and Y, and mode 2 reports mireds in the
+   first field. The range gives the lamp's physical temperature limits.
    For a BILRESA, use its address, role `living-room-wheel`, endpoint argument
    `1` (ignored for watch), and action `watch`. After the subscription succeeds,
    turn and press the remote for 60 seconds; new authenticated events are
    reported without driving any lamps. Priming/historical data is ignored;
    duplicate event numbers are suppressed. At most 32 events in each report
    exchange are printed, with no automatic reconnect in this bench command.
+
+   For a joint test with an already authorized imported single-lamp automatic
+   controller, stop the route and wait for idle. Use `boot-watch REV NODE`
+   with the public wheel node ID from that same offline fabric. Leave the
+   original wheel controller in service. The ESP starts its existing lamp
+   rules and subscribes to this one wheel via operational discovery and CASE.
+   The passive receiver counts complete, authenticated, deduplicated events
+   and cannot enqueue commands in observation mode. `matter-status` reports
+   `passive_wheel_live` and `passive_events` separately from the mapped
+   wheel mask. A live subscription alone cannot prove physical wheel input.
+   With a live subscription or prior reports, each `passive_position`
+   row gives cumulative up/down steps and single presses for one of the
+   three positions. Endpoints 1/2/3 are up/down/press for position 1,
+   4/5/6 for position 2 and 7/8/9 for position 3. The shared Rust decoder
+   counts an initial step immediately and adds only new steps from later
+   cumulative reports. A single completed press increments `press` once.
+   Compare counter differences before and after each physical gesture.
+   These are inputs only. They do not measure actuation or visible latency.
+   Reconnection clears unfinished gestures and resubscribes. The counters
+   reset on a new worker and never write event history to device storage.
+   End with `matter-stop`, wait for idle, then `boot-start REV` to return
+   to normal operation and check for a fresh lamp sample. The test writes
+   no mappings, boot records, controller keys or peer reservations.
+
+   For persistent observation, start from an imported automatic boot with
+   explicit Zigbee resume, a single enabled Matter lamp and no mapped wheels.
+   First verify the peer using the temporary test above. Stop the worker and
+   stage `boot-watch-plan REV NODE` using that same fabric's public wheel node.
+   Inspect the revision, node, Zigbee resume, zero wheel routing and the exact
+   plan ID. Use `boot-apply REV PLAN_ID` and check `boot_passive_node` in
+   `boot-status` before a separate start or restart. This option is sealed
+   inside the existing encrypted record and is revalidated at startup.
+   Check for both a fresh lamp and a live passive subscription. To remove it,
+   stage `boot-watch-plan REV off`, review and apply as above before changing
+   the behavior policy. Rebinding to a new topology drops the passive listener
+   so a mapped wheel can take over without duplicate processing.
+
+   **Temporary direct control test.** Check that the selected position on
+   the source controller maps both dim and power to the one observed lamp.
+   Verify the exact revision and node, fresh lamp, current subscription and
+   `wheel_trial_position=0 remaining_ms=0`. Suspend competing wheel actions
+   with an independent timed restoration before enabling the trial.
+   `matter-wheel-trial REV NODE POS` permits that position only (1–3) for
+   75 seconds using the normal Rust rules. The temporary route is RAM-only.
+   An invalid binding, wrong position, stale input, lost lamp freshness,
+   lost subscription or worker restart prevents further dispatch. Each
+   arming has a distinct generation. An active trial cannot be extended.
+   `matter-wheel-trial off` cancels it early. Check the inactive status,
+   allow in-flight writes to finish, restore the original controller and
+   confirm its runtime health. A command acknowledgement is distinct from
+   readback and from a physical indication of visible latency.
 
 5. Reopen serial monitor and repeat `status`, compare heap high-water marks,
    then separately test Zigbee coexisting with Wi-Fi. `wifi-stop` stops the
@@ -355,7 +831,12 @@ snapshot as input. Create a separate mapping based on confirmed Matter node IDs,
 Zigbee IEEE identities, endpoints and verified capabilities. The synthetic
 [mapping example](examples/migration-mapping.example.json) and
 [public inventory example](examples/migration-inventory.example.json) correspond to
-`examples/devices.example.json`. Use the inventory format with the real lab
+`examples/devices.example.json`. A direct Zigbee lamp mapping may specify an
+integer `bridgeEndpoint` from 2 through 65534 to reserve an existing Matter
+endpoint ID or resolve a collision. Unspecified bridge IDs are derived from
+the Zigbee IEEE address and endpoint. Disabled lamps retain their IDs.
+
+Use the inventory format with the real lab
 board only after commissioning the intended spare devices. Copy only the
 specified public result lines (not full serial logs) into a private file:
 
@@ -363,9 +844,11 @@ specified public result lines (not full serial logs) into a private file:
 - `matterInspections`: one array of lines per `fabric-inspect NODE`, including
   the declared endpoint count, every endpoint line and the matching complete
   line. It performs authenticated readbacks for lamp profiles, without writes.
-  A higher verified profile also establishes the lower profiles. White requires
-  the actual current temperature mode and complete readback; a descriptor alone
-  is insufficient. Switch endpoint presence is checked for wheel groups, but
+  Both `white` and `rgb` establish `level` and `outlet` support. Each color
+  profile needs its own readback. White requires active temperature mode.
+  RGB requires both `rgb=yes` and `verified=rgb` for the same endpoint.
+  Older records without the RGB field retain their original profiles.
+  Switch endpoint presence is checked for wheel groups, but
   the actual physical up/down/press event behavior still needs testing.
 - `zigbeeNetwork`: the single result line from `zigbee-network-identity` (or
   `null` if no Zigbee mapping is needed). This is a public network token, not
@@ -419,6 +902,31 @@ the board's plan command before applying; nothing is staged or activated by
 the converter. Do not copy the existing fabric or network credentials into
 the mapping.
 
+
+### Move one wheel while other lamps are still on the old controller
+
+Use a fresh agent config snapshot, the JSON object from the board's
+`config-show`, and a private binding file such as
+`{"id":"living-room-wheel","node":"201"}`. Use the confirmed operational
+node on the same fabric as the running ESP controller. Verify its role and
+all nine Switch endpoints independently. This offline draft cannot check
+fabric membership or detect a swapped device.
+
+```sh
+umask 077
+node native/esp32/migrate-wheel.mjs .local/source.json .local/current.json .local/binding.json > .local/wheel-draft.json
+```
+
+The report on stderr lists candidate positions and missing targets. A
+position waits for every dim and power target, including switched outlets.
+Rerun after adding more lamps. Existing assignments must agree with the
+source. A missing color profile uses the default curve. Review the board
+plan against the same revision, check the exact echo and unchanged curve,
+and use `config-cancel` for a rehearsal. Keep competing control disabled
+before activating a mapping. Applying a changed topology requires a new
+boot authorization for that revision. Review the removal of the passive
+listener during rebind and verify the mapped subscription after startup.
+
 ### USB helper synchronization
 
 Both `lab-transfer.py` and `topology-transfer.py` first send Ctrl-C and wait for
@@ -444,7 +952,7 @@ Zigbee/Matter lamp groups. Limits are 16 lamp endpoints, eight wheels and 24
 distinct Matter nodes (32 SDK session slots), **software limits, not verified
 radio/heap capacity**.
 A lamp has a unique ID, transport-specific stable identity, endpoint and
-`white`, `level` or `outlet` profile; `enabled: false` disables a target.
+`white`, `rgb`, `level` or `outlet` profile. Set `enabled: false` to disable a target.
 Zigbee IEEE IDs are 16 hex digits in human-readable MSB-first order. Matter
 node IDs are decimal strings. The IPv6 `address` is optional (a fallback
 if DNS-SD fails); optional `port` (default 5540) applies to that hint. Each wheel has exactly three positions with independent
@@ -545,6 +1053,14 @@ Matter controller stopped:
 - `fabric-status` reports `owned_fabric_record` (0 absent, 1 authenticated,
   -1 unavailable/corrupt), public local node/vendor IDs, and peer-state counts
   if present.
+- `fabric-check` runs with Wi-Fi up and the controller stopped. If no
+  issuer exists it generates a temporary test fabric in RAM, seals and
+  opens its issuer record with the hardware-backed vault and checks the
+  issuer key, certificate chain and controller identity. A stored record
+  must pass verification directly. A corrupt record never triggers a
+  replacement. Check `issuer_check=passed`, the source and each worker's
+  remaining stack in bytes. `persisted=0` means the check performed no
+  persistent writes. This test never opens commissioning or starts routing.
 - `fabric-create VENDOR_ID` creates the independent fabric once. Use the
   intended commissioner vendor ID, not a lamp manufacturer's ID. For an
   isolated prototype, use the Matter test vendor ID 65521. This neither
@@ -625,8 +1141,53 @@ The onboarding parser uses the pinned Matter pairing APIs for standard
 through the existing hidden-console input and held in wiped memory.
 Commissionable discovery uses the short or full discriminator as appropriate,
 requires one matching open window, rejects ambiguous results and filters IPv6
-candidates. A QR VID/PID must match the attested device before issuance.
+candidates. A completed empty search gets one additional 7.5-second pass
+after 500 ms. Ambiguous results never trigger a retry. Within one matching
+instance, a known Thread route is preferred over other address hints.
+A QR VID/PID must match the attested device before issuance.
 The on-network route rejects BLE-only QR codes and non-standard commissioning flows.
+
+### Review Matter assignments before migration
+
+Use `node native/esp32/prepare-matter.mjs SOURCE.json REVIEW.json` with
+a private Pi agent snapshot and a private review document containing
+`evidence` (the collector output) and `assignments` (a list of role
+`id` and decimal-string `node` pairs). An empty assignment list is
+valid for planning. The offline worksheet keeps unresolved gateway targets,
+both action groups per wheel position and the effective color curve. Each
+assigned role requires an inspected confirmed peer. Ambiguous lamp endpoints,
+missing Switch endpoints and duplicate nodes are refused. The worksheet
+assumes a distinct Matter device per role. It is never a firmware topology.
+Keep all inputs and outputs outside Git and use the full migration checks
+before applying any configuration.
+
+### USB handoff from an imported single-lamp controller
+
+For an isolated prototype with an armed imported RGB lamp, automatic color,
+closed Zigbee resume, no wheels, and a separately verified board-owned issuer,
+run a read-only preflight at a blank console prompt. Replace the example revision
+with the actual value from `config-show`.
+
+```sh
+python3 native/esp32/usb-pairing.py --port "$PORT" --console-idle --expected-revision 1
+```
+
+To commission one additional authorized on-network accessory, independently
+verify the host UTC clock and open a fresh sharing window on that accessory.
+Append `--pair --verified-host-clock` to the same command in a local terminal.
+Enter the manual code only at the hidden prompt. Do not pipe it or pass it as
+an argument. The helper rechecks the revision and ledger, pauses the running
+controller, verifies the stored issuer, sets commissioning time and submits
+only at the exact hidden firmware prompt. It requires a newly confirmed peer
+before starting a read-only endpoint inventory. It never applies a topology,
+replaces the boot identity or retries an ambiguous pairing. Public inventory
+lines are household-specific and belong outside Git.
+
+The helper attempts to resume the prior controller even after an operation
+failure. If USB is lost or the resume check fails, inspect `matter-status`,
+`fabric-operation-status` and `fabric-peers` before any new operation.
+After the worker is idle, check `boot-status` and the revision before using
+`boot-start REVISION` on a stopped controller. Do not repeat a pending pairing.
 
 ### Isolated on-network commissioning (experimental)
 
@@ -638,7 +1199,12 @@ A local serial terminal is still needed for the hidden prompt (disable local ech
 Submit only one field at a time and wait for each hidden prompt. A timeout or
 cancellation requires restarting the command, not pasting into the REPL.
 
-1. `fabric-status` / `fabric-create 65521` (once, isolated lab fabric only).
+1. Use `fabric-status` and `fabric-check`. Only on an empty isolated
+   prototype, create the issuer once with `fabric-create 65521`.
+   Confirm `fabric-check` reports `source=stored` and verify the peer
+   count with `fabric-peers`. A separate imported boot identity remains
+   active until an explicit transition. Resume the saved controller
+   with `boot-start REVISION` if postponing commissioning.
 2. Obtain the correct current UTC epoch from a trusted independent clock and
    run `commission-time-set UNIX_SECONDS`; `commission-time-status` checks
    the 20-minute, current-boot validity window. Do not use an approximate or
@@ -678,6 +1244,19 @@ request, 10 evidence acquired, 11 DAC revocation verification, 12 PAI
 revocation verification, 13 revocation checks passed. The latter is not
 proof that the complete attestation or pairing succeeded. It never prints
 setup material, payloads or trust URLs.
+
+For transport diagnostics, pause the controller, verify UTC as above and
+use `dcl-probe PATH` with a public MainNet certificate or revocation-point
+path. It reserves 48 KiB of internal memory to simulate the pairing stack.
+It does not enroll a peer or install a trust anchor. Poll `dcl-status` until
+`dcl_error` changes from -1. Check both the transport result and HTTP status.
+HTTP 404 means the requested resource was unavailable and cannot establish
+revocation coverage. A 200 response alone does not establish trust either.
+The last lookup's elapsed milliseconds, body length, TLS errors, internal
+largest block before HTTPS and remaining worker stack are numeric only.
+Resume the saved controller and confirm a fresh read before leaving the lab.
+Use the PSRAM-aware mbedTLS default allocator in existing SDK configurations
+as well as new builds to avoid forcing large TLS records into internal RAM.
 
 The DCL provider uses the ESP-IDF verified HTTPS CA bundle with certificate
 validity checks; it does not follow redirects or accept alternate/testnet
@@ -754,6 +1333,77 @@ Remaining production gates:
    migrate household devices or retire the live Pi/gateway until all
    applicable physical gates pass.
 
+## Optional plaintext single-lamp observer for an isolated test board
+
+This is a lab exception only. Anyone with flash access can copy the
+operational private key and IPK and may be able to control the lamp even
+though the firmware only reads it. Never use a household controller
+identity, an issuer, or a fabric shared with other devices. The board
+cannot enumerate what else a controller is entitled to access. Verify
+the separate offline test fabric has exactly one commissioned lamp.
+No setup code is stored. The protected boot flow below remains separate.
+
+1. With saved lab Wi-Fi, test the isolated identity in RAM. Stop the
+   controller and verify a single enabled RGB Matter lamp and no wheels
+   in the accepted configuration. Check `matter-lab-status`.
+2. Run `matter-lab-plan REV LOCAL PEER VENDOR` with public identifiers.
+   Check the plaintext warning, revision, read-only mode and topology
+   SHA-256 against the exact saved JSON. No secrets are staged.
+3. Only with explicit approval for plaintext storage, use
+   `matter-lab-apply REV LOCAL PEER VENDOR TOPOLOGY_HASH` within five
+   minutes and enter the isolated operational identity through the hidden
+   prompts. Do not pipe secrets through shell arguments, files or logs.
+   The command verifies the identity and committed bytes and never
+   overwrites an existing record. Recheck status after any interrupted
+   transfer. Activation occurs on reboot.
+4. Verify `matter-lab-status`, `matter-status`, a successful `lamp_read`
+   event and a fresh lamp mask after restart without reimporting anything.
+   Stop with `matter-stop` and wait for idle before maintenance. Resume
+   without reboot or reimport using `matter-lab-start REV`. Remove the record
+   with `matter-lab-forget` and verify status before provisioning a
+   protected controller. Logical deletion cannot guarantee physical
+   erasure of old flash pages. Revoke the isolated fabric at the lamp
+   when retiring this test. Forgetting Wi-Fi alone does not erase it.
+
+### Adding Zigbee endpoints to the running lab setup
+
+Stop the reader before using the spare-device helper. Use the existing
+revision even for the first Zigbee device. Review each plan and commit one
+verified endpoint at a time. The plan and apply steps never start a task.
+The original observer record stays unchanged. Its single Matter peer,
+endpoint, address and profile must remain identical. The firmware checks
+the digest of the reconstructed original compact JSON, the exact append
+format, the number of additions against the revision delta, and the
+absence of wheels and other Matter endpoints at startup and reconnect.
+A noncanonical original document can still run at its original revision
+but cannot be reconstructed after additions. A matching layout alone
+does not establish which physical device joined. Check the actual probe
+and network evidence before accepting each new configuration.
+
+`matter-lab-status` reports the saved base revision. For a compatible
+extension it also reports `lab_reader_topology` and `zigbee_lamps`.
+Use the current **topology** revision for the following commands while
+the reader is stopped and Wi-Fi is ready.
+
+- `matter-lab-start REV` resumes background readback for all accepted
+  endpoints. Bit zero of the fresh mask identifies the original Matter
+  lamp. Higher bits follow the appended Zigbee slots.
+- `matter-lab-start REV zigbee` additionally runs one local read-only
+  bridge contract test for the configured physical Zigbee endpoints.
+  It requires at least one such endpoint. Probe cleanup leaves the
+  reader's watches active. Check `bridge_result` and the fresh mask.
+- `matter-lab-start REV loopback` instead probes synthetic endpoints.
+  Both probes use private loopback sockets. Neither advertises on the LAN.
+  A transport interruption cancels the one-shot test. Restart the test
+  explicitly if no result arrived. Normal boot never requests a probe.
+
+For the isolated reader only, a saved ULA gets up to eight seconds for
+an initial route advertisement during the first 45 seconds of uptime.
+After that initial wait the controller proceeds with discovery even
+without a matching advertisement. Twenty seconds without a lamp sample
+recycles the isolated Matter transport via its normal backoff. Other
+managed lamps and wheel subscriptions do not use this watchdog.
+
 ## Opt-in encrypted boot recovery (after the baseline hardware tests)
 
 The new `lh_vault` NVS partition (64 KiB at 0x650000) is separate from the
@@ -813,6 +1463,39 @@ for a synthetic hardware crypto smoke test (no persistent writes).
    remaining lifetime; `boot-cancel` discards it. After five minutes or
    replacement, the old ID cannot be applied. `boot-status` should report
    `record=1 armed=1`. Applying does not restart the service.
+
+   To change behavior while keeping the authenticated identity and topology,
+   stop the controller and use
+   `boot-behavior-plan REVISION auto|default resume|topology`. Inspect the
+   revision, `auto_color`, `zigbee_resume` and plan ID before a separate
+   `boot-apply REVISION PLAN_ID`. Check the flags with `boot-status`.
+   `resume` also resumes a previously formed closed coordinator network with
+   no Zigbee lamps configured. `topology` uses only topology requirements.
+   `default` without wheels observes only. Configured wheels normally
+   enable rules. `auto` enables the Rust color rules even without wheels,
+   polling 250 ms after each completed read. Assign a single color writer
+   to each affected lamp and check the effective curve before starting.
+   The first sample after reconnect establishes a baseline. A color change
+   alone does not trigger correction. Review the affected lamps again when
+   rebinding to an expanded topology.
+
+   For a migration, verify encrypted readback before removing old lab entries
+   with `matter-lab-forget` and `wifi-lab-forget`. Check both lab statuses
+   before restarting. Logical deletion cannot sanitize old flash pages.
+
+   A single automatic RGB Matter lamp without wheels also supports the USB
+   diagnostic `matter-level-test REVISION EXPECTED_LEVEL TARGET_LEVEL`.
+   This changes real brightness. Use only on an authorized, already lit lamp.
+   A queued request expires within two seconds and needs another matching
+   live sample. Only the resulting Matter readback feeds the normal rule.
+   Restore the original level and verify the resulting color. In `radio-log`,
+   `auto_sample` reports level (-1 if off) and mode (0 HS, 1 XY, 2 mired).
+   `auto_value` gives that mode's two components (second zero for mired).
+   `auto_color` reports confirmed white (1) or RGB (2) and write plus
+   readback duration in ms. Negative values indicate unconfirmed writes.
+   The event `level_probe` records the level command response (1 accepted,
+   -1 unconfirmed) and duration in ms. Only a separate read confirms a change.
+
 4. Power-cycle the board. It should start Wi-Fi, resume an existing Zigbee
    network without forming or opening joining, reconnect to operational
    Matter nodes, rebuild fresh baselines, and resubscribe to remotes. If
@@ -853,11 +1536,11 @@ fabric identity. Physical tests are required before migrating any real lamps.
 | Milestone | Status |
 | --- | --- |
 | Share rules, no_std archive, bounded routing and C ABI | Host tested |
-| ESP-IDF C5 cross-build and link | Passed (ESP-IDF 5.5.1, actual C5 RISC-V ELF and binary) |
+| ESP-IDF C5 cross-build and link | Default and BLE profiles passed on ESP-IDF 5.5.6, including both offline flash-plan checks. |
 | Boot and heap/PSRAM measurement | Pending board |
 | New lab Zigbee network and OnOff read/write | SDK adapter compiled; hardware tests pending |
 | Zigbee stable identity, level/white polling, writes, Rust dispatch | 16 managed slots compiled; bench and managed mock tests passed; physical pending |
-| Wi-Fi, IPv6, CASE reads/writes and white-rule commands | Cross-built and linked; temporary lab fabric and explicit IPv6; hardware pending |
+| Wi-Fi, IPv6, CASE reads/writes and white-rule commands | Standalone Wi-Fi and IPv6 verified on C5, including a CASE read from a Thread lamp via a HomePod; using a temporary lab fabric. Write, outage recovery and simultaneous Zigbee acceptance remain open. |
 | Operational Matter DNS-SD | Built-in resolver linked; host packet/identity and address policy tests pass; hardware pending |
 | Device-key-protected boot vault and recovery | Cross-built; host authenticated origin, exact topology digest, plan ID and offline boot tests pass; hardware key provisioning and reboot pending |
 | On-board commissioning and production security profile | Experimental on-network and optional BLE implementation; host trust tests; physical production-device, radio and security gates pending |
@@ -866,7 +1549,7 @@ fabric identity. Physical tests are required before migrating any real lamps.
 | Revision- and digest-checked topology config and NVS | Linked; parser, plan expiration and NVS failure tests pass; reboot/power-loss testing pending |
 | Authenticated network pairing and registration | Experimental mTLS API and SSH host bridge; mobile app integration and physical acceptance pending |
 | Signed update and rollback | Pending |
-| Concurrent radio stress, restart and prolonged physical test | Pending |
+| Concurrent radio stress, restart and prolonged physical test | C5 with an idle coordinator on 2.4 GHz Wi-Fi: 0/6 local UDP echoes before runtime arbitration, 9/9 after enabling it in place, 15/15 with automatic activation after reboot. Sustained tests with Zigbee traffic and Wi-Fi outage recovery remain open. |
 | Migrate devices and retire the Pi/gateway | Not authorized yet |
 
 The [mobile pairing guide](MOBILE_PAIRING.md) covers the API, provisioning and SSH
@@ -876,7 +1559,8 @@ Use a transport task/queue per protocol, a single rules dispatcher, and stable
 slot mappings based on IEEE address + endpoint or Matter node + endpoint.
 Do not act on partial observations, historical wheel events, stale state, or
 failed command readbacks. Refresh observations and invalidate on disconnect.
-The manual bench controls are not yet a production configuration, and the watch uses polling rather than unsolicited attribute reports. RGB transport is not yet exposed; custom white curves are available in managed mode.
+The manual bench controls use polling for the watch. Managed mode supports
+the shared color curve for RGB and white profiles.
 
 Config migration uses a separate embedded console plan against an expected revision, with
 unrelated settings and the optional top-level `colorProfile` preserved. No

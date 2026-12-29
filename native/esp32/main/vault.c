@@ -3,6 +3,10 @@
 #include "vault.h"
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
+#else
+#include <arpa/inet.h>
 #endif
 #include "config.h"
 #include "matter.h"
@@ -12,6 +16,7 @@
 #include "esp_console.h"
 #include "esp_efuse.h"
 #include "esp_hmac.h"
+#include <stdatomic.h>
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_flash_encrypt.h"
@@ -32,6 +37,8 @@
 #define PART "lh_vault"
 #define NS "boot"
 #define KEY "credential"
+#define NEXT_KEY "boot_next"
+static atomic_flag boot_writer=ATOMIC_FLAG_INIT;
 #define PLAN_TTL_US (300LL * 1000000)
 typedef struct {
     uint64_t revision;
@@ -81,13 +88,16 @@ static int64_t plan_remaining_us(void){
 }
 // Hash the randomized authenticated ciphertext, never plaintext credentials.
 // This opaque ID is for binding explicit operator review to an exact plan.
-static bool boot_plan_id(char out[65]){
+static bool plan_hex(const void *data,size_t len,char out[65]){
     static const char hex[]="0123456789abcdef";
     uint8_t hash[32];
-    if(!candidate||!lh_plan_digest((const uint8_t*)candidate,sizeof(*candidate),hash))return false;
+    if(!data||!lh_plan_digest(data,len,hash))return false;
     for(size_t i=0;i<32;i++){out[i*2]=hex[hash[i]>>4];out[i*2+1]=hex[hash[i]&15];}
     out[64]=0;
     return true;
+}
+static bool boot_plan_id(char out[65]){
+    return plan_hex(candidate,sizeof(*candidate),out);
 }
 static int publish_plan(uint64_t revision,bool zigbee,const char *description){
     char id[65];
@@ -134,6 +144,121 @@ done:
     if(!ok && !seal)lh_wipe(plain,len);
     return ok;
 }
+// A single authenticated snapshot for the accessory side of the bridge.
+// Never reuse the boot controller or issuer envelope, even on the same board.
+#define BRIDGE_KEY "bridge_v1"
+#define BRIDGE_MAX 8192u
+#define PROBE_KEY "bridge_probe"
+typedef struct {
+    const char *key;
+    uint8_t magic[4];
+    const char *domain;
+} bridge_slot_t;
+static const bridge_slot_t bridge_slot={BRIDGE_KEY,{'L','H','B','V'},"LightHome/Matter/bridge/v1"};
+static const bridge_slot_t probe_slot={PROBE_KEY,{'L','H','B','P'},"LightHome/Matter/bridge-probe/v1"};
+// NVS has no create-only operation. Serialize probe mutations without blocking.
+static atomic_flag probe_busy=ATOMIC_FLAG_INIT;
+
+static int bridge_load(const bridge_slot_t *slot,uint8_t *out,size_t cap){
+    hmac_key_id_t id;
+    if(!out || !cap || cap>BRIDGE_MAX)return -1;
+    lh_wipe(out,cap);
+    if(!storage_ready || !protected_key(&id))return -1;
+    nvs_handle_t h;
+    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return 0;
+    if(err!=ESP_OK)return -1;
+    uint8_t *sealed=malloc(cap+32);
+    int result=-1;
+    if(sealed){
+        size_t size=cap+32;
+        err=nvs_get_blob(h,slot->key,sealed,&size);
+        if(err==ESP_ERR_NVS_NOT_FOUND)result=0;
+        else if(err==ESP_OK && size>32 && size<=cap+32 &&
+            crypt_record(sealed,sealed+32,out,size-32,slot->magic,slot->domain,false))
+            result=(int)(size-32);
+        lh_wipe(sealed,cap+32);free(sealed);
+    }
+    nvs_close(h);
+    return result;
+}
+
+static bool bridge_save(const bridge_slot_t *slot,const uint8_t *data,size_t len){
+    if(!storage_ready || !data || !len || len>BRIDGE_MAX)return false;
+    uint8_t *sealed=malloc(len+32);
+    if(!sealed)return false;
+    bool ok=false;
+    nvs_handle_t h;
+    if(crypt_record(sealed,sealed+32,(void*)data,len,slot->magic,slot->domain,true) &&
+       nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK){
+        size_t size=0;
+        if(slot==&bridge_slot || nvs_get_blob(h,slot->key,NULL,&size)==ESP_ERR_NVS_NOT_FOUND)
+            ok=nvs_set_blob(h,slot->key,sealed,len+32)==ESP_OK && nvs_commit(h)==ESP_OK;
+        nvs_close(h);
+    }
+    lh_wipe(sealed,len+32);free(sealed);
+    return ok;
+}
+
+int lh_bridge_vault_load(uint8_t *out,size_t cap){
+    return bridge_load(&bridge_slot,out,cap);
+}
+bool lh_bridge_vault_save(const uint8_t *data,size_t len){
+    return bridge_save(&bridge_slot,data,len);
+}
+int lh_bridge_probe_load(uint8_t *out,size_t cap){
+    return bridge_load(&probe_slot,out,cap);
+}
+bool lh_bridge_probe_save(const uint8_t *data,size_t len){
+    if(atomic_flag_test_and_set(&probe_busy))return false;
+    bool ok=bridge_save(&probe_slot,data,len);
+    atomic_flag_clear(&probe_busy);
+    return ok;
+}
+bool lh_bridge_probe_clear(void){
+    if(!storage_ready || atomic_flag_test_and_set(&probe_busy))return false;
+    nvs_handle_t h;
+    bool ok=false;
+    if(nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK){
+        esp_err_t err=nvs_erase_key(h,PROBE_KEY);
+        ok=err==ESP_ERR_NVS_NOT_FOUND || (err==ESP_OK && nvs_commit(h)==ESP_OK);
+        nvs_close(h);
+    }
+    atomic_flag_clear(&probe_busy);
+    return ok;
+}
+
+// A distinct create-only slot, independent of the bridge and boot identity.
+// The USB REPL is the only provisioning path. No network request can enroll.
+static const bridge_slot_t admin_slot={"admin_psk",{'L','H','A','1'},"LightHome/admin-psk/v1"};
+bool lh_admin_key(uint8_t out[32]){
+    if(!out)return false;
+    if(bridge_load(&admin_slot,out,32)==32)return true;
+    lh_wipe(out,32);
+    return false;
+}
+static int provision_admin(int argc,char **argv){
+    (void)argv;
+    char hex[65]={0};
+    uint8_t key[32]={0},check[32]={0};
+    bool ok=argc==1 && lh_wifi_ready() && bridge_load(&admin_slot,check,32)==0 &&
+        lh_hidden_input("Admin PSK",hex,sizeof(hex)) && strlen(hex)==64;
+    unsigned different=0;
+    for(size_t i=0;ok && i<64;i++){
+        unsigned char c=hex[i];
+        if(c>='0' && c<='9')c-='0';
+        else if(c>='a' && c<='f')c=c-'a'+10;
+        else {ok=false;break;}
+        key[i/2]=(uint8_t)((key[i/2]<<4)|c);
+        if(i%2)different|=key[i/2]^key[0];
+    }
+    ok=ok && different && bridge_save(&admin_slot,key,32) &&
+        lh_admin_key(check) && !memcmp(check,key,32);
+    lh_wipe(hex,sizeof(hex));lh_wipe(key,sizeof(key));lh_wipe(check,sizeof(check));
+    printf("admin_saved=%d\n",ok);
+    return !ok;
+}
+
 static bool boot_crypt(envelope_t *e,credentials_t *c,int kind,bool seal){
     const uint8_t *format=kind==BOOT_IMPORTED?imported_magic:kind==BOOT_OWNED?owned_boot_magic:NULL;
     const char *domain=kind==BOOT_IMPORTED?imported_label:kind==BOOT_OWNED?owned_boot_label:NULL;
@@ -276,7 +401,7 @@ bool lh_vault_peer_transition(uint64_t local,const uint8_t *root,size_t len,uint
     lh_wipe(p,sizeof(*p));free(p);return ok;
 }
 // 0 empty, authenticated boot kind (>0), -1 unavailable/corrupt/authentication failure.
-static int load(credentials_t *out) {
+static int load_key(const char *key,credentials_t *out) {
     lh_wipe(out,sizeof(*out));
     hmac_key_id_t id;
     if(!storage_ready||!protected_key(&id))return -1;
@@ -287,12 +412,20 @@ static int load(credentials_t *out) {
     envelope_t *e=calloc(1,sizeof(*e));size_t size=sizeof(*e);
     int status=-1;
     if(e){
-        err=nvs_get_blob(h,KEY,e,&size);
+        err=nvs_get_blob(h,key,e,&size);
         if(err==ESP_ERR_NVS_NOT_FOUND)status=0;
         else if(err==ESP_OK)status=boot_open(e,size,out);
         lh_wipe(e,sizeof(*e));free(e);
     }
     nvs_close(h);return status;
+}
+static int load(credentials_t *out){return load_key(KEY,out);}
+static bool save_envelope(const char *key,const envelope_t *record){
+    nvs_handle_t h;
+    if(nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)!=ESP_OK)return false;
+    bool ok=nvs_set_blob(h,key,record,sizeof(*record))==ESP_OK && nvs_commit(h)==ESP_OK;
+    nvs_close(h);
+    return ok;
 }
 static bool same_controller(const owned_t *owned,const lh_matter_request_t *r){
     const lh_matter_request_t *p=&owned->matter;
@@ -320,12 +453,15 @@ bool lh_vault_mobile_registration_allowed(void){
     free(config);
     return allowed;
 }
-static bool topology(credentials_t *c,bool *zigbee,int kind,bool bind) {
+static bool validate_topology(credentials_t *c,bool *zigbee,int kind,bool bind,
+                              const uint8_t *data,size_t len,uint64_t rev) {
     if(kind!=BOOT_OWNED&&kind!=BOOT_IMPORTED)return false; // legacy needs explicit reauthorization
-    uint8_t *data=malloc(LH_CONFIG_MAX);if(!data)return false;
-    uint64_t rev=0;int len=lh_config_load(data,LH_CONFIG_MAX,&rev);
     bool ok=len>0 && rev==c->revision && c->matter.target_node==rev && c->matter.action==9 &&
             lh_config_boot_valid(data,len,c->matter.local_node,zigbee);
+    // Position 3 adds only an observation lane to the explicit resume policy.
+    if(ok && c->matter.target_position==3)
+        ok=kind==BOOT_IMPORTED && c->matter.target_profile==1 &&
+            lh_config_passive_valid(data,len,c->matter.local_node,c->matter.peer_node);
     // Owned boots must authenticate the exact issuer/controller and confirmed
     // ledger. Missing/corrupt data can never downgrade to imported mode.
     // Imported boots require an independent identity, not a way around the
@@ -351,7 +487,78 @@ static bool topology(credentials_t *c,bool *zigbee,int kind,bool bind) {
         if(ok&&bind)memcpy(c->topology_hash,hash,sizeof(hash));
         else if(ok)ok=!memcmp(c->topology_hash,hash,sizeof(hash));
     }
+    if(ok && (c->matter.target_position==1 || c->matter.target_position==3))*zigbee=true; // explicit resume only
+    return ok;
+}
+static bool topology(credentials_t *c,bool *zigbee,int kind,bool bind) {
+    uint8_t *data=malloc(LH_CONFIG_MAX);if(!data)return false;
+    uint64_t rev=0;int len=lh_config_load(data,LH_CONFIG_MAX,&rev);
+    bool ok=len>0 && validate_topology(c,zigbee,kind,bind,data,(size_t)len,rev);
     free(data);return ok;
+}
+
+// Only advance an armed boot, never invent a new identity, change its policy,
+// promote a passive observer, or bind an unreviewed local configuration.
+bool lh_vault_prepare_remote(uint64_t base,const uint8_t *json,size_t len,bool persist){
+    if(!base || base==UINT64_MAX || !json || !len || len>LH_CONFIG_MAX ||
+       atomic_flag_test_and_set(&boot_writer))return false;
+    credentials_t *c=calloc(1,sizeof(*c));
+    int kind=c?load(c):-1;
+    bool zigbee=false;
+    bool ok=kind>0 && c->revision==base && c->matter.target_position!=3 &&
+        topology(c,&zigbee,kind,false);
+    if(ok){
+        c->revision=c->matter.target_node=base+1;
+        ok=validate_topology(c,&zigbee,kind,true,json,len,base+1);
+    }
+    if(ok && persist){
+        envelope_t *e=calloc(1,sizeof(*e));
+        credentials_t *check=calloc(1,sizeof(*check));
+        ok=e && check && boot_crypt(e,c,kind,true) && save_envelope(NEXT_KEY,e) &&
+            load_key(NEXT_KEY,check)==kind && !memcmp(check,c,sizeof(*c));
+        if(e){lh_wipe(e,sizeof(*e));free(e);}
+        if(check){lh_wipe(check,sizeof(*check));free(check);}
+    }
+    if(c){lh_wipe(c,sizeof(*c));free(c);}
+    atomic_flag_clear(&boot_writer);
+    return ok;
+}
+
+// Recovery runs before Wi-Fi, so copy the already authenticated envelope
+// without asking for entropy. Require a still-present predecessor, the same
+// identity and policy, and a byte-exact match to the now durable topology.
+static bool finish_remote(uint64_t revision){
+    if(!revision || atomic_flag_test_and_set(&boot_writer))return false;
+    credentials_t *c=calloc(1,sizeof(*c)),*next=calloc(1,sizeof(*next));
+    envelope_t *e=calloc(1,sizeof(*e));
+    int kind=c?load(c):-1;
+    bool zigbee=false;
+    bool ok=false;
+    if(kind!=BOOT_IMPORTED && kind!=BOOT_OWNED)goto done;
+    if(c->revision==revision){ok=topology(c,&zigbee,kind,false);goto done;}
+    if(!e || !next || !c->revision || c->revision!=revision-1 || c->matter.target_position==3)goto done;
+    nvs_handle_t h;
+    if(nvs_open_from_partition(PART,NS,NVS_READONLY,&h)!=ESP_OK)goto done;
+    size_t size=sizeof(*e);
+    esp_err_t err=nvs_get_blob(h,NEXT_KEY,e,&size);
+    nvs_close(h);
+    if(err!=ESP_OK || size!=sizeof(*e) || boot_open(e,size,next)!=kind)goto done;
+    c->revision=c->matter.target_node=revision;
+    memcpy(c->topology_hash,next->topology_hash,sizeof(c->topology_hash));
+    ok=!memcmp(c,next,sizeof(*c)) && topology(next,&zigbee,kind,false) &&
+        save_envelope(KEY,e) && load(c)==kind && !memcmp(c,next,sizeof(*c));
+done:
+    if(e){lh_wipe(e,sizeof(*e));free(e);}
+    if(c){lh_wipe(c,sizeof(*c));free(c);}
+    if(next){lh_wipe(next,sizeof(*next));free(next);}
+    atomic_flag_clear(&boot_writer);
+    return ok;
+}
+bool lh_remote_rebind(uint64_t revision){
+    if(!lh_matter_maintenance_begin())return false;
+    bool ok=finish_remote(revision);
+    lh_matter_maintenance_end();
+    return ok;
 }
 static bool decimal(const char *s,uint64_t max,uint64_t *out){
     if(!*s)return false;
@@ -360,6 +567,132 @@ static bool decimal(const char *s,uint64_t max,uint64_t *out){
     if(errno||*end||!n||n>max)return false;
     *out=n;return true;
 }
+// A generated TRADFRI identity outlives individual lamp mappings. Only the
+// provisioning transaction is bound to the reviewed topology and revision.
+#define GATEWAY_KEY "gateway_v1"
+static const uint8_t gateway_magic[4]={'L','H','G','1'};
+static const char gateway_label[]="LightHome/TRADFRI/gateway/v1";
+typedef struct {
+    uint8_t header[32], ciphertext[sizeof(lh_gateway_credentials_t)];
+} gateway_envelope_t;
+_Static_assert(sizeof(gateway_envelope_t)==242,"Gateway v1 envelope layout");
+static struct {
+    uint64_t revision;
+    uint8_t topology[32];
+    gateway_envelope_t record;
+} gateway_candidate;
+static int64_t gateway_at;
+
+static bool gateway_ip(const char *text){
+    struct in_addr addr;
+    if(inet_pton(AF_INET,text,&addr)!=1)return false;
+    uint32_t first=ntohl(addr.s_addr)>>24;
+    return first>0 && first!=127 && first<224;
+}
+static bool gateway_field(const char *text,size_t cap){
+    const char *end=memchr(text,0,cap);
+    if(!end||end==text)return false;
+    for(;text<end;text++)if(*text<'!'||*text>'~')return false;
+    return true;
+}
+static bool gateway_valid(const lh_gateway_credentials_t *g){
+    return gateway_field(g->ip,sizeof(g->ip)) && gateway_ip(g->ip) &&
+        gateway_field(g->identity,sizeof(g->identity)) && gateway_field(g->psk,sizeof(g->psk));
+}
+// Missing, authentic and unreadable records are distinct. Even corrupt
+// records prevent replacement by the provisioning console.
+static int gateway_read(lh_gateway_credentials_t *out){
+    lh_wipe(out,sizeof(*out));
+    hmac_key_id_t id;
+    if(!storage_ready||!protected_key(&id))return -1;
+    nvs_handle_t h;
+    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return 0;
+    if(err!=ESP_OK)return -1;
+    gateway_envelope_t record;
+    size_t n=sizeof(record);
+    err=nvs_get_blob(h,GATEWAY_KEY,&record,&n);
+    nvs_close(h);
+    bool ok=err==ESP_OK && n==sizeof(record) &&
+        crypt_record(record.header,record.ciphertext,out,sizeof(*out),gateway_magic,gateway_label,false) &&
+        gateway_valid(out);
+    lh_wipe(&record,sizeof(record));
+    if(!ok)lh_wipe(out,sizeof(*out));
+    return ok?1:err==ESP_ERR_NVS_NOT_FOUND?0:-1;
+}
+bool lh_gateway_load(lh_gateway_credentials_t *out){
+    return out && gateway_read(out)==1;
+}
+static bool gateway_topology(uint64_t revision,uint8_t hash[32]){
+    uint8_t *data=malloc(LH_CONFIG_MAX);
+    if(!data)return false;
+    uint64_t actual=0;
+    int len=lh_config_load(data,LH_CONFIG_MAX,&actual);
+    bool ok=len>0 && revision==actual && lh_plan_digest(data,(size_t)len,hash);
+    free(data);
+    return ok;
+}
+static void gateway_discard(void){
+    lh_wipe(&gateway_candidate,sizeof(gateway_candidate));
+    gateway_at=0;
+}
+static int gateway_plan(int argc,char **argv){
+    gateway_discard();
+    lh_gateway_credentials_t g={0};
+    uint64_t rev;
+    char digest[65];
+    gateway_envelope_t *record=&gateway_candidate.record;
+    bool ok=argc==3 && decimal(argv[1],UINT64_MAX,&rev) && strlen(argv[2])<sizeof(g.ip) &&
+        gateway_ip(argv[2]) && lh_wifi_ready() && gateway_read(&g)==0 &&
+        gateway_topology(rev,gateway_candidate.topology);
+    if(ok){
+        gateway_candidate.revision=rev;
+        strcpy(g.ip,argv[2]);
+        ok=lh_hidden_input("Gateway identity",g.identity,sizeof(g.identity)) &&
+            lh_hidden_input("Gateway PSK",g.psk,sizeof(g.psk)) && gateway_valid(&g) &&
+            crypt_record(record->header,record->ciphertext,&g,sizeof(g),gateway_magic,gateway_label,true) &&
+            plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest);
+    }
+    lh_wipe(&g,sizeof(g));
+    if(!ok){gateway_discard();puts("Gateway plan refused.");return 1;}
+    gateway_at=esp_timer_get_time();
+    printf("gateway plan revision=%" PRIu64 " ip=%s plan_id=%s\n",rev,argv[2],digest);
+    return 0;
+}
+static int gateway_apply(int argc,char **argv){
+    uint64_t rev;
+    uint8_t topology[32];
+    char digest[65];
+    int64_t now=esp_timer_get_time();
+    lh_gateway_credentials_t check;
+    gateway_envelope_t *record=&gateway_candidate.record;
+    bool ok=argc==3 && decimal(argv[1],UINT64_MAX,&rev) && rev==gateway_candidate.revision &&
+        now>=gateway_at && now-gateway_at<PLAN_TTL_US &&
+        plan_hex(&gateway_candidate,sizeof(gateway_candidate),digest) && !strcmp(digest,argv[2]) &&
+        gateway_topology(rev,topology) && !memcmp(topology,gateway_candidate.topology,sizeof(topology)) &&
+        gateway_read(&check)==0;
+    nvs_handle_t h;
+    if(ok)ok=nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK;
+    if(ok){
+        ok=nvs_set_blob(h,GATEWAY_KEY,record,sizeof(*record))==ESP_OK && nvs_commit(h)==ESP_OK;
+        nvs_close(h);
+        if(ok)ok=lh_gateway_load(&check);
+    }
+    lh_wipe(&check,sizeof(check));
+    gateway_discard();
+    printf("gateway_saved=%d\n",ok);
+    return !ok;
+}
+static int gateway_status(int argc,char **argv){
+    (void)argv;
+    if(argc!=1)return 1;
+    lh_gateway_credentials_t g;
+    int state=gateway_read(&g);
+    lh_wipe(&g,sizeof(g));
+    printf("gateway_record=%d\n",state);
+    return state<0;
+}
+
 // Explicit one-time bootstrap: never replace an existing issuer, even if
 // it is corrupt. No network commissioning, no changes to boot authorization.
 static int fabric_create(int argc,char **argv){
@@ -374,6 +707,30 @@ static int fabric_create(int argc,char **argv){
     if(ok)printf("Board-owned fabric created; local_node=%" PRIu64 " (not commissioned or activated)\n",p->matter.local_node);
     else puts("Fabric creation refused or failed; no replacement attempted. Inspect fabric-status.");
     if(p){lh_wipe(p,sizeof(*p));free(p);}
+    return !ok;
+}
+// Test the real issuer path without installing a new issuer or opening
+// a commissioning window. An existing record must pass on its own merits.
+static int fabric_check(int argc,char **argv){
+    (void)argv;
+    if(argc!=1||lh_matter_route_busy()||!lh_wifi_ready())return 1;
+    owned_t *p=calloc(1,sizeof(*p));
+    int state=p?owned_load(p):-1;
+    bool ok=false;
+    if(state==0){
+        p->matter.vendor=65521; // transient Matter test vendor
+        owned_envelope_t *envelope=calloc(1,sizeof(*envelope));
+        if(envelope){
+            ok=lh_matter_owned_fabric(&p->matter,p->issuer,true)&&owned_crypt(envelope,p,true);
+            lh_wipe(p,sizeof(*p));
+            ok=ok&&owned_crypt(envelope,p,false)&&lh_peer_ledger_valid(&p->peers,p->matter.local_node);
+            lh_wipe(envelope,sizeof(*envelope));free(envelope);
+        }
+    }else if(state==1)ok=true;
+    if(ok)ok=lh_matter_owned_fabric(&p->matter,p->issuer,false);
+    if(p){lh_wipe(p,sizeof(*p));free(p);}
+    printf("issuer_check=%s source=%s persisted=0\n",ok?"passed":"failed",
+           state==1?"stored":state==0?"temporary":"unavailable");
     return !ok;
 }
 static int fabric_status(int argc,char **argv){
@@ -515,6 +872,12 @@ static int rebind(int argc,char **argv){
     // boot-plan-owned or boot-plan with the existing imported identity.
     bool ok=kind==BOOT_IMPORTED||kind==BOOT_OWNED;
     if(ok){
+        // A listener belongs to the exact original topology, never carry
+        // it across a rebind (including promotion to a mapped wheel).
+        if(plain->matter.target_position==3){
+            plain->matter.target_position=1;plain->matter.peer_node=0;
+            puts("Rebind drops passive wheel; review before applying.");
+        }
         plain->revision=expected;plain->matter.target_node=expected;
         candidate=calloc(1,sizeof(*candidate));
         ok=candidate&&topology(plain,&zigbee,kind,true)&&boot_crypt(candidate,plain,kind,true);
@@ -523,7 +886,61 @@ static int rebind(int argc,char **argv){
     if(!ok){discard();puts("Cannot rebind stored credentials to requested topology.");return 1;}
     return publish_plan(expected,zigbee,"reuse_authenticated_credentials=1");
 }
-static int apply(int argc,char **argv){
+// A public node number is not a route. The managed receiver never passes
+// these reports to the rules queue. Bind it to this exact verified topology.
+static int watch_plan(int argc,char **argv){
+    discard();
+    uint64_t expected,node=0;
+    if(argc!=3 || !decimal(argv[1],UINT64_MAX,&expected) ||
+       (strcmp(argv[2],"off") && !decimal(argv[2],0xffffffefffffffffULL,&node)) ||
+       lh_matter_route_busy() || !lh_wifi_ready())return 1;
+    credentials_t *plain=calloc(1,sizeof(*plain));
+    if(!plain)return 1;
+    bool zigbee=false;
+    int kind=load(plain);
+    bool ok=kind==BOOT_IMPORTED && plain->revision==expected && plain->matter.target_profile==1 &&
+        (plain->matter.target_position==1 || plain->matter.target_position==3) &&
+        topology(plain,&zigbee,kind,false);
+    if(ok){
+        plain->matter.target_position=node?3:1;
+        plain->matter.peer_node=node;
+        candidate=calloc(1,sizeof(*candidate));
+        ok=candidate && topology(plain,&zigbee,kind,false) && boot_crypt(candidate,plain,kind,true);
+    }
+    lh_wipe(plain,sizeof(*plain));free(plain);
+    if(!ok){discard();return 1;}
+    char summary[80];
+    snprintf(summary,sizeof(summary),"passive_node=%" PRIu64 " wheel_routing=0",node);
+    return publish_plan(expected,zigbee,summary);
+}
+// Change only the protected automation flags. Never adopt a different
+// topology or identity, including a same-revision configuration change.
+static int behavior_plan(int argc,char **argv){
+    discard();
+    uint64_t expected;
+    bool zigbee=false;
+    if(argc!=4 || !decimal(argv[1],UINT64_MAX,&expected) ||
+       (strcmp(argv[2],"auto") && strcmp(argv[2],"default")) ||
+       (strcmp(argv[3],"resume") && strcmp(argv[3],"topology")) ||
+       lh_matter_route_busy() || !lh_wifi_ready())return 1;
+    credentials_t *plain=calloc(1,sizeof(*plain));
+    if(!plain)return 1;
+    int kind=load(plain);
+    bool automatic=!strcmp(argv[2],"auto");
+    bool resume=!strcmp(argv[3],"resume");
+    bool ok=plain->revision==expected && plain->matter.target_position!=3 && topology(plain,&zigbee,kind,false);
+    if(ok){
+        plain->matter.target_profile=automatic;
+        plain->matter.target_position=resume;
+        zigbee=false;
+        candidate=calloc(1,sizeof(*candidate));
+        ok=candidate && topology(plain,&zigbee,kind,false) && boot_crypt(candidate,plain,kind,true);
+    }
+    lh_wipe(plain,sizeof(*plain));free(plain);
+    if(!ok){discard();return 1;}
+    return publish_plan(expected,zigbee,automatic?"auto_color=1":"auto_color=0");
+}
+static int apply_exclusive(int argc,char **argv){
     uint64_t expected;bool zigbee=false;char id[65];
     if(argc!=3||!plan_remaining_us()||!decimal(argv[1],UINT64_MAX,&expected)||expected!=candidate_revision||
        !boot_plan_id(id)||strcmp(argv[2],id)||lh_matter_route_busy()){
@@ -535,17 +952,17 @@ static int apply(int argc,char **argv){
     bool valid=kind>0&&plain->revision==expected&&topology(plain,&zigbee,kind,false)&&plan_remaining_us();
     lh_wipe(plain,sizeof(*plain));free(plain);
     if(!valid){discard();puts("Boot plan no longer matches topology.");return 1;}
-    nvs_handle_t h;
-    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READWRITE,&h);
-    if(err==ESP_OK){
-        err=nvs_set_blob(h,KEY,candidate,sizeof(*candidate));
-        if(err==ESP_OK)err=nvs_commit(h);
-        nvs_close(h);
-    }
+    bool saved=save_envelope(KEY,candidate);
     discard();
-    if(err!=ESP_OK){puts("Encrypted boot apply failed; inspect boot-status.");return 1;}
+    if(!saved){puts("Encrypted boot apply failed; inspect boot-status.");return 1;}
     puts("Encrypted credentials saved; automatic startup armed for matching revision on next boot.");
     return 0;
+}
+static int apply(int argc,char **argv){
+    if(atomic_flag_test_and_set(&boot_writer))return 1;
+    int result=apply_exclusive(argc,argv);
+    atomic_flag_clear(&boot_writer);
+    return result;
 }
 static int plan_status(int argc,char **argv){
     (void)argv;if(argc!=1)return 1;
@@ -558,11 +975,18 @@ static int plan_status(int argc,char **argv){
 }
 static int cancel(int argc,char **argv){(void)argv;if(argc!=1)return 1;discard();return 0;}
 static int disable(int argc,char **argv){
-    (void)argv;if(argc!=1||!storage_ready)return 1;discard();
+    (void)argv;
+    if(argc!=1 || !storage_ready || atomic_flag_test_and_set(&boot_writer))return 1;
+    discard();
     nvs_handle_t h;esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READWRITE,&h);
-    if(err==ESP_OK){err=nvs_erase_key(h,KEY);if(err==ESP_ERR_NVS_NOT_FOUND)err=ESP_OK;
+    if(err==ESP_OK){
+        err=nvs_erase_key(h,KEY);
+        if(err==ESP_ERR_NVS_NOT_FOUND)err=ESP_OK;
+        if(err==ESP_OK)err=nvs_erase_key(h,NEXT_KEY);
+        if(err==ESP_ERR_NVS_NOT_FOUND)err=ESP_OK;
         if(err==ESP_OK)err=nvs_commit(h);
         nvs_close(h);}
+    atomic_flag_clear(&boot_writer);
     puts(err==ESP_OK?"Automatic startup disabled; stored credential record removed. Running tasks unchanged.":"Could not disable boot record.");
     return err!=ESP_OK;
 }
@@ -574,6 +998,8 @@ static int status(int argc,char **argv){
     bool armed=state>0&&topology(c,&zigbee,state,false);
     printf("vault_available=%d protected_hmac_key=%d flash_encryption=%d secure_boot=%d record=%d armed=%d\n",
            storage_ready,key,esp_flash_encryption_enabled(),esp_secure_boot_enabled(),state>0?1:state,armed);
+    if(armed)printf("boot_auto_color=%d zigbee_resume=%d\n",c->matter.target_profile==1,zigbee);
+    if(armed)printf("boot_passive_node=%" PRIu64 "\n",c->matter.target_position==3?c->matter.peer_node:(uint64_t)0);
     if(state>0)printf("boot_origin=%s\n",state==BOOT_OWNED?"owned":state==BOOT_IMPORTED?"imported":"legacy_reauthorization_required");
     lh_wipe(c,sizeof(*c));free(c);return 0;
 }
@@ -603,16 +1029,22 @@ static int self_test(int argc,char **argv){
 // the requested topology revision and the already-connected lab Wi-Fi.
 // This never starts a new Wi-Fi network or forms a new Zigbee network.
 static int boot_start(int argc,char **argv){
-    uint64_t expected;bool zigbee=false,ok=false;
-    if(argc!=2||!decimal(argv[1],UINT64_MAX,&expected)||!lh_wifi_ready()||lh_matter_route_busy())return 1;
+    bool watch=!strcmp(argv[0],"boot-watch");
+    uint64_t expected,node=0;bool zigbee=false,ok=false;
+    if(argc!=(watch?3:2)||!decimal(argv[1],UINT64_MAX,&expected)||!lh_wifi_ready()||lh_matter_route_busy())return 1;
+    if(watch&&!decimal(argv[2],0xffffffefffffffffULL,&node))return 1;
     credentials_t *c=calloc(1,sizeof(*c));lh_wifi_credentials_t current={0};
     int kind=c?load(c):-1;
-    if(kind>0&&c->revision==expected&&topology(c,&zigbee,kind,false)&&lh_wifi_capture(&current)&&
+    if(kind>0&&(!watch||(kind==BOOT_IMPORTED&&c->matter.target_profile==1&&node!=c->matter.local_node))&&
+       c->revision==expected&&topology(c,&zigbee,kind,false)&&lh_wifi_capture(&current)&&
        !memcmp(&current,&c->wifi,sizeof(current))){
         if(zigbee){
             esp_err_t status=lh_zigbee_resume();
             if(status!=ESP_OK&&status!=ESP_ERR_INVALID_STATE)puts("Zigbee resume unavailable; Zigbee lamps remain offline.");
         }
+        // This diagnostic is only held in the worker copy. Never add a
+        // wheel to the authorized routes, or alter the saved boot record.
+        if(watch){c->matter.target_position=3;c->matter.peer_node=node;}
         ok=lh_matter_start_saved(&c->matter);
     }
     lh_wipe(&current,sizeof(current));if(c){lh_wipe(c,sizeof(*c));free(c);}
@@ -632,7 +1064,16 @@ void lh_vault_autostart(void){
     credentials_t *c=calloc(1,sizeof(*c));if(!c)return;
     bool zigbee=false;
     int kind=load(c);
-    if(kind<=0||!topology(c,&zigbee,kind,false))goto done;
+    bool armed=kind>0 && topology(c,&zigbee,kind,false);
+    if(!armed && (kind==BOOT_IMPORTED || kind==BOOT_OWNED) && c->revision<UINT64_MAX &&
+       finish_remote(c->revision+1)){
+        kind=load(c);
+        armed=kind>0 && topology(c,&zigbee,kind,false);
+    }
+    if(!armed){
+        lh_wifi_lab_autostart();
+        goto done;
+    }
     bool wifi=false;
     for(unsigned attempt=0;attempt<BOOT_START_ATTEMPTS;attempt++){
         if(lh_wifi_start_saved(&c->wifi)){wifi=true;break;}
@@ -657,10 +1098,35 @@ done:
     lh_wipe(c,sizeof(*c));free(c);
 }
 
+// Fail closed even when a protected vault is unreadable or has multiple keys.
+// Never fall back to plaintext on a provisioned controller.
+bool lh_vault_allows_lab_observer(void) {
+    if(!storage_ready || esp_secure_boot_enabled() || esp_flash_encryption_enabled())return false;
+    for(int block=EFUSE_BLK_KEY0;block<EFUSE_BLK_KEY_MAX;block++)
+        if(esp_efuse_get_key_purpose((esp_efuse_block_t)block)==ESP_EFUSE_KEY_PURPOSE_HMAC_UP)return false;
+    nvs_handle_t h;
+    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(err!=ESP_OK)return false;
+    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY};
+    bool empty=true;
+    for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
+        size_t n=0;
+        if(nvs_get_blob(h,keys[i],NULL,&n)!=ESP_ERR_NVS_NOT_FOUND){empty=false;break;}
+    }
+    nvs_close(h);
+    return empty;
+}
+
 void lh_vault_register_console(void){
     storage_ready=nvs_flash_init_partition(PART)==ESP_OK;
     const esp_console_cmd_t cmds[]={
+        {.command="admin-provision",.help="Enroll a new encrypted management PSK via USB only",.func=provision_admin},
+        {.command="gateway-plan",.help="Stage generated TRADFRI access REV IPv4 via hidden prompts",.func=gateway_plan},
+        {.command="gateway-apply",.help="Save new encrypted TRADFRI access REV PLAN_ID",.func=gateway_apply},
+        {.command="gateway-status",.help="Inspect TRADFRI record without secrets",.func=gateway_status},
         {.command="vault-self-test",.help="Test hardware HMAC/AES-GCM with synthetic data; no persistent writes",.func=self_test},
+        {.command="fabric-check",.help="Check saved issuer or generate a temporary one in RAM only",.func=fabric_check},
         {.command="fabric-create",.help="Create independent board-owned fabric VENDOR once (no pairing or activation)",.func=fabric_create},
         {.command="fabric-status",.help="Inspect owned fabric (no secrets)",.func=fabric_status},
         {.command="fabric-pair",.help="Experimental on-network pairing with hidden code and verified trust (controller stopped)",.func=fabric_pair},
@@ -675,10 +1141,20 @@ void lh_vault_register_console(void){
         {.command="boot-plan-owned",.help="Stage board-owned controller for topology REV (never replace another boot fabric)",.func=plan_owned},
         {.command="boot-rebind-plan",.help="Stage existing encrypted identity for new topology REV",.func=rebind},
         {.command="boot-plan-status",.help="Inspect staged boot revision, plan ID and remaining lifetime",.func=plan_status},
+        {.command="boot-behavior-plan",.help="Stage protected policy REV auto|default resume|topology",.func=behavior_plan},
         {.command="boot-apply",.help="Commit: boot-apply REVISION PLAN_ID; arm next boot",.func=apply},
+        {.command="boot-watch-plan",.help="Stage passive wheel on imported auto/resume boot REV NODE|off",.func=watch_plan},
+        {.command="boot-watch",.help="Start imported auto controller with one passive wheel REV NODE until stop",.func=boot_start},
         {.command="boot-start",.help="Start saved controller explicitly for REV on matching active Wi-Fi (no reboot)",.func=boot_start},
         {.command="boot-cancel",.help="Wipe staged credential plan",.func=cancel},
         {.command="boot-disable",.help="Remove persisted boot credential record, leave topology and active tasks",.func=disable},
     };
     for(unsigned i=0;i<sizeof(cmds)/sizeof(cmds[0]);i++)ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
+}
+
+bool lh_remote_resume(uint64_t revision){
+    char rev[24];
+    snprintf(rev,sizeof(rev),"%" PRIu64,revision);
+    char *args[]={"boot-start",rev};
+    return revision && !boot_start(2,args);
 }

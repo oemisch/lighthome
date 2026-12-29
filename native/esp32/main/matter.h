@@ -12,6 +12,7 @@ typedef struct {
     uint8_t root[LH_CERT_MAX], noc[LH_CERT_MAX], icac[LH_CERT_MAX];
     uint64_t target_node;
     uint16_t target_port,target_endpoint;
+    // Action 14 uses position for a one-shot probe (0 none, 1 loopback, 2 Zigbee).
     uint8_t target_position,target_profile; // 0 none, 1 white, 2 level, 3 outlet
     uint8_t target_address[16];
 } lh_matter_request_t;
@@ -55,3 +56,5 @@ bool lh_matter_pair_mobile(const lh_matter_request_t *r,const uint8_t issuer[32]
                            const lh_matter_mobile_request_t *request);
 bool lh_matter_operation(const char *id,lh_matter_operation_t *out);
 bool lh_matter_cancel_operation(const char *id);
+bool lh_admin_stop(void);
+void lh_admin_masks(unsigned *lamps,unsigned *wheels);

@@ -50,6 +50,48 @@ pub enum ColorProfile {
     Sunset { white: Option<(u16, u16, u16)>, rgb: Option<[u8; 3]> },
 }
 
+/// Convert sRGB to Matter's CIE xy coordinates on both controllers.
+pub fn rgb_xy(rgb: [u8; 3]) -> (u16, u16) {
+    let [r, g, b] = rgb.map(|value| {
+        let c = f64::from(value) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+    let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    let z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+    let total = x + y + z;
+    if total == 0.0 {
+        return (0, 0);
+    }
+    ((65536.0 * x / total).round() as u16, (65536.0 * y / total).round() as u16)
+}
+
+/// Convert sRGB to the Matter hue and saturation scales.
+pub fn rgb_hs(rgb: [u8; 3]) -> (u8, u8) {
+    let [r, g, b] = rgb.map(f64::from);
+    let high = r.max(g).max(b);
+    let span = high - r.min(g).min(b);
+    if span == 0.0 {
+        (0, 0)
+    } else {
+        let segment = if high == r {
+            (g - b) / span
+        } else if high == g {
+            2.0 + (b - r) / span
+        } else {
+            4.0 + (r - g) / span
+        };
+        (
+            ((if segment < 0.0 { segment + 6.0 } else { segment }) * 254.0 / 6.0).round() as u8,
+            (span * 254.0 / high).round() as u8,
+        )
+    }
+}
+
 pub fn kelvin(level: u8) -> u16 {
     let fraction = f64::from(level.clamp(2, 254) - 2) / 252.0;
     (2202.0 + 798.0 * fraction.powf(1.2)).round() as u16
@@ -144,6 +186,40 @@ impl ColorCurve {
     }
 }
 
+/// Decode deduplicated Switch reports into relative input steps without
+/// reading or changing any lamp. Reset when a subscription is replaced.
+#[derive(Default)]
+pub struct WheelProgress {
+    bursts: BTreeMap<(u16, u16), (u8, u64)>,
+}
+
+impl WheelProgress {
+    pub fn steps(&mut self, source: u16, ep: u16, kind: u8, now_ms: u64, count: u8) -> u8 {
+        if !(1..=9).contains(&ep) || !matches!(kind, 1 | 5 | 6) || (kind != 1 && count == 0) {
+            return 0;
+        }
+        if ep % 3 == 0 {
+            return u8::from(kind == 6 && count == 1);
+        }
+        let key = (source, ep);
+        let mut prior = self.bursts.get(&key).copied()
+            .filter(|&(_, stamp)| now_ms.saturating_sub(stamp) <= 1350)
+            .map_or(0, |(total, _)| total);
+        // InitialPress starts immediately. Further initial presses may precede
+        // cumulative reports and must not add another step by themselves.
+        let total = if kind == 1 { prior.max(1) } else { count };
+        if kind == 5 && total < prior {
+            prior = 0;
+        }
+        if kind == 6 {
+            self.bursts.remove(&key);
+        } else {
+            self.bursts.insert(key, (total, now_ms));
+        }
+        total.saturating_sub(prior).min(20)
+    }
+}
+
 #[derive(Default)]
 pub struct Controller {
     curve: ColorCurve,
@@ -151,7 +227,7 @@ pub struct Controller {
     desired_on: bool,
     // Keep fractions between notches. 20 notches span the full range.
     level_twentieths: i32,
-    progress: BTreeMap<(u16, u16), (u8, u64)>,
+    progress: WheelProgress,
     seen: VecDeque<(u16, u16, u64)>,
 }
 
@@ -166,11 +242,11 @@ impl Controller {
     }
 
     pub fn reset_wheel(&mut self) {
-        self.progress.clear();
+        self.progress.bursts.clear();
     }
 
     pub fn reset_wheel_source(&mut self, source: u16) {
-        self.progress.retain(|(wheel, _), _| *wheel != source);
+        self.progress.bursts.retain(|(wheel, _), _| *wheel != source);
     }
 
     /// An explicitly rebound input is a new identity, after transport priming
@@ -270,31 +346,16 @@ impl Controller {
         }
         self.seen.push_back((source, ep, number));
         self.observed?;
+        let ticks = self.progress.steps(source, ep, kind, now_ms, count);
+        if ticks == 0 {
+            return None;
+        }
         if ep % 3 == 0 {
-            if kind != 6 || count != 1 {
-                return None;
-            }
             return self.request_power(!self.desired_on);
         }
 
-        let key = (source, ep);
-        let mut prior = self.progress.get(&key).copied()
-            .filter(|&(_, stamp)| now_ms.saturating_sub(stamp) <= 1350)
-            .map_or(0, |(total, _)| total);
-        // InitialPress starts immediately. Further initial presses may precede
-        // cumulative reports and must not add another step by themselves.
-        let total = if kind == 1 { prior.max(1) } else { count };
-        if kind == 5 && total < prior {
-            prior = 0;
-        }
-        if kind == 6 {
-            self.progress.remove(&key);
-        } else {
-            self.progress.insert(key, (total, now_ms));
-        }
-        let ticks = total.saturating_sub(prior).min(20);
         let up = ep % 3 == 1;
-        if ticks == 0 || (!up && !self.desired_on) {
+        if !up && !self.desired_on {
             return None;
         }
         let old = if self.desired_on { self.level_twentieths } else { 0 };
@@ -314,6 +375,26 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{Command::*, *};
+
+    #[test]
+    fn passive_and_active_wheels_share_cumulative_step_decoding() {
+        let mut progress = WheelProgress::default();
+        for ep in 1..=9 {
+            let switch = ep % 3 == 0;
+            assert_eq!(progress.steps(0, ep, 1, 100, 0), u8::from(!switch));
+            assert_eq!(progress.steps(0, ep, 1, 101, 0), 0);
+            assert_eq!(progress.steps(0, ep, 5, 102, 3), if switch { 0 } else { 2 });
+            assert_eq!(progress.steps(0, ep, 6, 103, 3), 0);
+            assert_eq!(progress.steps(0, ep, 6, 104, 1), 1);
+        }
+        assert_eq!(progress.steps(0, 1, 1, 110, 0), 1);
+        assert_eq!(progress.steps(1, 1, 1, 111, 0), 1);
+        assert_eq!(progress.steps(0, 1, 1, 1461, 0), 1);
+        assert_eq!(progress.steps(0, 1, 5, 1462, 255), 20);
+        for (ep, kind, count) in [(0, 1, 0), (10, 1, 0), (1, 5, 0), (2, 4, 1)] {
+            assert_eq!(progress.steps(0, ep, kind, 1500, count), 0);
+        }
+    }
 
     #[test]
     fn default_curve_preserves_every_previous_level() {

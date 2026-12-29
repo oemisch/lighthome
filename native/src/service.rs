@@ -1,4 +1,4 @@
-use badlicht::{ColorCurve, Command};
+use badlicht::{ColorCurve, ColorProfile, Command, Controller};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +15,37 @@ pub struct LampConfig {
     pub enabled: bool,
     #[serde(default)]
     pub on_off_only: bool,
+    #[serde(skip)]
+    pub external_color: bool,
+}
+
+impl LampConfig {
+    pub fn observe_matter(
+        &self,
+        controller: &mut Controller,
+        on: bool,
+        level: u8,
+        profile: ColorProfile,
+    ) -> Option<Command> {
+        // Keep the wheel's baseline in sync even when another controller owns color.
+        let profile = if self.external_color {
+            ColorProfile::BrightnessOnly
+        } else {
+            profile
+        };
+        controller.observe_with_profile(on, level, profile)
+    }
+}
+
+fn delegate_color(lamps: &mut [LampConfig], id: &str) -> Result<(), &'static str> {
+    let lamp = lamps
+        .iter_mut()
+        .find(|lamp| {
+            lamp.id == id && lamp.enabled && lamp.gateway_id.is_none() && !lamp.on_off_only
+        })
+        .ok_or("LIGHTHOME_EXTERNAL_COLOR_LAMP must name an enabled dimmable Matter lamp")?;
+    lamp.external_color = true;
+    Ok(())
 }
 
 fn enabled() -> bool {
@@ -129,10 +160,15 @@ pub fn run(
     let source = crate::read_export(
         std::fs::File::open(config).map_err(|_| "could not open configuration snapshot")?,
     )?;
-    let snapshot: Snapshot =
+    let mut snapshot: Snapshot =
         serde_json::from_slice(&source).map_err(|_| "invalid agent configuration snapshot")?;
     if snapshot.revision != expected {
         return Err("agent configuration revision changed");
+    }
+    if let Some(id) = std::env::var_os("LIGHTHOME_EXTERNAL_COLOR_LAMP") {
+        let id = id.to_str().ok_or("invalid external color lamp ID")?;
+        delegate_color(&mut snapshot.effective.lamps, id)?;
+        eprintln!("External color control enabled for Matter lamp {id}");
     }
     let (duration, dry_run, mut health) = match mode {
         Mode::Trial { duration, dry_run } => (Some(duration), dry_run, None),
@@ -266,6 +302,52 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_lamp_still_tracks_brightness_for_wheel_and_group_power() {
+        let mut lamps: Vec<LampConfig> = serde_json::from_str(
+            r#"[
+                {"id":"desk","peer":"bridge","endpoint":1},
+                {"id":"floor","peer":"bridge","endpoint":2},
+                {"id":"outlet","onOffOnly":true},
+                {"id":"gateway","gatewayId":42},
+                {"id":"disabled","enabled":false}
+            ]"#,
+        )
+        .unwrap();
+        for invalid in ["", "unknown", "bridge", "outlet", "gateway", "disabled"] {
+            assert!(delegate_color(&mut lamps, invalid).is_err());
+        }
+        assert!(lamps.iter().all(|lamp| !lamp.external_color));
+        delegate_color(&mut lamps, "desk").unwrap();
+        assert!(lamps[0].external_color);
+        assert!(lamps[1..].iter().all(|lamp| !lamp.external_color));
+        let white = ColorProfile::White {
+            mired: 333,
+            min: 250,
+            max: 454,
+        };
+        let rgb = ColorProfile::Sunset {
+            white: None,
+            rgb: None,
+        };
+        for (index, lamp) in lamps[..2].iter().enumerate() {
+            let mut controller = Controller::default();
+            assert_eq!(lamp.observe_matter(&mut controller, true, 100, white), None);
+            let correction = lamp.observe_matter(&mut controller, true, 75, white);
+            let rgb_correction = lamp.observe_matter(&mut controller, true, 50, rgb);
+            if index == 0 {
+                assert_eq!(correction, None);
+                assert_eq!(rgb_correction, None);
+            } else {
+                assert!(matches!(correction, Some(Command::Temperature(_))));
+                assert!(matches!(rgb_correction, Some(Command::Rgb(_))));
+            }
+            assert_eq!(controller.event(1, 1, 1, 1000, 0), Some(Command::Level(63)));
+            assert_eq!(controller.request_power(false), Some(Command::Power(false)));
+            assert_eq!(controller.request_power(true), Some(Command::Power(true)));
+        }
+    }
 
     #[test]
     fn preserves_agent_snapshot_defaults_and_split_wheel_targets() {

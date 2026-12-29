@@ -126,6 +126,32 @@ pub unsafe extern "C" fn lh_engine_observe_white(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn lh_engine_observe_sunset(
+    engine: *mut Engine,
+    slot: u8,
+    on: bool,
+    level: u8,
+    mired: u16,
+    min: u16,
+    max: u16,
+    now_ms: u64,
+    emit: Option<Emit>,
+    context: *mut core::ffi::c_void,
+) {
+    let (Some(e), Some(emit)) = (unsafe { engine.as_mut() }, emit) else {
+        return;
+    };
+    if let Some(command) = e.observe(slot.into(), on, level, sunset_profile(mired, min, max), now_ms) {
+        emit(slot, command.into(), context);
+    }
+}
+
+pub(crate) fn sunset_profile(mired: u16, min: u16, max: u16) -> ColorProfile {
+    // The Zigbee transport validates these attributes and verifies exact XY writes.
+    ColorProfile::Sunset { white: (min != 0).then_some((mired, min, max)), rgb: None }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn lh_engine_event(
     engine: *mut Engine,
     source: u8,

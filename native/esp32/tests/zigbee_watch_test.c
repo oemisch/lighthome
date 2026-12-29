@@ -27,6 +27,7 @@ static const uint8_t ieee2[8] = {8,7,6,5,4,3,2,1};
 static const uint16_t address2=0x3456;
 static bool mapped2;
 static uint16_t last_write_address;
+static uint16_t last_write_x, last_write_y;
 static uint8_t sequence;
 static uint8_t last_read_sequence;
 static uint16_t last_read_cluster;
@@ -70,7 +71,14 @@ static void assert_destination(esp_zb_zcl_basic_cmd_t basic, uint8_t mode)
 uint8_t esp_zb_zcl_read_attr_cmd_req(esp_zb_zcl_read_attr_cmd_t *req)
 {
     assert_destination(req->zcl_basic_cmd, req->address_mode);
-    assert(req->attr_number == (req->clusterID == 0x300 ? 3 : 1));
+    if (req->clusterID == ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL) {
+        assert(req->attr_number == 3 || req->attr_number == 7);
+        if (req->attr_number == 7) {
+            assert(req->attr_field[0] == ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_MODE_ID);
+            assert(req->attr_field[2] == ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_X_ID);
+            assert(req->attr_field[3] == ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_Y_ID);
+        }
+    } else assert(req->attr_number == 1);
     last_read_cluster = req->clusterID;
     last_read_address = req->zcl_basic_cmd.dst_addr_u.addr_short;
     reads++;
@@ -84,19 +92,44 @@ uint8_t esp_zb_zcl_on_off_cmd_req(esp_zb_zcl_on_off_cmd_t *req)
     writes++;
     return ++sequence;
 }
-uint8_t esp_zb_zcl_level_move_to_level_with_onoff_cmd_req(esp_zb_zcl_move_to_level_cmd_t *req)
+static uint16_t last_level_transition;
+static bool last_level_with_on_off;
+static uint8_t record_level(esp_zb_zcl_move_to_level_cmd_t *req,bool with_on_off)
 {
+    last_level_with_on_off=with_on_off;
     assert_destination(req->zcl_basic_cmd, req->address_mode);
     last_write_address=req->zcl_basic_cmd.dst_addr_u.addr_short;
+    last_level_transition=req->transition_time;
     last_write = (lh_command_t){.kind=LH_LEVEL, .value=req->level};
     writes++;
     return ++sequence;
 }
+uint8_t esp_zb_zcl_level_move_to_level_with_onoff_cmd_req(esp_zb_zcl_move_to_level_cmd_t *req)
+{
+    return record_level(req,true);
+}
+uint8_t esp_zb_zcl_level_move_to_level_cmd_req(esp_zb_zcl_move_to_level_cmd_t *req)
+{
+    return record_level(req,false);
+}
+static uint16_t last_white_transition;
 uint8_t esp_zb_zcl_color_move_to_color_temperature_cmd_req(esp_zb_zcl_color_move_to_color_temperature_cmd_t *req)
 {
     assert_destination(req->zcl_basic_cmd, req->address_mode);
+    last_white_transition=req->transition_time;
     last_write_address=req->zcl_basic_cmd.dst_addr_u.addr_short;
     last_write = (lh_command_t){.kind=LH_TEMPERATURE, .value=req->color_temperature};
+    writes++;
+    return ++sequence;
+}
+static uint16_t last_xy_transition;
+uint8_t esp_zb_zcl_color_move_to_color_cmd_req(esp_zb_zcl_color_move_to_color_cmd_t *req)
+{
+    assert_destination(req->zcl_basic_cmd, req->address_mode);
+    last_xy_transition=req->transition_time;
+    last_write = (lh_command_t){.kind=LH_RGB};
+    last_write_x = req->color_x;
+    last_write_y = req->color_y;
     writes++;
     return ++sequence;
 }
@@ -144,6 +177,410 @@ static void observe(uint64_t advance,uint8_t on,uint8_t brightness,uint16_t mire
     level(brightness);
     tick(100);
     color(mired);
+}
+
+static void observe_rgb_power(unsigned slot, uint64_t advance, uint8_t on, uint8_t brightness,
+                        uint16_t caps, uint8_t mode, uint16_t x, uint16_t y, uint16_t mired)
+{
+    uint16_t min=220, max=490;
+    esp_zb_zcl_read_attr_resp_variable_t attrs[]={
+        {.attribute={.id=8,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM,.size=1,.value=&mode}}},
+        {.attribute={.id=0x400a,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_16BITMAP,.size=2,.value=&caps}}},
+        {.attribute={.id=3,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_U16,.size=2,.value=&x}}},
+        {.attribute={.id=4,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_U16,.size=2,.value=&y}}},
+        {.attribute={.id=7,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_U16,.size=2,.value=&mired}}},
+        {.attribute={.id=0x400b,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_U16,.size=2,.value=&min}}},
+        {.attribute={.id=0x400c,.data={.type=ESP_ZB_ZCL_ATTR_TYPE_U16,.size=2,.value=&max}}},
+    };
+    for (unsigned i=0; i+1<sizeof(attrs)/sizeof(attrs[0]); ++i) attrs[i].next=&attrs[i+1];
+    tick_at(slot,advance); power(on);
+    tick_at(slot,100); level(brightness);
+    tick_at(slot,100);
+    assert(last_read_cluster == ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL);
+    reply(last_read_address,last_read_sequence,attrs);
+}
+
+static void observe_rgb(unsigned slot, uint64_t advance, uint8_t brightness,
+                        uint16_t caps, uint8_t mode, uint16_t x, uint16_t y, uint16_t mired)
+{
+    observe_rgb_power(slot,advance,1,brightness,caps,mode,x,y,mired);
+}
+
+static void test_rgb(void)
+{
+    unsigned before=writes;
+    assert(lh_watch_configure(short_address,1,"rgb"));
+    observe_rgb(0,100,60,24,2,20000,21000,400);
+    assert(writes==before); // Initial CT reading is observation-only.
+    observe_rgb(0,2000,61,24,2,20000,21000,400);
+    assert(writes==before+1 && last_write.kind==LH_RGB && last_xy_transition==2);
+    uint16_t target_x=last_write_x, target_y=last_write_y;
+    observe_rgb(0,500,61,24,1,target_x,target_y,0);
+    assert(writes==before+1 && lh_watch_route_begin(1));
+    lh_watch_route_end();
+    observe_rgb(0,2000,220,24,1,target_x,target_y,0);
+    assert(writes==before+2 && last_write.kind==LH_TEMPERATURE);
+    observe_rgb(0,500,220,24,2,target_x,target_y,last_write.value);
+    assert(lh_watch_route_begin(1));
+    lh_watch_stop();tick(100);
+
+    lh_managed_reading_t snapshot;
+    assert(lh_watch_managed_configure(10,ieee,1,4));
+    observe_rgb(10,100,80,8,1,20000,21000,0);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.valid && !snapshot.busy && !snapshot.min);
+    const lh_command_t red={.kind=LH_RGB,.rgb={255,0,0}};
+    assert(lh_watch_managed_send(10,snapshot.stamp,red));
+    assert(last_write_x==41943 && last_write_y==21627);
+    observe_rgb(10,500,80,8,1,last_write_x,last_write_y,0);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.valid && !snapshot.busy);
+    assert(lh_watch_managed_send(10,snapshot.stamp,red) && writes==before+3);
+    const lh_command_t orange={.kind=LH_RGB,.rgb={255,104,18}};
+    assert(lh_watch_managed_send(10,snapshot.stamp,orange));
+    // Matches stale XY coordinates, but the lamp still reports CT mode.
+    observe_rgb(10,500,80,24,2,last_write_x,last_write_y,400);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && !snapshot.valid);
+    lh_watch_managed_stop();tick_at(10,100);
+
+    assert(lh_watch_probe_begin(ieee,1,4));
+    observe_rgb(15,100,80,16,2,20000,21000,400); // CT-only devices cannot produce RGB evidence.
+    assert(lh_watch_probe_snapshot(&snapshot) && !snapshot.valid);
+    observe_rgb(15,2000,80,24,2,20000,21000,400);
+    assert(lh_watch_probe_snapshot(&snapshot) && snapshot.valid && snapshot.mired==400);
+    assert(!lh_watch_managed_send(15,snapshot.stamp,orange) && writes==before+4);
+    lh_watch_probe_end();tick_at(15,100);
+}
+
+static void test_power_tickets(void)
+{
+    const unsigned slot=10;
+    unsigned before=writes;
+    lh_managed_reading_t sample;
+    assert(!lh_watch_managed_matches(slot,ieee,1));
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,0,true));
+    assert(lh_watch_managed_configure(slot,ieee,1,3));
+    assert(lh_watch_managed_matches(slot,ieee,1));
+    assert(!lh_watch_managed_matches(slot,ieee2,1) && !lh_watch_managed_matches(slot,ieee,2));
+    assert(!lh_watch_managed_configure(slot+1,ieee,1,3)); // No second writer for one endpoint.
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,0,true));
+    tick_at(slot,100);power(0);
+    assert(lh_watch_managed_snapshot(slot,&sample)&&sample.valid&&!sample.busy);
+    lh_managed_reading_t bridge;
+    assert(!lh_watch_managed_bridge_snapshot(slot,ieee2,1,&bridge));
+    assert(!lh_watch_managed_bridge_snapshot(slot,ieee,2,&bridge));
+    assert(lh_watch_managed_bridge_snapshot(slot,ieee,1,&bridge)&&bridge.valid&&!bridge.on);
+    uint16_t observed_address=short_address;
+    short_address=0x3456;
+    assert(lh_watch_managed_bridge_snapshot(slot,ieee,1,&bridge)&&!bridge.valid);
+    short_address=observed_address;
+    assert(!lh_watch_managed_power_begin(slot,ieee2,1,sample.stamp,true));
+    assert(!lh_watch_managed_power_begin(slot,ieee,2,sample.stamp,true));
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,sample.stamp-1,true));
+    assert(writes==before);
+
+    uint64_t ticket=lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,true);
+    assert(ticket&&writes==before+1&&last_write.kind==LH_POWER&&last_write.value==1);
+    assert(lh_watch_managed_bridge_snapshot(slot,ieee,1,&bridge)&&bridge.busy);
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_POWER_PENDING);
+    assert(lh_watch_managed_power_status(slot+1,ticket)==LH_POWER_UNKNOWN);
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,false));
+    assert(!lh_watch_managed_send(slot,sample.stamp,(lh_command_t){.kind=LH_POWER,.value=0}));
+    tick_at(slot,500);power(1);
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_POWER_CONFIRMED);
+    assert(lh_watch_managed_snapshot(slot,&sample)&&sample.valid&&sample.on);
+
+    uint64_t failed=lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,false);
+    assert(failed&&failed!=ticket&&lh_watch_managed_power_status(slot,ticket)==LH_POWER_UNKNOWN);
+    tick_at(slot,500);power(1); // Exact post-write readback did not match.
+    assert(lh_watch_managed_power_status(slot,failed)==LH_POWER_FAILED);
+    tick_at(slot,2000);power(0); // A later matching observation cannot confirm that write.
+    assert(lh_watch_managed_power_status(slot,failed)==LH_POWER_FAILED);
+    assert(lh_watch_managed_snapshot(slot,&sample)&&sample.valid&&!sample.on);
+    now+=5001;
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,true));
+    tick_at(slot,100);power(0);
+    assert(lh_watch_managed_snapshot(slot,&sample)&&sample.valid);
+
+    ticket=lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,true);
+    assert(ticket);
+    tick_at(slot,500);tick_at(slot,1500); // Unanswered readback.
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_POWER_FAILED);
+    tick_at(slot,2000);power(0);
+    assert(lh_watch_managed_snapshot(slot,&sample)&&sample.valid);
+    ticket=lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,true);
+    assert(ticket);
+    lh_watch_network_ready(false);
+    assert(!lh_watch_managed_matches(slot,ieee,1));
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_POWER_FAILED);
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,true));
+    tick_at(slot,100);
+    lh_watch_network_ready(true);
+    assert(lh_watch_managed_configure(slot,ieee,1,3));
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_POWER_UNKNOWN);
+    lh_watch_managed_stop();tick_at(slot,100);
+
+    assert(lh_watch_probe_begin(ieee,1,3));
+    assert(!lh_watch_managed_matches(15,ieee,1));
+    tick_at(15,100);power(0);
+    assert(lh_watch_probe_snapshot(&sample)&&sample.valid);
+    assert(!lh_watch_managed_power_begin(15,ieee,1,sample.stamp,true));
+    assert(writes==before+4);
+    lh_watch_probe_end();tick_at(15,100);
+}
+
+static void test_plain_level(void)
+{
+    const unsigned slot=10;
+    unsigned before=writes;
+    assert(lh_watch_managed_configure(slot,ieee,1,2));
+    tick_at(slot,100);power(0);tick_at(slot,100);level(55);
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,now,120,2,false));
+    assert(writes==before);
+
+    tick_at(slot,2000);power(1);tick_at(slot,100);level(55);
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,now-1,120,2,false));
+    assert(!lh_watch_managed_level_begin(slot,ieee2,1,now,120,2,false));
+    assert(!lh_watch_managed_level_begin(slot,ieee,2,now,120,2,false));
+    assert(writes==before);
+    uint64_t ticket=lh_watch_managed_level_begin(slot,ieee,1,now,120,3,false);
+    assert(ticket && writes==before+1 && !last_level_with_on_off);
+    assert(last_level_transition==3 && last_write.value==120 && last_write.kind==LH_LEVEL);
+    tick_at(slot,600);power(1);tick_at(slot,100);level(120);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_CONFIRMED);
+
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,90,2,false);
+    assert(ticket && writes==before+2 && !last_level_with_on_off);
+    tick_at(slot,500);power(0);tick_at(slot,100);level(90);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_FAILED);
+    tick_at(slot,2000);power(1);tick_at(slot,100);level(90);
+    const uint64_t stamp=now;
+    now+=5001;
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,stamp,85,2,false));
+    assert(writes==before+2);
+    lh_watch_managed_stop();tick_at(slot,100);
+}
+
+static void test_level_tickets(void)
+{
+    const unsigned slot=10;
+    lh_managed_reading_t sample;
+    unsigned before=writes;
+    assert(!lh_watch_managed_dimmable(16));
+    assert(!lh_watch_managed_dimmable(slot));
+    assert(lh_watch_managed_configure(slot,ieee,1,3));
+    tick_at(slot,100);power(1);
+    assert(!lh_watch_managed_dimmable(slot));
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,now,100,2,true));
+    lh_watch_managed_stop();tick_at(slot,100);
+
+    assert(lh_watch_managed_configure(slot,ieee,1,2));
+    assert(lh_watch_managed_dimmable(slot));
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,now,100,2,true));
+    tick_at(slot,100);power(0);tick_at(slot,100);level(55);
+    assert(lh_watch_managed_bridge_snapshot(slot,ieee,1,&sample)&&sample.valid&&!sample.on&&sample.level==55);
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,0,2,true));
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,255,2,true));
+    assert(!lh_watch_managed_level_begin(slot,ieee2,1,sample.stamp,42,2,true));
+    assert(!lh_watch_managed_level_begin(slot,ieee,2,sample.stamp,42,2,true));
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp-1,42,2,true));
+    uint16_t observed_address=short_address;
+    short_address=0x3456;
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,42,2,true));
+    short_address=observed_address;
+    assert(writes==before);
+
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,42,11,true));
+    uint64_t ticket=lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,1,0,true);
+    assert(last_level_transition==0 && last_level_with_on_off);
+    assert(ticket && writes==before+1 && last_write.kind==LH_LEVEL && last_write.value==1);
+    assert(lh_watch_managed_power_status(slot,ticket)==LH_WRITE_UNKNOWN);
+    assert(lh_watch_managed_level_status(slot+1,ticket)==LH_WRITE_UNKNOWN);
+    assert(!lh_watch_managed_power_begin(slot,ieee,1,sample.stamp,false));
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,sample.stamp,2,2,true));
+    tick_at(slot,500);power(1);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_PENDING);
+    tick_at(slot,100);level(1);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_CONFIRMED);
+
+    uint64_t second=lh_watch_managed_level_begin(slot,ieee,1,now,254,10,true);
+    assert(last_level_transition==10);
+    assert(second && last_write.value==254 && writes==before+2);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_UNKNOWN);
+    tick_at(slot,1300);power(0);tick_at(slot,100);level(254);
+    assert(lh_watch_managed_level_status(slot,second)==LH_WRITE_FAILED);
+    tick_at(slot,2000);power(1);tick_at(slot,100);level(254);
+    assert(lh_watch_managed_level_status(slot,second)==LH_WRITE_FAILED);
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,90,2,true);
+    assert(ticket);
+    tick_at(slot,500);power(1);tick_at(slot,100);level(91);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_FAILED);
+    tick_at(slot,2000);power(1);tick_at(slot,100);level(90);
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,75,2,true);
+    assert(ticket);
+    tick_at(slot,500);tick_at(slot,1500);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_FAILED);
+    lh_watch_managed_stop();tick_at(slot,100);
+
+    // White and RGB lamps require a complete color observation too.
+    assert(lh_watch_managed_configure(slot,ieee,1,1));
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_UNKNOWN);
+    tick_at(slot,100);power(1);tick_at(slot,100);level(32);tick_at(slot,100);color(400);
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,120,2,true);
+    assert(ticket);
+    tick_at(slot,500);power(1);tick_at(slot,100);level(120);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_PENDING);
+    tick_at(slot,100);color(400);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_CONFIRMED);
+    uint64_t off=lh_watch_managed_power_begin(slot,ieee,1,now,false);
+    assert(off && lh_watch_managed_level_status(slot,ticket)==LH_WRITE_UNKNOWN);
+    assert(lh_watch_managed_level_status(slot,off)==LH_WRITE_UNKNOWN);
+    assert(!lh_watch_managed_level_begin(slot,ieee,1,now,10,2,true));
+    lh_watch_managed_stop();tick_at(slot,100);
+
+    assert(lh_watch_managed_configure(slot,ieee,1,4));
+    observe_rgb(slot,100,80,8,1,20000,21000,0);
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,200,2,true);
+    assert(ticket);
+    observe_rgb(slot,500,200,8,1,20000,21000,0);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_CONFIRMED);
+    ticket=lh_watch_managed_level_begin(slot,ieee,1,now,199,2,true);
+    assert(ticket && writes==before+8);
+    lh_watch_network_ready(false);
+    assert(lh_watch_managed_level_status(slot,ticket)==LH_WRITE_FAILED);
+    tick_at(slot,100);
+    lh_watch_network_ready(true);
+    assert(lh_watch_probe_begin(ieee,1,2));
+    tick_at(15,100);power(1);tick_at(15,100);level(100);
+    assert(!lh_watch_managed_dimmable(15));
+    assert(!lh_watch_managed_level_begin(15,ieee,1,now,120,2,true));
+    assert(writes==before+8);
+    lh_watch_probe_end();tick_at(15,100);
+}
+
+static void test_white_tickets(void)
+{
+    unsigned before=writes;
+    lh_managed_reading_t sample;
+    assert(!lh_watch_managed_white(16));
+    assert(!lh_watch_managed_white(0));
+    assert(lh_watch_managed_configure(0,ieee,1,1));
+    assert(lh_watch_managed_white(0));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,300,2));
+    observe(100,0,85,300);
+    assert(lh_watch_managed_bridge_snapshot(0,ieee,1,&sample) && sample.valid && !sample.on &&
+           sample.mired==300 && sample.min==220 && sample.max==490);
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,350,2));
+    observe(2000,1,85,300);
+    assert(!lh_watch_managed_white_begin(0,ieee2,1,now,350,2));
+    assert(!lh_watch_managed_white_begin(0,ieee,2,now,350,2));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now-1,350,2));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,350,11));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,219,2));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,491,2));
+    assert(writes==before);
+
+    uint64_t first=lh_watch_managed_white_begin(0,ieee,1,now,220,10);
+    assert(first && last_write.kind==LH_TEMPERATURE && last_write.value==220 && last_white_transition==10);
+    assert(!lh_watch_managed_power_begin(0,ieee,1,now,false));
+    assert(!lh_watch_managed_level_begin(0,ieee,1,now,100,2,true));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,400,2));
+    assert(lh_watch_managed_level_status(0,first)==LH_WRITE_UNKNOWN);
+    assert(lh_watch_managed_power_status(0,first)==LH_WRITE_UNKNOWN);
+    unsigned prior_reads=reads;
+    tick(1200);assert(reads==prior_reads);
+    tick(100);power(1);tick(100);level(85);
+    assert(lh_watch_managed_white_status(0,first)==LH_WRITE_PENDING);
+    tick(100);color(220);
+    assert(lh_watch_managed_white_status(0,first)==LH_WRITE_CONFIRMED);
+    uint64_t second=lh_watch_managed_white_begin(0,ieee,1,now,490,0);
+    assert(second && last_write.value==490 && last_white_transition==0);
+    assert(lh_watch_managed_white_status(0,first)==LH_WRITE_UNKNOWN);
+    observe(500,0,85,490);
+    assert(lh_watch_managed_white_status(0,second)==LH_WRITE_FAILED);
+    observe(2000,1,85,490);
+    assert(lh_watch_managed_white_status(0,second)==LH_WRITE_FAILED);
+    uint64_t third=lh_watch_managed_white_begin(0,ieee,1,now,350,2);
+    assert(third && last_white_transition==2);
+    observe(500,1,85,351);
+    assert(lh_watch_managed_white_status(0,third)==LH_WRITE_FAILED);
+    observe(2000,1,85,350);
+    uint64_t fourth=lh_watch_managed_white_begin(0,ieee,1,now,310,2);
+    assert(fourth && writes==before+4);
+    lh_watch_managed_stop();tick(100);
+    assert(lh_watch_managed_white_status(0,fourth)==LH_WRITE_FAILED);
+
+    // Even an RGB device currently using CT must not impersonate a white-only endpoint.
+    assert(lh_watch_managed_configure(0,ieee,1,4));
+    observe_rgb(0,100,85,24,2,20000,21000,350);
+    assert(!lh_watch_managed_white(0));
+    assert(!lh_watch_managed_white_begin(0,ieee,1,now,400,2));
+    assert(lh_watch_managed_white_status(0,fourth)==LH_WRITE_UNKNOWN);
+    assert(writes==before+4);
+    lh_watch_managed_stop();tick(100);
+}
+
+static void test_rgb_tickets(void)
+{
+    unsigned before=writes;
+    lh_rgb_reading_t sample;
+    assert(lh_watch_managed_configure(0,ieee,1,4));
+    observe_rgb(0,100,85,24,2,20000,21000,350);
+    assert(lh_watch_managed_rgb_snapshot(0,ieee,1,&sample));
+    assert(sample.mode==2 && sample.reading.mired==350 && sample.reading.on);
+    assert(sample.reading.min==220 && sample.reading.max==490);
+    assert(!lh_watch_managed_rgb_begin(0,ieee2,1,now,1,12345,23456,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,2,now,1,12345,23456,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now-1,1,12345,23456,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,0,12345,23456,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,1,0,0,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,1,65280,1,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,1,32768,32769,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,11));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,350,1,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,219,0,2));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,491,0,2));
+    assert(writes==before);
+    uint64_t xy=lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,10);
+    assert(xy && last_write_x==12345 && last_write_y==23456 && last_xy_transition==10);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_PENDING);
+    assert(!lh_watch_managed_rgb_snapshot(0,ieee,1,&sample));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,350,0,0));
+    unsigned prior_reads=reads;
+    tick(1200);assert(reads==prior_reads);
+    observe_rgb(0,100,85,24,1,12345,23456,350);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_CONFIRMED);
+    assert(lh_watch_managed_rgb_snapshot(0,ieee,1,&sample));
+    assert(sample.mode==1 && sample.x==12345 && sample.y==23456 && !sample.reading.mired);
+    uint64_t ct=lh_watch_managed_rgb_begin(0,ieee,1,now,2,490,0,0);
+    assert(ct && last_white_transition==0 && last_write.value==490);
+    assert(lh_watch_managed_white_status(0,ct)==LH_WRITE_UNKNOWN);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_UNKNOWN);
+    observe_rgb(0,500,85,24,2,12345,23456,490);
+    assert(lh_watch_managed_rgb_status(0,ct)==LH_WRITE_CONFIRMED);
+    xy=lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,2);
+    assert(xy && writes==before+3);
+    observe_rgb(0,500,85,24,2,12345,23456,490);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_FAILED);
+    observe_rgb(0,2000,85,8,1,12345,23456,490);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_FAILED);
+    assert(lh_watch_managed_rgb_snapshot(0,ieee,1,&sample));
+    assert(!sample.reading.min && !sample.reading.max && !sample.reading.mired);
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,350,0,2));
+    // Equal targets still require a fresh readback for the ticket.
+    xy=lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,0);
+    assert(xy && writes==before+4 && last_xy_transition==0);
+    observe_rgb(0,500,85,8,1,12345,23455,0);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_FAILED);
+    observe_rgb(0,2000,85,8,1,12345,23455,0);
+    xy=lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,2);
+    observe_rgb_power(0,500,0,85,8,1,12345,23456,0);
+    assert(lh_watch_managed_rgb_status(0,xy)==LH_WRITE_FAILED);
+    observe_rgb_power(0,2000,0,85,8,1,12345,23456,0);
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,1,12345,23456,2));
+    observe_rgb(0,2000,85,24,0,12345,23456,490);
+    assert(!lh_watch_managed_rgb_snapshot(0,ieee,1,&sample));
+    assert(!lh_watch_managed_rgb_begin(0,ieee,1,now,2,350,0,2));
+    assert(writes==before+5);
+    lh_watch_managed_stop();tick(100);
 }
 
 int main(void)
@@ -297,6 +734,17 @@ int main(void)
     assert(lh_watch_managed_configure(15,ieee,1,2));
     assert(!lh_watch_managed_configure(15,ieee,1,1)); // no silent profile takeover
     lh_watch_managed_stop();tick_at(15,100);
+    test_rgb();
+    test_power_tickets();
+    test_plain_level();
+    test_level_tickets();
+    test_white_tickets();
+    test_rgb_tickets();
+    puts("Managed Zigbee RGB tickets: exact XY, optional CT, power, mode and readback passed");
+    puts("Managed Zigbee white tickets: physical range, active power, transition, binding and readback passed");
+    puts("Managed Zigbee brightness tickets: plain and with-on/off, dimmer, white, RGB, exclusive writes and readback passed");
+    puts("Managed Zigbee OnOff ticket: verified binding, exclusive write, exact readback, timeout, mismatch and disconnect passed");
+    puts("Zigbee RGB uses confirmed color modes, XY writes, CT transition and read-only inventory");
     puts("Zigbee read-only probe: full baseline, identity change, no writer takeover or commands passed");
     puts("Managed Zigbee lane: guarded writes, readback and failed confirmation passed");
     puts("Zigbee watch mock: identity, baseline, Rust dim/color, readback, timeout, stop, multi-position routing, duplicate, burst, overflow and expiry passed");

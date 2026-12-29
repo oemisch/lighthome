@@ -15,6 +15,15 @@ pub fn candidates(resolved:impl IntoIterator<Item=SocketAddr>,fallback:Option<So
     }
     result
 }
+/// Promote one currently routed DNS-SD candidate. Preserve all fallback
+/// addresses and their relative order. No hint can bypass CASE.
+pub fn prefer_routed(peers:&mut [SocketAddr], mut routed:impl FnMut(&[u8;16])->bool) {
+    if let Some(i)=peers.iter().position(|peer| match peer {
+        SocketAddr::V6(v6)=>routed(&v6.ip().octets()),
+        _=>false,
+    }) { peers[..=i].rotate_right(1); }
+}
+
 /// Collect distinct matching commissionable instance IDs without trusting
 /// DNS-SD as identity. Never automatically pick one of multiple devices.
 #[derive(Default)]
@@ -30,6 +39,11 @@ impl UniqueCommissionable {
             _=>{},
         }
     }
+    // Never retry ambiguity as an empty result: one device could disappear
+    // on a later pass, making a previously ambiguous match look unique.
+    pub(crate) fn retry_empty(&self, completed:u8)->bool{
+        completed==1 && self.first.is_none()
+    }
     pub(crate) fn sole(&self)->Option<u64>{
         if self.ambiguous {None}else{self.first}
     }
@@ -40,10 +54,26 @@ mod tests{
     #[test]fn commissionable_discovery_rejects_ambiguous_instances(){
         let mut found=UniqueCommissionable::default();
         assert_eq!(found.sole(),None);
+        assert!(found.retry_empty(1));
+        assert!(!found.retry_empty(2));
         found.observe(12);found.observe(12);
+        assert!(!found.retry_empty(1));
         assert_eq!(found.sole(),Some(12));
         found.observe(13);found.observe(12);
+        assert!(!found.retry_empty(1));
         assert_eq!(found.sole(),None);
+    }
+    #[test]fn prefer_current_route_without_losing_fallbacks(){
+        let a="[fd00::10]:5540".parse().unwrap();
+        let b="[fe80::a%3]:5540".parse().unwrap();
+        let c="[fd01::b]:5540".parse().unwrap();
+        let mut peers=[a,b,c];
+        prefer_routed(&mut peers, |_|false);
+        assert_eq!(peers,[a,b,c]);
+        prefer_routed(&mut peers, |ip|ip[1]==1);
+        assert_eq!(peers,[c,a,b]);
+        prefer_routed(&mut peers, |_|true);
+        assert_eq!(peers,[c,a,b]);
     }
     #[test]fn changed_addresses_and_scopes_are_ranked_before_fallback(){
         let old="[fd00::10]:5540".parse().unwrap();

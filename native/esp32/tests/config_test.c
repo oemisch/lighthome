@@ -31,6 +31,11 @@ bool lh_matter_maintenance_begin(void){
     busy=true;return true;
 }
 void lh_matter_maintenance_end(void){assert(busy);busy=false;}
+static bool boot_ready=true;
+bool lh_vault_prepare_remote(uint64_t base,const uint8_t *json,size_t len,bool persist){
+    assert(base>0 && json && len && (!persist || busy));
+    return boot_ready;
+}
 bool lh_vault_peer_confirmed(uint64_t node){return node==confirmed_peer;}
 bool lh_hidden_input(const char *prompt,char *out,size_t cap){
     assert(!strcmp(prompt,"Candidate topology JSON (single line)"));hidden_calls++;
@@ -136,6 +141,36 @@ static void check_registration(void){
     assert(lh_config_registration_apply(9,digest,102,1,1,&next)==LH_CONFIG_REGISTRATION_STALE_PLAN);
 }
 
+static void check_remote(void){
+    char reply[256],digest[65];
+    const uint8_t *data=(const uint8_t*)first;
+    direct_record(10,second);
+    size_t n=strlen(first);
+    unsigned writes=set_calls;
+    assert(!lh_remote_plan(10,data,n-1,reply));
+    assert(!lh_remote_plan(9,data,n,reply));
+    assert(lh_remote_plan(10,(const uint8_t*)second,strlen(second),reply));
+    assert(strstr(reply,"\"changed\":false") && !candidate);
+    busy=true;
+    assert(lh_remote_plan(10,data,n,reply) && plan_digest(digest));
+    assert(strstr(reply,"\"diff.colorProfile\":true") && strstr(reply,digest));
+    assert(!lh_remote_apply(10,digest) && candidate);
+    busy=false;
+    char *args[]={"config-apply","10",digest};
+    assert(apply(3,args) && candidate);
+    assert(!lh_remote_apply(9,digest) && !lh_remote_apply(10,"wrong"));
+    now_us+=CONFIG_PLAN_TTL_US;
+    assert(!lh_remote_apply(10,digest));
+    assert(lh_remote_plan(10,data,n,reply));
+    boot_ready=false;
+    assert(!lh_remote_apply(10,digest) && !busy && set_calls==writes);
+    boot_ready=true;
+    assert(lh_remote_plan(10,data,n,reply));
+    assert(lh_remote_apply(10,digest) && !busy && !candidate && set_calls==writes+1);
+    assert(!lh_remote_apply(10,digest));
+    check_record(11,first);
+}
+
 int main(void){
     char *plan_args[]={"config-plan"};
     char *apply0[]={"config-apply","0",reviewed},*apply1[]={"config-apply","1",reviewed},*apply2[]={"config-apply","2",reviewed};
@@ -193,7 +228,24 @@ int main(void){
     assert(!review(1,plan_args));commit_then_error=true;assert(apply(3,apply2)==1&&!candidate);commit_then_error=false;
     check_record(3,second);assert(apply(3,apply2)==1);
     input=first;direct_record(UINT64_MAX,second);assert(!review(1,plan_args));assert(apply(3,maxrev)==1&&!candidate);check_record(UINT64_MAX,second);
+    direct_record(4,second);
+    unsigned writes=set_calls;
+    const char address[]="0102030405060708";
+    assert(!lh_config_stage_zigbee(3,address,1,1,"desk")&&!candidate);
+    assert(!lh_config_stage_zigbee(4,address,1,1,"lab-lamp")&&!candidate);
+    assert(lh_config_stage_zigbee(4,address,1,1,"desk")&&candidate);
+    assert(!lh_config_stage_zigbee(4,address,1,1,"other")&&candidate);
+    assert(strstr((const char *)candidate,"lab-wheel")&&strstr((const char *)candidate,"gamma")&&
+           strstr((const char *)candidate,"enabled\":false")&&strstr((const char *)candidate,address));
+    assert(writes==set_calls);check_record(4,second);
+    char digest[65];assert(plan_digest(digest));
+    char *apply4[]={"config-apply","4",digest};
+    assert(!apply(3,apply4)&&set_calls==writes+1);
+    assert(!lh_config_stage_zigbee(5,address,1,1,"same-device")&&!candidate);
+    assert(lh_config_stage_zigbee(5,"1112131415161718",1,3,"socket")&&candidate);
+    assert(!cancel(1,cancel_args));
     check_registration();
+    check_remote();
     puts("Topology NVS: validation, revisions, digest, TTL, failed commits and confirmed registration passed");
     return 0;
 }

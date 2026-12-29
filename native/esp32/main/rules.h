@@ -19,6 +19,9 @@ void lh_engine_disconnect(lh_engine_t *engine, uint8_t slot);
 void lh_engine_observe_white(lh_engine_t *engine, uint8_t slot, bool on, uint8_t level,
                              uint16_t mired, uint16_t min, uint16_t max, uint64_t now_ms,
                              lh_emit_t emit, void *context);
+void lh_engine_observe_sunset(lh_engine_t *engine, uint8_t slot, bool on, uint8_t level,
+                              uint16_t mired, uint16_t min, uint16_t max, uint64_t now_ms,
+                              lh_emit_t emit, void *context);
 void lh_engine_event(lh_engine_t *engine, uint8_t source, uint16_t endpoint, uint8_t kind,
                      uint64_t number, uint8_t count, uint64_t now_ms, lh_emit_t emit, void *context);
 void lh_engine_event_at(lh_engine_t *engine, uint8_t source, uint16_t endpoint, uint8_t kind,

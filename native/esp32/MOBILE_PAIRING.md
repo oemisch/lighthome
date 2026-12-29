@@ -62,8 +62,10 @@ After a lost response, poll by ID and consult the durable peer ledger before
 resubmitting. For stage meanings, see [commissioning diagnostics](README.md#isolated-on-network-commissioning-experimental).
 Thread commissioning requires a reachable external border router.
 
-Register only an endpoint with a verified `white`, `level` or `outlet`
-profile. The inspection is valid for five minutes. Review the proposed role
+Register only an endpoint with a verified `white`, `rgb`, `level` or `outlet`
+profile. The RGB capability flag (64) describes advertised color support.
+Registration requires a successful readback with the matching profile.
+The inspection is valid for five minutes. Review the proposed role
 and apply the returned digest and revision explicitly. The current workflow
 uses the board-owned fabric and rejects imported boot identities. After
 registration, retain the saved peer and configure groups and boot separately.

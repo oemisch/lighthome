@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+// Trusted maintenance host only. See ADMIN.md for provisioning and recovery.
+import { createHash } from "node:crypto";
+import { constants, openSync, fstatSync, readFileSync, closeSync } from "node:fs";
+import { isIPv4 } from "node:net";
+import { connect } from "node:tls";
+import { pathToFileURL } from "node:url";
+
+const cipher = "PSK-AES128-GCM-SHA256";
+const commands = [
+    null, ["status"], ["config"], ["plan","rev","json"], ["apply","rev","digest"],
+    ["rebind","rev"], ["stop"], ["restart"], ["stage","image"], ["activate","digest"], ["confirm"], ["timings"], ["radio"], ["resume","rev"],
+];
+
+class AdminError extends Error {}
+function check(value, message = "Invalid device response") {
+    if (!value) throw new AdminError(message);
+}
+function readLocal(path, limit, key = false) {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+        const s = fstatSync(fd);
+        check(s.isFile() && s.size > 0 && s.size <= limit, "Invalid local file size or type");
+        if (key) check(s.uid === process.getuid() && [0o400,0o600].includes(s.mode & 0o7777) &&
+            s.size === 32 && s.nlink === 1, "Use a private 32-byte key owned by this user (0600 or 0400)");
+        const data = readFileSync(fd);
+        check(data.length === s.size, "Local file changed during read");
+        return data;
+    } finally { closeSync(fd); }
+}
+
+function compact(bytes) {
+    const raw = new TextDecoder("utf-8", {fatal:true}).decode(bytes);
+    const parsed = JSON.parse(raw);
+    check(Array.isArray(parsed?.lamps) && Array.isArray(parsed?.wheels), "Expected a topology");
+    // Preserve all number spellings, escapes and duplicate keys for the
+    // authoritative strict firmware parser. Remove whitespace outside strings.
+    const body = Buffer.from(raw.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, token => token[0] === '"' ? token : ""));
+    check(body.length <= 8192, "Topology exceeds device limit");
+    return body;
+}
+
+export function request([command, ...args]) {
+    const opcode = commands.findIndex(entry => entry?.[0] === command);
+    check(opcode > 0 && args.length === commands[opcode].length - 1,
+        "Usage: node admin.mjs HOST KEYFILE COMMAND [arguments] (see ADMIN.md)");
+    const header = Buffer.alloc(45);
+    header[0] = opcode;
+    let body;
+    args.forEach((value,i) => {
+        switch (commands[opcode][i+1]) {
+            case "rev":
+                check(/^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) < (1n << 64n) - 1n, "Invalid revision");
+                header.writeBigUInt64BE(BigInt(value),1);
+                break;
+            case "digest":
+                check(/^[a-fA-F0-9]{64}$/.test(value), "Expected SHA-256 digest");
+                header.write(value,13,32,"hex");
+                break;
+            case "json": body = compact(readLocal(value,256*1024)); break;
+            case "image":
+                body = readLocal(value,0x480000);
+                check(body[0] === 0xe9 && body.length >= 1024, "Expected ESP application image");
+                break;
+        }
+    });
+    if (body) {
+        header.writeUInt32BE(body.length,9);
+        createHash("sha256").update(body).digest().copy(header,13);
+    }
+    return {command,header,body};
+}
+
+function response(line, {command,header}) {
+    const reply = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(line));
+    check(reply?.ok !== false, "Request rejected by device");
+    const digest = header.toString("hex",13);
+    const {revision, lamps, wheels} = reply;
+    if (command === "plan") {
+        check(revision === header.readBigUInt64BE(1).toString() && reply.digest === digest,
+            "Device plan revision or digest mismatch");
+        check(typeof reply.changed === "boolean" && typeof reply["diff.colorProfile"] === "boolean" &&
+            Number.isInteger(lamps) && Number.isInteger(wheels));
+        return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
+    }
+    check(reply.ok === true);
+    if (command === "radio") {
+        check(Array.isArray(reply.radio) && reply.radio.length<=96 &&
+            reply.radio.every(row=>Array.isArray(row) && row.length===4 &&
+                typeof row[1]==="string" && /^[a-z0-9_]{1,32}$/.test(row[1]) &&
+                [row[0],row[2],row[3]].every(Number.isSafeInteger)));
+        return {radio:reply.radio};
+    }
+    if (command === "timings") {
+        const rows=reply.timings;
+        check(Array.isArray(rows) && rows.length===8 && rows.every(r=>Array.isArray(r) &&
+            r.length===4 && r.every(v=>Number.isSafeInteger(v) && v>=0)));
+        const groups=offset=>Object.fromEntries(["dispatch","ack","readback","failed"].map((phase,i)=>{
+            const [count,last,mean,peak]=rows[offset+i];
+            return [phase,{count,last,mean,peak}];
+        }));
+        return {matter:groups(0),hub:groups(4)};
+    }
+    if (command === "stage") return {ok:true,digest};
+    if (command !== "config" && command !== "status") return {ok:true};
+    check(typeof revision === "string" && /^\d{1,20}$/.test(revision));
+    if (command === "config") {
+        check(Array.isArray(reply.topology?.lamps) && Array.isArray(reply.topology?.wheels));
+        return {ok:true,revision,topology:reply.topology};
+    }
+    const {running,slot,pending,uptime_ms,free,rssi} = reply;
+    check(typeof running === "boolean" && typeof pending === "boolean" &&
+        typeof slot === "string" && /^[\w-]{1,16}$/.test(slot) &&
+        [lamps,wheels,uptime_ms,free,rssi].every(Number.isSafeInteger));
+    return {ok:true,revision,lamps,wheels,running,slot,pending,uptime_ms,free,rssi};
+}
+
+export async function administer(host, keyFile, args, port = 8444) {
+    check(isIPv4(host), "Use the device IPv4 address");
+    const message = request(args);
+    const psk = readLocal(keyFile,32,true);
+    let socket, deadline;
+    try {
+        return await new Promise((resolve,reject) => {
+            // PSK-only suite has no X.509 server certificate. The TLS Finished
+            // messages authenticate possession of the key on both sides.
+            socket = connect({host,port,minVersion:"TLSv1.2",maxVersion:"TLSv1.2",
+                ciphers:cipher,rejectUnauthorized:false,
+                pskCallback:() => ({identity:"lighthome-admin-v1",psk})});
+            const lost = () => reject(new AdminError("No verified reply. Check status and config before retrying"));
+            deadline = setTimeout(lost, message.command === "stage" ? 180000 : 20000);
+            socket.once("error",lost).once("close",lost);
+            socket.once("secureConnect",() => {
+                if (socket.getProtocol() !== "TLSv1.2" || socket.getCipher().name !== cipher ||
+                    !socket.setMaxSendFragment(4096)) return lost();
+                socket.write(message.header);
+                if (message.body) socket.write(message.body);
+            });
+            let data = Buffer.alloc(0);
+            socket.on("data",chunk => {
+                if (data.length + chunk.length > 9216) return lost();
+                data = Buffer.concat([data,chunk]);
+                const end = data.indexOf(10);
+                if (end < 0) return;
+                if (end !== data.length - 1) return lost();
+                try { resolve(response(data.subarray(0,end),message)); }
+                catch (error) { reject(error); }
+            });
+        });
+    } finally {
+        clearTimeout(deadline);
+        socket?.destroy();
+        psk.fill(0);
+    }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    const [host,keyFile,...args] = process.argv.slice(2);
+    try { console.log(JSON.stringify(await administer(host,keyFile,args))); }
+    catch (error) {
+        console.error(error instanceof AdminError ? error.message : "Admin request failed. Check local files and device status");
+        process.exitCode = 1;
+    }
+}

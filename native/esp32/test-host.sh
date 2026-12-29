@@ -33,3 +33,19 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_mobile_sdk -I tests/mock_vault_sdk -I main \
     tests/mobile_api_test.c main/mobile_api.c -o "$target_dir/mobile-api-test"
 "$target_dir/mobile-api-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_rio_sdk -I tests/mock_vault_sdk -I main \
+    tests/thread_route_test.c main/thread_route.c -o "$target_dir/thread-route-test"
+"$target_dir/thread-route-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main \
+    tests/wifi_recovery_test.c -o "$target_dir/wifi-recovery-test"
+"$target_dir/wifi-recovery-test"
+
+"${CC:-cc}" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I tests/mock_vault_sdk \
+    tests/lab_observer_test.c -o "$target_dir/lab-observer-test"
+"$target_dir/lab-observer-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I main \
+    tests/wheel_trial_test.c -o "$target_dir/wheel-trial-test"
+"$target_dir/wheel-trial-test"

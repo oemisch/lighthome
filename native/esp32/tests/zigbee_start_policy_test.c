@@ -10,5 +10,10 @@ int main(void){
     assert(!lh_zb_formation_allowed(false,false));
     assert(!lh_zb_formation_allowed(true,false));
     assert(!lh_zb_formation_allowed(true,true));
+    assert(lh_zb_wait_station(true,false,0));
+    assert(lh_zb_wait_station(true,false,44999));
+    assert(!lh_zb_wait_station(true,false,45000));
+    assert(!lh_zb_wait_station(true,true,0));
+    assert(!lh_zb_wait_station(false,false,0));
     puts("Zigbee startup policy: resume never forms; unsolicited formation cannot enable routing");
 }

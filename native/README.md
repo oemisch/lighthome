@@ -173,6 +173,34 @@ eight devices connected. Its first post-upgrade spot check measured
 upgrade. Use `native/pi-install.sh rollback-native` to restore the previous
 native release.
 
+## Delegating one Matter lamp's color adjustments
+
+The native service accepts `LIGHTHOME_EXTERNAL_COLOR_LAMP` with the exact ID
+of one enabled, dimmable Matter lamp from `agent config`. An unknown ID,
+a disabled lamp, a gateway device or an on/off-only target prevents startup.
+The Pi continues reading power and level for this lamp and handling its
+wheel and group commands. It skips color reads and automatic white/RGB
+corrections. The configuration revision, groups and pairings stay unchanged.
+
+Keep the second controller in observe mode until the handoff is verified.
+Use a separate user systemd drop-in for `badlicht.service`, e.g.
+`95-external-color.conf` with the following content using a synthetic ID.
+
+```ini
+[Service]
+Environment=LIGHTHOME_EXTERNAL_COLOR_LAMP=desk
+```
+
+With a compatible binary installed, run `systemctl --user daemon-reload`,
+then `systemctl --user restart badlicht.service`. Check the current process's
+journal for `External color control enabled for Matter lamp desk` and check
+device readiness before enabling external writes. Verify wheel dimming and
+group switching physically. If the external controller goes offline, the Pi
+does not automatically resume corrections. To restore local control, first
+disable external corrections, remove only this drop-in, reload and restart.
+Do this before reverting to an older binary or the legacy Node service,
+which ignore the override.
+
 ## Embedded target experiment
 
 The [ESP32-C5 bench firmware](esp32/README.md) shares the Rust rules but uses

@@ -11,3 +11,9 @@ static inline lh_zb_boot_action_t lh_zb_boot_action(bool resume_only,bool factor
 static inline bool lh_zb_formation_allowed(bool resume_only,bool requested){
     return !resume_only&&requested;
 }
+
+// Give the dual-band station its initial scan and one retry. A missing AP
+// must not indefinitely block local Zigbee operation.
+static inline bool lh_zb_wait_station(bool resume,bool connected,unsigned elapsed_ms){
+    return resume && !connected && elapsed_ms<45000u;
+}

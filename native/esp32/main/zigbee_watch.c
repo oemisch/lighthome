@@ -1,6 +1,7 @@
 // Three explicitly selected bench position lanes. Transport-only state: actual device
 // behavior and color curves remain in the shared Rust controller.
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
@@ -19,8 +20,10 @@
 #define WATCH_COUNT 16
 #define BENCH_COUNT 3
 
-typedef enum { PROFILE_OUTLET, PROFILE_LEVEL, PROFILE_WHITE } profile_t;
+typedef enum { PROFILE_OUTLET, PROFILE_LEVEL, PROFILE_WHITE, PROFILE_RGB } profile_t;
 typedef enum { PHASE_IDLE, PHASE_POWER, PHASE_LEVEL, PHASE_COLOR } phase_t;
+enum { COLOR_MODE_HS=0, COLOR_MODE_XY=1, COLOR_MODE_CT=2 };
+enum { COLOR_CAP_XY=1<<3, COLOR_CAP_CT=1<<4 };
 
 typedef struct {
     uint16_t endpoint;
@@ -48,9 +51,13 @@ typedef struct {
     bool on;
     uint8_t level;
     uint16_t mired, min, max;
+    uint16_t x, y, expected_x, expected_y;
+    uint8_t color_mode;
     uint64_t deadline, due, cycle_started, fresh_at, number;
     uint16_t wheel;
     lh_command_t expected, command;
+    uint64_t bridge_ticket;
+    uint8_t bridge_status, bridge_kind;
     lh_engine_t *engine;
     input_t *queue;
     unsigned head, length;
@@ -60,6 +67,12 @@ typedef struct {
 static watch_t watches[WATCH_COUNT];
 static input_t bench_queues[BENCH_COUNT][QUEUE_CAPACITY];
 static uint8_t route_mask;
+static uint64_t last_bridge_ticket;
+
+static void fail_pending_bridge(watch_t *w)
+{
+    if (w->bridge_status == LH_WRITE_PENDING) w->bridge_status = LH_WRITE_FAILED;
+}
 
 static void clear_route(void)
 {
@@ -90,6 +103,7 @@ static void reset_observation(watch_t *w, const char *reason)
     if (w->engine) lh_engine_disconnect(w->engine, 0);
     w->waiting = false;
     w->baseline = false;
+    fail_pending_bridge(w);
     w->confirm = false;
     w->wheel = 0;
     w->phase = PHASE_IDLE;
@@ -105,11 +119,46 @@ static void capture(uint8_t slot, lh_command_t command, void *context)
     }
 }
 
+static double linear_component(uint8_t value)
+{
+    double c = (double)value / 255.0;
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+static bool rgb_to_xy(const uint8_t rgb[3], uint16_t *x, uint16_t *y)
+{
+    // Same sRGB transfer and CIE matrix as the desktop Matter transport.
+    double r = linear_component(rgb[0]);
+    double g = linear_component(rgb[1]);
+    double b = linear_component(rgb[2]);
+    double xx = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+    double yy = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+    double zz = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+    double sum = xx + yy + zz;
+    if (sum == 0) return false;
+    *x = (uint16_t)round(65536.0 * xx / sum);
+    *y = (uint16_t)round(65536.0 * yy / sum);
+    return true;
+}
+
+typedef struct {
+    uint16_t transition_ds;
+    bool preserve_power; // Only for plain MoveToLevel
+    bool exact_xy;
+    uint16_t x,y;
+} dispatch_options_t;
+
+static bool valid_xy(uint16_t x,uint16_t y)
+{
+    return x<=65279 && y<=65279 && (uint32_t)x+y<=65536 && (x || y);
+}
+
 // Call only after returning from Rust; no synchronous reentry into its context.
-static bool dispatch(watch_t *w, lh_command_t command)
+static bool dispatch(watch_t *w, lh_command_t command, dispatch_options_t options)
 {
     uint16_t address;
     if (!w->active || w->probe || !w->network_ready || !resolve(w,&address)) return false;
+    const uint16_t transition_ds=options.transition_ds;
     esp_zb_zcl_basic_cmd_t basic = {0};
     basic.dst_addr_u.addr_short = address;
     basic.dst_endpoint = w->endpoint;
@@ -126,21 +175,44 @@ static bool dispatch(watch_t *w, lh_command_t command)
         break;
     }
     case LH_LEVEL: {
-        if (w->profile == PROFILE_OUTLET || command.value < 2 || command.value > 254) return false;
+        if (w->profile == PROFILE_OUTLET || command.value < 1 || command.value > 254) return false;
         esp_zb_zcl_move_to_level_cmd_t request = {
             .zcl_basic_cmd = basic, .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-            .level = (uint8_t)command.value, .transition_time = 2,
+            .level = (uint8_t)command.value, .transition_time = transition_ds,
         };
-        tsn = esp_zb_zcl_level_move_to_level_with_onoff_cmd_req(&request);
+        tsn = options.preserve_power ? esp_zb_zcl_level_move_to_level_cmd_req(&request)
+                                     : esp_zb_zcl_level_move_to_level_with_onoff_cmd_req(&request);
         break;
     }
     case LH_TEMPERATURE: {
-        if (w->profile != PROFILE_WHITE || command.value < w->min || command.value > w->max) return false;
+        if ((w->profile != PROFILE_WHITE && w->profile != PROFILE_RGB) ||
+            !w->min || command.value < w->min || command.value > w->max) return false;
         esp_zb_zcl_color_move_to_color_temperature_cmd_t request = {
             .zcl_basic_cmd = basic, .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
-            .color_temperature = command.value, .transition_time = 2,
+            .color_temperature = command.value, .transition_time = transition_ds,
         };
         tsn = esp_zb_zcl_color_move_to_color_temperature_cmd_req(&request);
+        break;
+    }
+    case LH_RGB: {
+        uint16_t x, y;
+        if (w->profile != PROFILE_RGB) return false;
+        if (options.exact_xy) {
+            // Matter supplies exact XY values. Even when equal, send once and
+            // require a new observation before confirming this bridge ticket.
+            x=options.x;
+            y=options.y;
+        } else {
+            if (!rgb_to_xy(command.rgb, &x, &y)) return false;
+            if (w->color_mode == COLOR_MODE_XY && w->x == x && w->y == y) return true;
+        }
+        esp_zb_zcl_color_move_to_color_cmd_t request = {
+            .zcl_basic_cmd = basic, .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
+            .color_x = x, .color_y = y, .transition_time = transition_ds,
+        };
+        tsn = esp_zb_zcl_color_move_to_color_cmd_req(&request);
+        w->expected_x = x;
+        w->expected_y = y;
         break;
     }
     default:
@@ -149,6 +221,7 @@ static bool dispatch(watch_t *w, lh_command_t command)
     w->confirm = true;
     w->expected = command;
     w->due = millis() + SETTLE_MS;
+    if (transition_ds>2) w->due+=(transition_ds-2)*100u;
     ESP_LOGI(TAG, "Rust command queued: kind=%u value=%u tsn=%u", command.kind, command.value, tsn);
     return true;
 }
@@ -190,13 +263,22 @@ static void complete_observation(watch_t *w)
         switch (w->expected.kind) {
         case LH_POWER: matched = w->on == (w->expected.value != 0); break;
         case LH_LEVEL: matched = w->on && w->level == w->expected.value; break;
-        case LH_TEMPERATURE: matched = w->mired == w->expected.value; break;
+        case LH_TEMPERATURE:
+            matched = (w->bridge_status != LH_WRITE_PENDING || w->on) &&
+                w->mired == w->expected.value &&
+                (w->profile == PROFILE_WHITE || w->color_mode == COLOR_MODE_CT);
+            break;
+        case LH_RGB:
+            matched = (w->bridge_status != LH_WRITE_PENDING || w->on) &&
+                w->color_mode == COLOR_MODE_XY && w->x == w->expected_x && w->y == w->expected_y;
+            break;
         }
         w->confirm = false;
         if (!matched) {
             reset_observation(w,"Command readback differs");
             return;
         }
+        if (w->bridge_status == LH_WRITE_PENDING) w->bridge_status = LH_WRITE_CONFIRMED;
         ESP_LOGI(TAG, "Command readback confirmed");
     }
 
@@ -204,8 +286,12 @@ static void complete_observation(watch_t *w)
     w->baseline = true;
     w->emitted = false;
     if (w->managed) return; // the unified Rust dispatcher owns the rules
-    lh_engine_observe_white(w->engine, 0, w->on, w->level, w->mired,
-                            w->min, w->max, now, capture, w);
+    if (w->profile == PROFILE_RGB)
+        lh_engine_observe_sunset(w->engine, 0, w->on, w->level, w->mired,
+                                 w->min, w->max, now, capture, w);
+    else
+        lh_engine_observe_white(w->engine, 0, w->on, w->level, w->mired,
+                                w->min, w->max, now, capture, w);
     // If the Rust observation generated a color command, defer a queued synthetic
     // wheel input until its readback is verified, rather than issuing two writes.
     if (!w->emitted && w->wheel) {
@@ -214,7 +300,7 @@ static void complete_observation(watch_t *w)
         lh_engine_event(w->engine, 0, endpoint, 6, ++w->number, 1, now, capture, w);
     }
     if (!w->emitted) drain(w,now);
-    if (w->emitted && !dispatch(w,w->command)) reset_observation(w,"Could not dispatch command");
+    if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,"Could not dispatch command");
 }
 
 static void send_read(watch_t *w)
@@ -222,6 +308,15 @@ static void send_read(watch_t *w)
     static uint16_t power_attrs[] = {ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID};
     static uint16_t level_attrs[] = {ESP_ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID};
     static uint16_t color_attrs[] = {
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMPERATURE_ID,
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MIN_MIREDS_ID,
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MAX_MIREDS_ID,
+    };
+    static uint16_t rgb_attrs[] = {
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_MODE_ID,
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_CAPABILITIES_ID,
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_X_ID,
+        ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_Y_ID,
         ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMPERATURE_ID,
         ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MIN_MIREDS_ID,
         ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MAX_MIREDS_ID,
@@ -249,8 +344,13 @@ static void send_read(watch_t *w)
         break;
     case PHASE_COLOR:
         req.clusterID = ESP_ZB_ZCL_CLUSTER_ID_COLOR_CONTROL;
-        req.attr_number = 3;
-        req.attr_field = color_attrs;
+        if (w->profile == PROFILE_RGB) {
+            req.attr_number = sizeof(rgb_attrs) / sizeof(rgb_attrs[0]);
+            req.attr_field = rgb_attrs;
+        } else {
+            req.attr_number = sizeof(color_attrs) / sizeof(color_attrs[0]);
+            req.attr_field = color_attrs;
+        }
         break;
     default:
         return;
@@ -296,7 +396,7 @@ static void tick(uint8_t index)
         if (!w->waiting && !w->confirm && w->phase==PHASE_IDLE && w->length) {
             w->emitted=false;
             drain(w,now);
-            if (w->emitted && !dispatch(w,w->command)) reset_observation(w,"Could not dispatch routed command");
+            if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,"Could not dispatch routed command");
         }
         if (w->waiting && now >= w->deadline) {
             reset_observation(w,"Read timeout");
@@ -318,7 +418,11 @@ void lh_watch_network_ready(bool ready)
     for (unsigned i=0; i<WATCH_COUNT; ++i) {
         watch_t *w=&watches[i];
         w->network_ready=ready;
-        if (!ready) { w->active=false; w->waiting=false; }
+        if (!ready) {
+            fail_pending_bridge(w);
+            w->active=false;
+            w->waiting=false;
+        }
     }
 }
 
@@ -336,6 +440,7 @@ bool lh_watch_configure_at(unsigned position, uint16_t short_address, uint8_t en
             !memcmp(watches[i].ieee,ieee,sizeof(ieee))) return false;
     profile_t selected;
     if (strcmp(profile, "white") == 0) selected = PROFILE_WHITE;
+    else if (strcmp(profile, "rgb") == 0) selected = PROFILE_RGB;
     else if (strcmp(profile, "level") == 0) selected = PROFILE_LEVEL;
     else if (strcmp(profile, "outlet") == 0) selected = PROFILE_OUTLET;
     else return false;
@@ -343,6 +448,7 @@ bool lh_watch_configure_at(unsigned position, uint16_t short_address, uint8_t en
     w->endpoint = endpoint;
     w->profile = selected;
     w->managed=false;w->probe=false;
+    w->bridge_ticket=0;w->bridge_status=LH_WRITE_UNKNOWN;
     w->queue=bench_queues[index];
     w->active = true;
     w->reconfigure = true;
@@ -365,6 +471,7 @@ void lh_watch_stop(void)
 {
     clear_route();
     for (unsigned i=0;i<WATCH_COUNT;++i) {
+        fail_pending_bridge(&watches[i]);
         watches[i].active=false;
         watches[i].waiting=false;
         watches[i].wheel=0;
@@ -464,6 +571,45 @@ static bool value(const esp_zb_zcl_cmd_read_attr_resp_message_t *response, uint1
     return false;
 }
 
+static bool temperature_bounds(watch_t *w, const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
+{
+    return value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MIN_MIREDS_ID,
+                 ESP_ZB_ZCL_ATTR_TYPE_U16, &w->min, 2) &&
+        value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MAX_MIREDS_ID,
+              ESP_ZB_ZCL_ATTR_TYPE_U16, &w->max, 2) &&
+        w->min && w->min <= w->max && w->max <= 65279;
+}
+
+static bool temperature_reading(watch_t *w, const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
+{
+    return value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMPERATURE_ID,
+                 ESP_ZB_ZCL_ATTR_TYPE_U16, &w->mired, 2) &&
+        w->mired >= w->min && w->mired <= w->max;
+}
+
+static bool rgb_reading(watch_t *w, const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
+{
+    uint16_t caps;
+    if (!value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_CAPABILITIES_ID,
+               ESP_ZB_ZCL_ATTR_TYPE_16BITMAP, &caps, 2) || !(caps & COLOR_CAP_XY) ||
+        !value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_MODE_ID,
+               ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM, &w->color_mode, 1) ||
+        w->color_mode > COLOR_MODE_CT ||
+        !value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_X_ID,
+               ESP_ZB_ZCL_ATTR_TYPE_U16, &w->x, 2) ||
+        !value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_CURRENT_Y_ID,
+               ESP_ZB_ZCL_ATTR_TYPE_U16, &w->y, 2) ||
+        w->x > 65279 || w->y > 65279 || (uint32_t)w->x + w->y > 65536 ||
+        (w->color_mode == COLOR_MODE_XY && !(w->x || w->y))) return false;
+    if (caps & COLOR_CAP_CT) {
+        if (!temperature_bounds(w, response)) return false;
+    }
+    if (w->color_mode == COLOR_MODE_CT)
+        return (caps & COLOR_CAP_CT) && temperature_reading(w, response);
+    // The Rust controller uses zero to indicate that CT is not the active mode.
+    return true;
+}
+
 static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
 {
     if (!w->active || w->reconfigure || !w->waiting ||
@@ -503,11 +649,9 @@ static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message
         else w->phase = PHASE_COLOR;
         return;
     case PHASE_COLOR:
-        if (!value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMPERATURE_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, &w->mired, 2) ||
-            !value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MIN_MIREDS_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, &w->min, 2) ||
-            !value(response, ESP_ZB_ZCL_ATTR_COLOR_CONTROL_COLOR_TEMP_PHYSICAL_MAX_MIREDS_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, &w->max, 2) ||
-            !w->min || w->min > w->max || w->max > 65279 ||
-            w->mired < w->min || w->mired > w->max) break;
+        if (w->profile == PROFILE_RGB) {
+            if (!rgb_reading(w, response)) break;
+        } else if (!temperature_bounds(w, response) || !temperature_reading(w, response)) break;
         complete_observation(w);
         return;
     default:
@@ -526,9 +670,10 @@ void lh_watch_read_response(const esp_zb_zcl_cmd_read_attr_resp_message_t *respo
 // the Matter task only observes complete readbacks and supplies Rust commands.
 bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,uint8_t profile)
 {
-    if(slot>=WATCH_COUNT || !endpoint || endpoint>240 || profile<1 || profile>3 || route_mask) return false;
+    if(slot>=WATCH_COUNT || !endpoint || endpoint>240 || profile<1 || profile>4 || route_mask) return false;
     watch_t *w=&watches[slot];
-    profile_t selected=profile==1?PROFILE_WHITE:profile==2?PROFILE_LEVEL:PROFILE_OUTLET;
+    static const profile_t profiles[]={PROFILE_WHITE,PROFILE_LEVEL,PROFILE_OUTLET,PROFILE_RGB};
+    profile_t selected=profiles[profile-1];
     if(!w->network_ready) return false;
     if(w->active) return w->managed && !w->probe && w->profile==selected && w->endpoint==endpoint && !memcmp(w->ieee,ieee,8);
     for(unsigned i=0;i<WATCH_COUNT;i++){
@@ -539,6 +684,7 @@ bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endp
     w->endpoint=endpoint;
     w->profile=selected;
     w->probe=false;w->managed=true;w->active=true;w->reconfigure=true;
+    w->bridge_ticket=0;w->bridge_status=LH_WRITE_UNKNOWN;
     w->baseline=false;w->waiting=false;w->confirm=false;w->wheel=0;w->length=0;
     w->queue=NULL;
     if(!w->scheduled){w->scheduled=true;esp_zb_scheduler_alarm(tick,slot,TICK_MS);}
@@ -555,18 +701,156 @@ bool lh_watch_managed_snapshot(unsigned slot,lh_managed_reading_t *out)
         .on=w->on,.level=w->level,.valid=valid,.busy=busy};
     return true;
 }
-bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command)
+bool lh_watch_managed_matches(unsigned slot,const uint8_t ieee[8],uint8_t endpoint)
+{
+    if (slot>=WATCH_COUNT || !ieee) return false;
+    const watch_t *w=&watches[slot];
+    return w->active && w->managed && !w->probe && w->network_ready &&
+           w->endpoint==endpoint && memcmp(w->ieee,ieee,8)==0;
+}
+bool lh_watch_managed_bridge_snapshot(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                      lh_managed_reading_t *out)
+{
+    if (!lh_watch_managed_matches(slot,ieee,endpoint) || !lh_watch_managed_snapshot(slot,out)) return false;
+    if (out->valid && !out->busy) {
+        watch_t *w=&watches[slot];
+        uint16_t address;
+        out->valid=resolve(w,&address) && address==w->source;
+    }
+    return true;
+}
+static bool managed_send(unsigned slot,uint64_t stamp,lh_command_t command,dispatch_options_t options)
 {
     if(slot>=WATCH_COUNT)return false;
     watch_t *w=&watches[slot];
     if(!w->active || !w->managed || w->probe || !w->baseline || w->confirm || w->waiting ||
        w->phase!=PHASE_IDLE || w->fresh_at!=stamp || millis()-stamp>MAX_AGE_MS) return false;
-    if(!dispatch(w,command)){reset_observation(w,"Managed write rejected");return false;}
+    if(!dispatch(w,command,options)){reset_observation(w,"Managed write rejected");return false;}
     return true;
 }
+bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command)
+{
+    return managed_send(slot,stamp,command,(dispatch_options_t){.transition_ds=2});
+}
+bool lh_watch_managed_dimmable(unsigned slot)
+{
+    if (slot>=WATCH_COUNT) return false;
+    const watch_t *w=&watches[slot];
+    return w->active && w->network_ready && w->managed && !w->probe &&
+           (w->profile==PROFILE_LEVEL || w->profile==PROFILE_WHITE || w->profile==PROFILE_RGB);
+}
+
+bool lh_watch_managed_white(unsigned slot)
+{
+    if (slot>=WATCH_COUNT) return false;
+    const watch_t *w=&watches[slot];
+    return w->active && w->network_ready && w->managed && !w->probe && w->profile==PROFILE_WHITE;
+}
+
+// A single ticket slot per lamp keeps all bridge writes mutually exclusive.
+// Recheck the observed binding under the SDK lock even for direct watch callers.
+static uint64_t bridge_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                             uint64_t stamp,lh_command_t command,dispatch_options_t options)
+{
+    lh_managed_reading_t reading;
+    if (!lh_watch_managed_bridge_snapshot(slot,ieee,endpoint,&reading) ||
+        !reading.valid || reading.busy || reading.stamp!=stamp ||
+        (options.preserve_power && !reading.on) ||
+        !managed_send(slot,stamp,command,options)) return 0;
+    watch_t *w=&watches[slot];
+    if (++last_bridge_ticket == 0) ++last_bridge_ticket;
+    w->bridge_ticket=last_bridge_ticket;
+    // RGB temperature and XY commands share one ticket namespace. A
+    // white-only endpoint must never recognize the RGB temperature ticket.
+    w->bridge_kind=(w->profile==PROFILE_RGB && command.kind==LH_TEMPERATURE) ? LH_RGB : command.kind;
+    w->bridge_status=LH_WRITE_PENDING;
+    return w->bridge_ticket;
+}
+
+static uint8_t bridge_status(unsigned slot,uint64_t ticket,uint8_t kind)
+{
+    if (slot>=WATCH_COUNT || !ticket || watches[slot].bridge_ticket!=ticket ||
+        watches[slot].bridge_kind!=kind) return LH_WRITE_UNKNOWN;
+    return watches[slot].bridge_status;
+}
+
+uint64_t lh_watch_managed_power_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                     uint64_t stamp,bool on)
+{
+    return bridge_begin(slot,ieee,endpoint,stamp,(lh_command_t){.kind=LH_POWER,.value=on},
+                        (dispatch_options_t){.transition_ds=2});
+}
+uint8_t lh_watch_managed_power_status(unsigned slot,uint64_t ticket)
+{
+    return bridge_status(slot,ticket,LH_POWER);
+}
+uint64_t lh_watch_managed_level_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                     uint64_t stamp,uint8_t level,uint16_t transition_ds,bool with_on_off)
+{
+    if (!lh_watch_managed_dimmable(slot) || transition_ds>10 || level<1 || level>254) return 0;
+    return bridge_begin(slot,ieee,endpoint,stamp,(lh_command_t){.kind=LH_LEVEL,.value=level},
+                        (dispatch_options_t){.transition_ds=transition_ds,.preserve_power=!with_on_off});
+}
+uint8_t lh_watch_managed_level_status(unsigned slot,uint64_t ticket)
+{
+    return bridge_status(slot,ticket,LH_LEVEL);
+}
+uint64_t lh_watch_managed_white_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                     uint64_t stamp,uint16_t mired,uint16_t transition_ds)
+{
+    if (!lh_watch_managed_white(slot) || transition_ds>10) return 0;
+    const watch_t *w=&watches[slot];
+    // Reject invalid requests before dispatch so the current baseline stays valid.
+    if (!w->on || !w->min || mired<w->min || mired>w->max) return 0;
+    return bridge_begin(slot,ieee,endpoint,stamp,(lh_command_t){.kind=LH_TEMPERATURE,.value=mired},
+                        (dispatch_options_t){.transition_ds=transition_ds});
+}
+uint8_t lh_watch_managed_white_status(unsigned slot,uint64_t ticket)
+{
+    return bridge_status(slot,ticket,LH_TEMPERATURE);
+}
+bool lh_watch_managed_rgb_snapshot(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                   lh_rgb_reading_t *out)
+{
+    lh_managed_reading_t reading;
+    if (!out || !lh_watch_managed_bridge_snapshot(slot,ieee,endpoint,&reading) ||
+        !reading.valid || reading.busy) return false;
+    const watch_t *w=&watches[slot];
+    if (w->profile!=PROFILE_RGB ||
+        (w->color_mode!=COLOR_MODE_XY && w->color_mode!=COLOR_MODE_CT)) return false;
+    *out=(lh_rgb_reading_t){.x=w->x,.y=w->y,.mode=w->color_mode,.reading=reading};
+    return true;
+}
+
+uint64_t lh_watch_managed_rgb_begin(unsigned slot,const uint8_t ieee[8],uint8_t endpoint,
+                                   uint64_t stamp,uint8_t mode,uint16_t first,uint16_t second,
+                                   uint16_t transition_ds)
+{
+    lh_rgb_reading_t source;
+    if (transition_ds>10 || !lh_watch_managed_rgb_snapshot(slot,ieee,endpoint,&source) ||
+        source.reading.stamp!=stamp || !source.reading.on) return 0;
+    if (mode==COLOR_MODE_XY && valid_xy(first,second)) {
+        return bridge_begin(slot,ieee,endpoint,stamp,(lh_command_t){.kind=LH_RGB},
+                            (dispatch_options_t){.transition_ds=transition_ds,.exact_xy=true,.x=first,.y=second});
+    }
+    if (mode==COLOR_MODE_CT && !second && source.reading.min &&
+        first>=source.reading.min && first<=source.reading.max) {
+        return bridge_begin(slot,ieee,endpoint,stamp,
+                            (lh_command_t){.kind=LH_TEMPERATURE,.value=first},
+                            (dispatch_options_t){.transition_ds=transition_ds});
+    }
+    return 0;
+}
+
+uint8_t lh_watch_managed_rgb_status(unsigned slot,uint64_t ticket)
+{
+    return bridge_status(slot,ticket,LH_RGB);
+}
+
 void lh_watch_managed_stop(void)
 {
     for(unsigned i=0;i<WATCH_COUNT;i++) if(watches[i].managed){
+        fail_pending_bridge(&watches[i]);
         watches[i].active=false;watches[i].waiting=false;watches[i].baseline=false;
     }
 }

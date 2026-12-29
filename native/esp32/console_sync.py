@@ -1,9 +1,19 @@
 """Bounded USB console synchronization for the isolated bench helpers.
 Never print arbitrary console data or submit an unknown pending input line.
 """
+import sys
 import time
 
 PROMPT = b"lighthome> "
+
+
+def configure_console(port, path):
+    # On macOS, clearing DTR then RTS on open pulses native C5 USB reset.
+    # Keep pyserial's default pair there, including on repeated connections.
+    if sys.platform != "darwin":
+        port.dtr = False
+        port.rts = False
+    port.port = path
 
 
 def wait_for(port, token, timeout=15):

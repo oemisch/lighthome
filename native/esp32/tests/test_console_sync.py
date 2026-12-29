@@ -8,6 +8,16 @@ sys.path.insert(0,str(Path(__file__).parents[1]))
 import console_sync
 
 
+class ControlLines(unittest.TestCase):
+    def test_native_usb_on_mac_keeps_initial_control_lines(self):
+        port = Port(None)
+        with patch.object(console_sync.sys, "platform", "darwin"):
+            console_sync.configure_console(port, "test")
+        self.assertEqual(port.port, "test")
+        self.assertFalse(hasattr(port, "dtr") or hasattr(port, "rts"))
+        self.assertFalse(port.writes)
+
+
 class Port:
     def __init__(self, respond_to):
         self.respond_to = respond_to

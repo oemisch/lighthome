@@ -187,6 +187,7 @@ mod tests {
             gateway_id: Some(1001),
             enabled: false,
             on_off_only: false,
+            external_color: false,
         }];
         let wheels = [WheelConfig {
             id: "fixture-wheel".into(),

@@ -24,7 +24,10 @@ function match(pattern, line) {
     return result;
 }
 const profiles = {none:0,outlet:1,level:2,white:3};
-function covers(actual, chosen) {return profiles[actual] >= profiles[chosen] && chosen !== "none";}
+function covers(actual, chosen) {
+    if (actual === "rgb") return ["rgb", "level", "outlet"].includes(chosen);
+    return profiles[actual] >= profiles[chosen] && chosen !== "none";
+}
 
 function parsePeerLedger(lines) {
     require(Array.isArray(lines) && lines.length >= 1 && lines.length <= 65, "Invalid peer ledger");
@@ -53,13 +56,16 @@ function parseMatterInspections(groups, ledger) {
         require(endLocal===local && endPeer===peer, "Matter inspection not completed for this peer");
         const endpoints = new Map();
         for (const line of lines.slice(1,-1)) {
-            const [,owner,device,ep,onoff,level,sw,color,temp,verified] = match(/^Matter endpoint: local_node=(\d+) peer=(\d+) endpoint=(\d+) onoff=([01]) level=([01]) switch=([01]) color=([01]) temperature=(yes|no|unknown) verified=(white|level|outlet|none)$/,line);
+            const [,owner,device,ep,onoff,level,sw,color,temp,rgb,verified] = match(/^Matter endpoint: local_node=(\d+) peer=(\d+) endpoint=(\d+) onoff=([01]) level=([01]) switch=([01]) color=([01]) temperature=(yes|no|unknown)(?: rgb=(yes|no|unknown))? verified=(white|rgb|level|outlet|none)$/,line);
             const endpoint=uint(ep,1,65534);
             require(owner===local && device===peer && !endpoints.has(endpoint), "Foreign or duplicate Matter endpoint");
-            require(color==="1" || temp==="no", "Inconsistent color capability");
+            require(color==="1" || (temp==="no" && (rgb===undefined || rgb==="no")), "Inconsistent color capability");
+            // Both capabilities come from the same read. Legacy inventories omit RGB.
+            require(rgb===undefined || (rgb==="unknown")===(temp==="unknown"), "Inconsistent color capability read");
             require(verified==="none" || onoff==="1", "Invalid verified profile");
             require(!covers(verified,"level") || level==="1", "Invalid verified level profile");
             require(verified!=="white" || (color==="1" && temp==="yes"), "Invalid verified white profile");
+            require(verified!=="rgb" || rgb==="yes", "Invalid verified RGB profile");
             endpoints.set(endpoint,{switch:sw==="1",verified});
         }
         devices.set(peer,endpoints);
@@ -73,7 +79,7 @@ function parseZigbee(network, probes) {
     const [,coordinator,pan] = match(/^Zigbee network: coordinator=([0-9a-f]{16}) pan=([0-9a-f]{16})$/,network);
     require(ieee(coordinator)&&ieee(pan),"Invalid Zigbee network identity");
     for (const line of probes) {
-        const [,owner,networkId,device,ep,profile]=match(/^Zigbee probe: coordinator=([0-9a-f]{16}) pan=([0-9a-f]{16}) ieee=([0-9a-f]{16}) endpoint=(\d+) profile=(white|level|outlet) verified=1$/,line);
+        const [,owner,networkId,device,ep,profile]=match(/^Zigbee probe: coordinator=([0-9a-f]{16}) pan=([0-9a-f]{16}) ieee=([0-9a-f]{16}) endpoint=(\d+) profile=(white|rgb|level|outlet) verified=1$/,line);
         const endpoint=uint(ep,1,240), key=`${device}:${endpoint}`;
         require(owner===coordinator&&networkId===pan&&ieee(device)&&device!==coordinator&&!result.has(key),"Foreign, local or duplicate Zigbee probe");
         result.set(key,profile);

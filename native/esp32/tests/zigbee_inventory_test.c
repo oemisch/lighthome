@@ -11,5 +11,21 @@ int main(void)
     memset(ieee,255,8);assert(!lh_zigbee_inventory_identity(ieee,text));
     ieee[1]=0x42;assert(lh_zigbee_inventory_identity(ieee,text));
     assert(!strcmp(text,"ffffffffffff42ff"));
+    lh_join_window_t w={.until_us=60};
+    lh_join_observe(&w,60,1,ieee);assert(!w.address);
+    lh_join_observe(&w,1,2,ieee);lh_join_observe(&w,2,2,ieee);
+    assert(w.address==2&&!w.ambiguous);
+    lh_join_observe(&w,3,3,ieee);assert(w.ambiguous);
+    w=(lh_join_window_t){.until_us=60};
+    lh_join_observe(&w,1,2,ieee);ieee[0]^=1;lh_join_observe(&w,2,2,ieee);
+    assert(w.ambiguous);
+    lh_inventory_query_t q={0};
+    uintptr_t older=lh_inventory_begin(&q,1);assert(older);
+    assert(!lh_inventory_begin(&q,2));
+    assert(!lh_inventory_finish(&q,15000001,older));
+    uintptr_t newer=lh_inventory_begin(&q,15000002);assert(newer&&newer!=older);
+    assert(!lh_inventory_finish(&q,15000003,older));
+    assert(lh_inventory_finish(&q,15000004,newer));
+    assert(!lh_inventory_finish(&q,15000005,newer));
     puts("Zigbee identity byte order and invalid address rejection passed");
 }

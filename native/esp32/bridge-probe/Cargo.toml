@@ -1,0 +1,16 @@
+[package]
+name = "lighthome-matter-bridge-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+async-io = "=2.6.0"
+embassy-time = { version = "=0.5.2", features = ["std", "generic-queue-64"] }
+futures-lite = "=2.6.1"
+rand_core = "=0.10.1"
+rs-matter = { version = "=0.5.1", default-features = false, features = ["alloc", "std", "async-io", "rustcrypto"] }
+
+[profile.dev]
+debug = 0
+incremental = false
