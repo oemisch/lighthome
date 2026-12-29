@@ -22,6 +22,31 @@ pub(crate) async fn idle_until(mut due: impl FnMut() -> bool) {
     }).await
 }
 
+// Per-subscription high-water mark, independent of response retransmissions.
+pub(crate) fn accept_number(last: &mut Option<u64>, number: u64) -> bool {
+    if last.is_some_and(|n| number <= n) {
+        return false;
+    }
+    *last = Some(number);
+    true
+}
+
+// Transfer complete dim reports exactly once. Buttons, trials and reports
+// without enough queue space retain the normal post-response path.
+pub(crate) fn release_scroll<T>(
+    batch: &mut alloc::vec::Vec<T>,
+    queue: &mut alloc::collections::VecDeque<T>,
+    capacity: usize,
+    mut endpoint: impl FnMut(&T) -> Option<u16>,
+) -> bool {
+    if batch.is_empty() || batch.len() > capacity.saturating_sub(queue.len()) ||
+        !batch.iter().all(|e| matches!(endpoint(e), Some(1 | 2 | 4 | 5 | 7 | 8))) {
+        return false;
+    }
+    queue.extend(batch.drain(..));
+    true
+}
+
 // After a confirmed level read the engine can queue a color update. A
 // further turn can replace that unsent intermediate color. The final level
 // read still computes its own color. Never overtake power or another level.
@@ -87,6 +112,68 @@ pub(crate) fn route_wait_ms(wheel:bool,first_octet:u8,hint:i32)->u64 {
 mod tests {
     use super::*;
     use crate::{config::Config, matter_rgb_policy::Active, Command};
+
+    #[test]
+    fn slow_status_reply_does_not_hold_or_repeat_scroll_steps() {
+        use alloc::{collections::VecDeque, vec};
+        use core::{future::Future, task::{Context, Waker}};
+        use core::cell::RefCell;
+        let queue = RefCell::new(VecDeque::from([8]));
+        let mut batch = vec![1, 1, 2];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut report = core::pin::pin!(async {
+            assert!(release_scroll(&mut batch, &mut queue.borrow_mut(), 4, |e| Some(*e)));
+            core::future::pending::<()>().await;
+        });
+        assert!(report.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*queue.borrow(), [8, 1, 1, 2]);
+        queue.borrow_mut().clear();
+        assert!(report.as_mut().poll(&mut cx).is_pending());
+        assert!(queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn retransmission_and_reversal_preserve_both_group_targets() {
+        use alloc::{collections::VecDeque, vec};
+        let config = Config::parse(br#"{"lamps":[{"id":"desk","peer":{"type":"matter","node":"42"},"endpoint":1,"profile":"level"},{"id":"shelf","peer":{"type":"matter","node":"43"},"endpoint":1,"profile":"level"}],"wheels":[{"id":"dial","node":"20","positions":[{"dim":["desk","shelf"]},{},{}]}]}"#).unwrap();
+        let mut engine=config.engine(5000);
+        for slot in 0..2 {engine.observe(slot,true,100,crate::ColorProfile::BrightnessOnly,10);}
+        let mut last=None;
+        let mut queue=VecDeque::new();
+        // Two steps up, then two down. Duplicate and older reports must
+        // never increase the count, even if a status response timed out.
+        for (number,endpoint,kind,count) in [(1,1,1,0),(2,1,5,2),(2,1,5,2),
+            (3,1,6,2),(4,2,1,0),(1,1,1,0),(5,2,6,2)] {
+            if !accept_number(&mut last,number) {continue;}
+            let mut batch=vec![crate::WheelEvent{source:0,endpoint,kind,number,count,now_ms:10+number}];
+            assert!(release_scroll(&mut batch,&mut queue,64,|e|Some(e.endpoint)));
+        }
+        assert_eq!(queue.len(),5);
+        let mut levels=[vec![],vec![]];
+        for e in queue {
+            engine.event_at(e,700,|i,c|levels[i].push(c));
+        }
+        for lane in levels {
+            assert_eq!(lane,[113,126,113,100].map(Command::Level));
+        }
+    }
+
+    #[test]
+    fn early_transfer_is_atomic_and_only_for_live_dim_inputs() {
+        use alloc::{collections::VecDeque, vec};
+        let mut queue = VecDeque::from([8]);
+        for mut batch in [vec![], vec![1,3], vec![6], vec![9], vec![0], vec![10], vec![1,2,4,5]] {
+            let before = batch.clone();
+            assert!(!release_scroll(&mut batch, &mut queue, 4, |e| Some(*e)));
+            assert_eq!(batch, before);
+            assert_eq!(queue, [8]);
+        }
+        let mut batch = vec![1,2,4];
+        assert!(!release_scroll(&mut batch, &mut queue, 4, |_| None));
+        assert!(release_scroll(&mut batch, &mut queue, 4, |e| Some(*e)));
+        assert!(!release_scroll(&mut batch, &mut queue, 4, |e| Some(*e)));
+        assert_eq!(queue, [8,1,2,4]);
+    }
 
     #[test]
     fn bridge_never_joins_an_observer_lab_or_gateway_only_session() {
