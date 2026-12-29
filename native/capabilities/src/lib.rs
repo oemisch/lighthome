@@ -54,7 +54,14 @@ mod tests {
             assert_eq!(capability.supports(action), supported);
             assert_eq!(capability.eligible(action, true), supported);
             assert!(!capability.eligible(action, false));
-            assert_eq!(capability.supports(action), supported);
+            assert_eq!(
+                capability,
+                if on_off_only {
+                    Capability::PowerOnly
+                } else {
+                    Capability::Dimmable
+                }
+            );
         }
     }
 }

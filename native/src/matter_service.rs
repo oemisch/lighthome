@@ -1,6 +1,7 @@
 use crate::service::{LampConfig, MatterService};
 use async_io::{Async, Timer};
 use badlicht::{ColorProfile, Command, Controller};
+use lighthome_capabilities::Action;
 use rs_matter::clusters::desc::DescriptorClient as _;
 use rs_matter::dm::clusters::app::color_control::{
     self, ColorCapabilitiesBitmap as Cap, ColorControlClient as _,
@@ -326,7 +327,7 @@ impl<C: Crypto> Client<'_, C> {
         match command {
             Command::Power(true) => exchange.on_off().on(endpoint).await,
             Command::Power(false) => exchange.on_off().off(endpoint).await,
-            Command::Level(level) if !lamp.config.on_off_only => {
+            Command::Level(level) if lamp.config.capability().supports(Action::Dim) => {
                 let options = level_control::OptionsBitmap::empty();
                 exchange
                     .level_control()
@@ -340,7 +341,9 @@ impl<C: Crypto> Client<'_, C> {
                     })
                     .await
             }
-            Command::Temperature(value) if !lamp.config.on_off_only => {
+            // This preserves the outlet exclusion only; actual color support
+            // is still determined by the Matter transport.
+            Command::Temperature(value) if lamp.config.capability().supports(Action::Dim) => {
                 exchange
                     .color_control()
                     .move_to_color_temperature(endpoint, |request| {

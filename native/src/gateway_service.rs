@@ -1,5 +1,6 @@
 use crate::service::{Job, LampConfig, PowerStates};
 use badlicht::{ColorCurve, ColorProfile, Command, Controller};
+use lighthome_capabilities::{Action, Capability};
 use lighthome_tradfri::{Color, Credentials, Device, Error, Gateway, RequestId, Response};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -261,7 +262,8 @@ fn serve(
             job.command
         };
         if let Some(command) = command
-            && (!lamp.on_off_only || matches!(command, Command::Power(_)))
+            && (matches!(command, Command::Power(_))
+                || Capability::from_on_off_only(lamp.on_off_only).supports(Action::Dim))
         {
             let queued = diagnostics.then(|| job.received.elapsed().as_millis());
             let acknowledged = write(&mut gateway, lamp, state, command)?;

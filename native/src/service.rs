@@ -1,4 +1,5 @@
 use badlicht::{ColorCurve, ColorProfile, Command, Controller};
+use lighthome_capabilities::{Action, Capability};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,6 +21,10 @@ pub struct LampConfig {
 }
 
 impl LampConfig {
+    pub(crate) fn capability(&self) -> Capability {
+        Capability::from_on_off_only(self.on_off_only)
+    }
+
     pub fn observe_matter(
         &self,
         controller: &mut Controller,
@@ -41,7 +46,9 @@ fn delegate_color(lamps: &mut [LampConfig], id: &str) -> Result<(), &'static str
     let lamp = lamps
         .iter_mut()
         .find(|lamp| {
-            lamp.id == id && lamp.enabled && lamp.gateway_id.is_none() && !lamp.on_off_only
+            lamp.id == id
+                && lamp.gateway_id.is_none()
+                && lamp.capability().eligible(Action::Dim, lamp.enabled)
         })
         .ok_or("LIGHTHOME_EXTERNAL_COLOR_LAMP must name an enabled dimmable Matter lamp")?;
     lamp.external_color = true;
