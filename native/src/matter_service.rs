@@ -1138,6 +1138,129 @@ mod tests {
     }
 
     #[test]
+    fn disabled_member_blocks_single_active_target_on_either_transport() {
+        use serde_json::json;
+        for (active, healthy_queue) in [
+            ("matter-lamp", (vec![("matter-lamp".into(), None)], vec![])),
+            (
+                "gateway-lamp",
+                (vec![], vec![("gateway-lamp".into(), None)]),
+            ),
+        ] {
+            for on in [false, true] {
+                // Control: a single active assignment dispatches a gesture.
+                let states = [(active, on)];
+                assert_eq!(
+                    characterize_route(json!({"power":active}), 3, &states),
+                    healthy_queue
+                );
+                for disabled in ["disabled", "disabled-gateway"] {
+                    // Even though the only active lamp has a known power state,
+                    // adding a disabled assignment promotes the raw list to a group.
+                    for targets in [[active, disabled], [disabled, active]] {
+                        assert_eq!(
+                            characterize_route(json!({"power":targets}), 3, &states),
+                            (vec![], vec![]),
+                            "active={active}, disabled={disabled}, on={on}, targets={targets:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_member_blocks_healthy_mixed_group_regardless_of_order() {
+        use serde_json::json;
+        for (matter_on, gateway_on) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let states = [("matter-lamp", matter_on), ("gateway-outlet", gateway_on)];
+            let command = Some(Command::Power(!(matter_on || gateway_on)));
+            let healthy = (
+                vec![("matter-lamp".into(), command)],
+                vec![("gateway-outlet".into(), command)],
+            );
+            assert_eq!(
+                characterize_route(
+                    json!({"power":["matter-lamp","gateway-outlet"]}),
+                    3,
+                    &states
+                ),
+                healthy
+            );
+            for disabled in ["disabled", "disabled-gateway"] {
+                for targets in [
+                    [disabled, "matter-lamp", "gateway-outlet"],
+                    ["matter-lamp", disabled, "gateway-outlet"],
+                    ["gateway-outlet", "matter-lamp", disabled],
+                ] {
+                    assert_eq!(
+                        characterize_route(json!({"power":targets}), 3, &states),
+                        (vec![], vec![]),
+                        "disabled={disabled}, targets={targets:?}, states={states:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_but_unavailable_group_member_requires_state_on_both_transports() {
+        use serde_json::json;
+        // Missing observations for an *enabled* device are not equivalent to
+        // disabled membership. The eventual fix must preserve this safety gate.
+        for targets in [
+            ["matter-lamp", "gateway-lamp"],
+            ["gateway-lamp", "matter-lamp"],
+        ] {
+            for states in [
+                vec![],
+                vec![("matter-lamp", false)],
+                vec![("gateway-lamp", true)],
+            ] {
+                assert_eq!(
+                    characterize_route(json!({"power":targets}), 3, &states),
+                    (vec![], vec![])
+                );
+            }
+            assert_eq!(
+                characterize_route(
+                    json!({"power":targets}),
+                    3,
+                    &[("matter-lamp", false), ("gateway-lamp", true)]
+                ),
+                (
+                    vec![("matter-lamp".into(), Some(Command::Power(false)))],
+                    vec![("gateway-lamp".into(), Some(Command::Power(false)))]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn group_with_disabled_members_is_not_blocked_in_dim_path() {
+        use serde_json::json;
+        // Unlike power group selection, dim routing does not consult the shared
+        // group state map. Disabled IDs still fall through into the gateway queue,
+        // where no configured worker exists; this is queue behavior, not a write.
+        assert_eq!(
+            characterize_route(
+                json!({"dim":["matter-lamp","disabled","gateway-lamp","disabled-gateway"]}),
+                1,
+                &[]
+            ),
+            (
+                vec![("matter-lamp".into(), None)],
+                vec![
+                    ("disabled".into(), None),
+                    ("gateway-lamp".into(), None),
+                    ("disabled-gateway".into(), None)
+                ]
+            )
+        );
+    }
+
+    #[test]
     fn native_dim_router_characterizes_split_and_invalid_outlet_assignments() {
         use serde_json::json;
         assert_eq!(
