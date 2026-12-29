@@ -1,6 +1,7 @@
 use badlicht::{ColorCurve, ColorProfile, Command, Controller};
 use lighthome_capabilities::{Action, Capability};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -139,7 +140,18 @@ struct Profile {
     rgb: [[u8; 3]; 3],
 }
 
+// Capture explicit exclusions before the transport split. Missing routes or
+// observations do not imply that a configured device is disabled.
+pub(crate) fn disabled_ids(lamps: &[LampConfig]) -> BTreeSet<String> {
+    lamps
+        .iter()
+        .filter(|lamp| !lamp.enabled)
+        .map(|lamp| lamp.id.clone())
+        .collect()
+}
+
 pub struct MatterService {
+    pub disabled: BTreeSet<String>,
     pub lamps: Vec<LampConfig>,
     pub wheels: Vec<WheelConfig>,
     pub curve: ColorCurve,
@@ -199,6 +211,7 @@ pub fn run(
         profile.rgb,
     )
     .ok_or("invalid color profile")?;
+    let disabled = disabled_ids(&snapshot.effective.lamps);
     let (gateway, lamps): (Vec<_>, Vec<_>) = snapshot
         .effective
         .lamps
@@ -215,6 +228,7 @@ pub fn run(
     let expected_wheels = snapshot.effective.wheels.len();
     let (stop, stop_receiver) = mpsc::channel();
     let matter = MatterService {
+        disabled,
         lamps,
         wheels: snapshot.effective.wheels,
         curve,

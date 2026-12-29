@@ -1,7 +1,7 @@
 use crate::service::{LampConfig, MatterService};
 use async_io::{Async, Timer};
 use badlicht::{ColorProfile, Command, Controller};
-use lighthome_capabilities::Action;
+use lighthome_capabilities::{Action, group_power};
 use rs_matter::clusters::desc::DescriptorClient as _;
 use rs_matter::dm::clusters::app::color_control::{
     self, ColorCapabilitiesBitmap as Cap, ColorControlClient as _,
@@ -711,18 +711,19 @@ fn route_event(
         return;
     }
 
-    let targets = targets.ids();
-    let command = if power && targets.len() > 1 {
+    let targets = targets
+        .ids()
+        .iter()
+        .filter(|id| !power || !service.disabled.contains(*id));
+    let command = if power && targets.clone().nth(1).is_some() {
         if event.kind != 6 || event.count != 1 {
             return;
         }
         let states = service.states.lock().unwrap();
-        let mut any_on = false;
-        for id in targets {
-            let Some(on) = states.get(id) else { return };
-            any_on |= *on;
-        }
-        Some(Command::Power(!any_on))
+        let Some(on) = group_power(targets.clone().map(|id| states.get(id).copied())) else {
+            return;
+        };
+        Some(Command::Power(on))
     } else {
         None
     };
@@ -999,6 +1000,7 @@ mod tests {
             {"id":"disabled-gateway", "gatewayId":44, "enabled":false}
         ]))
         .unwrap();
+        let disabled = crate::service::disabled_ids(&configs);
         let lamps: Vec<_> = configs
             .into_iter()
             .filter(|lamp| lamp.enabled && lamp.gateway_id.is_none())
@@ -1030,6 +1032,7 @@ mod tests {
             config: config.clone(),
         };
         let service = MatterService {
+            disabled,
             lamps,
             wheels: vec![config],
             curve: badlicht::ColorCurve::default(),
@@ -1121,7 +1124,7 @@ mod tests {
         use serde_json::json;
         for position in [
             json!({"power":["disabled","disabled-gateway"]}),
-            json!({"power":["matter-lamp","disabled"]}),
+            json!({"power":"disabled"}),
             json!({"power":["matter-lamp","gateway-lamp"]}),
         ] {
             assert_eq!(
@@ -1129,16 +1132,35 @@ mod tests {
                 (vec![], vec![])
             );
         }
-        // A disabled singleton falls through to the gateway queue with no worker;
-        // this records the current routing behavior, not a successful command.
-        assert_eq!(
-            characterize_route(json!({"power":"disabled"}), 3, &[]),
-            (vec![], vec![("disabled".into(), None)])
-        );
     }
 
     #[test]
-    fn disabled_member_blocks_single_active_target_on_either_transport() {
+    fn legacy_power_ignores_disabled_states_but_keeps_unknown_or_unobserved_members() {
+        use serde_json::json;
+        let states = [("disabled", true), ("disabled-gateway", true)];
+        assert_eq!(
+            characterize_route(json!(["disabled", "disabled-gateway"]), 3, &states),
+            (vec![], vec![])
+        );
+        // A single eligible target still takes the gesture path without a router observation.
+        assert_eq!(
+            characterize_route(json!(["disabled", "matter-lamp"]), 3, &states),
+            (vec![("matter-lamp".into(), None)], vec![])
+        );
+        for missing in ["unknown", "gateway-lamp"] {
+            assert_eq!(
+                characterize_route(
+                    json!(["matter-lamp", "disabled", missing]),
+                    3,
+                    &[("matter-lamp", true), ("disabled", false)]
+                ),
+                (vec![], vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_member_preserves_single_active_target_on_either_transport() {
         use serde_json::json;
         for (active, healthy_queue) in [
             ("matter-lamp", (vec![("matter-lamp".into(), None)], vec![])),
@@ -1155,12 +1177,10 @@ mod tests {
                     healthy_queue
                 );
                 for disabled in ["disabled", "disabled-gateway"] {
-                    // Even though the only active lamp has a known power state,
-                    // adding a disabled assignment promotes the raw list to a group.
                     for targets in [[active, disabled], [disabled, active]] {
                         assert_eq!(
                             characterize_route(json!({"power":targets}), 3, &states),
-                            (vec![], vec![]),
+                            healthy_queue,
                             "active={active}, disabled={disabled}, on={on}, targets={targets:?}"
                         );
                     }
@@ -1170,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_member_blocks_healthy_mixed_group_regardless_of_order() {
+    fn disabled_member_preserves_healthy_mixed_group_regardless_of_order() {
         use serde_json::json;
         for (matter_on, gateway_on) in [(false, false), (true, false), (false, true), (true, true)]
         {
@@ -1196,7 +1216,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         characterize_route(json!({"power":targets}), 3, &states),
-                        (vec![], vec![]),
+                        healthy,
                         "disabled={disabled}, targets={targets:?}, states={states:?}"
                     );
                 }
@@ -1207,8 +1227,6 @@ mod tests {
     #[test]
     fn enabled_but_unavailable_group_member_requires_state_on_both_transports() {
         use serde_json::json;
-        // Missing observations for an *enabled* device are not equivalent to
-        // disabled membership. The eventual fix must preserve this safety gate.
         for targets in [
             ["matter-lamp", "gateway-lamp"],
             ["gateway-lamp", "matter-lamp"],
