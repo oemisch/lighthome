@@ -130,6 +130,37 @@ unsigned lh_wifi_scope(void) {
     return station_scope;
 }
 
+// Resolve the current station on the TCP/IP thread. Never retain its pointer
+// or advertise tentative addresses. The caller supplies capacity in addresses.
+typedef struct {
+    uint8_t *addresses;
+    size_t capacity, count;
+    unsigned scope, generation;
+} bridge_snapshot_t;
+
+static void bridge_snapshot(void *arg) {
+    bridge_snapshot_t *out=arg;
+    if (!lh_wifi_ready() || !out->scope || out->scope>UINT8_MAX ||
+        station_scope!=out->scope || disconnect_events!=out->generation) return;
+    struct netif *iface=netif_get_by_index((uint8_t)out->scope);
+    if (!iface || !netif_is_up(iface)) return;
+    for (int i=0; i<LWIP_IPV6_NUM_ADDRESSES; ++i) {
+        if (!ip6_addr_ispreferred(netif_ip6_addr_state(iface,i))) continue;
+        if (out->count==out->capacity) {out->count=0; return;}
+        memcpy(out->addresses+16*out->count++, netif_ip6_addr(iface,i)->addr,16);
+    }
+}
+
+size_t lh_bridge_snapshot(uint8_t *addresses,size_t capacity,unsigned *scope,unsigned *generation) {
+    bridge_snapshot_t out={.addresses=addresses,.capacity=capacity,
+                           .scope=station_scope,.generation=disconnect_events};
+    if (!lh_wifi_ready() || tcpip_callback_wait(bridge_snapshot,&out)!=ERR_OK ||
+        !lh_wifi_ready() || station_scope!=out.scope || disconnect_events!=out.generation) return 0;
+    *scope=out.scope;
+    *generation=out.generation;
+    return out.count;
+}
+
 static esp_err_t start_radio(void) {
     if (driver_running) {
         esp_err_t err=esp_wifi_stop();

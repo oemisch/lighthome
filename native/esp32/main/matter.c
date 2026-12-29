@@ -233,20 +233,22 @@ void lh_matter_managed_started(uint8_t lamps,uint8_t wheels) {
     atomic_store(&managed_stack_remaining,0);
     printf("Matter controller started lamps=%u wheels=%u (connecting)\n",lamps,wheels);
 }
-static int open_udp(void) {
+static int bind_udp(uint16_t port) {
     int fd=socket(AF_INET6,SOCK_DGRAM,IPPROTO_UDP);
     if (fd<0) return -1;
-    struct sockaddr_in6 addr={.sin6_family=AF_INET6};
+    struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(port)};
+    int yes=1;
+    if (port && setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes))<0) {close(fd);return -1;}
     if (bind(fd,(struct sockaddr *)&addr,sizeof(addr))<0) {close(fd);return -1;}
     return fd;
 }
-// Use a single IPv6 mDNS multicast socket on the station interface; the
+static int open_udp(void) { return bind_udp(0); }
+// The accessory and controller have independent multicast listeners; the
 // rs-matter built-in resolver owns DNS parsing, matching, retries and ranking.
-int lh_mdns_open(unsigned scope) {
-    atomic_store(&mdns_joined,false);
-    if (!scope||scope>255){atomic_store(&mdns_error,EINVAL);return -1;}
+static int bind_mdns(unsigned scope) {
+    if (!scope||scope>255){errno=EINVAL;return -1;}
     int fd=socket(AF_INET6,SOCK_DGRAM,IPPROTO_UDP);
-    if(fd<0){atomic_store(&mdns_error,errno);return -1;}
+    if(fd<0){return -1;}
     int yes=1;uint8_t hops=255,interface=(uint8_t)scope;
     struct sockaddr_in6 addr={.sin6_family=AF_INET6,.sin6_port=htons(5353)};
     struct ipv6_mreq group={.ipv6mr_interface=scope};
@@ -256,8 +258,19 @@ int lh_mdns_open(unsigned scope) {
        bind(fd,(struct sockaddr*)&addr,sizeof(addr))<0 ||
        setsockopt(fd,IPPROTO_IPV6,IPV6_MULTICAST_IF,&interface,sizeof(interface))<0 ||
        setsockopt(fd,IPPROTO_IPV6,IPV6_MULTICAST_HOPS,&hops,sizeof(hops))<0 ||
-       setsockopt(fd,IPPROTO_IPV6,IPV6_JOIN_GROUP,&group,sizeof(group))<0){atomic_store(&mdns_error,errno);close(fd);return -1;}
-    atomic_store(&mdns_error,0);atomic_store(&mdns_joined,true);
+       setsockopt(fd,IPPROTO_IPV6,IPV6_JOIN_GROUP,&group,sizeof(group))<0){int failed=errno;close(fd);errno=failed;return -1;}
+    return fd;
+}
+int lh_bridge_udp_open(uint16_t port) {
+    return port && port!=5353 ? bind_udp(port) : -1;
+}
+int lh_bridge_mdns_open(unsigned scope) { return bind_mdns(scope); }
+void lh_bridge_udp_close(int fd) { if(fd>=0)close(fd); }
+
+int lh_mdns_open(unsigned scope) {
+    int fd=bind_mdns(scope);
+    atomic_store(&mdns_error,fd<0 ? errno : 0);
+    atomic_store(&mdns_joined,fd>=0);
     return fd;
 }
 void lh_mdns_close(int fd){atomic_store(&mdns_joined,false);if(fd>=0)close(fd);}

@@ -58,6 +58,8 @@ mod bridge_reports;
 mod bridge_store;
 #[cfg(any(test,feature="matter-firmware"))]
 mod bridge_start;
+#[cfg(any(test,feature="matter-firmware"))]
+mod bridge_network;
 #[cfg(feature = "matter-firmware")]
 mod bridge_mdns;
 #[cfg(feature = "matter-firmware")]

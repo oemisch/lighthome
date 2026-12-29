@@ -1,6 +1,6 @@
 //! Writable LAN server for an independently provisioned Matter accessory.
-//! The provisioning owner supplies a new node, its matching DAC crypto,
-//! and bound sockets. Never reuse controller or loopback credentials here.
+//! The provisioning owner supplies a verified accessory identity, verifier,
+//! and hostname. Never reuse controller or loopback credentials here.
 use super::*;
 use crate::{
     bridge_start::{Start, valid_network},
@@ -13,7 +13,7 @@ use rs_matter::{
     transport::network::mdns::builtin::{BuiltinMdns, Host},
 };
 
-pub(crate) struct Network<'a> {
+struct Network<'a> {
     pub name: &'a str,
     pub addresses: &'a [Ipv6Addr],
     pub scope: u32,
@@ -21,10 +21,118 @@ pub(crate) struct Network<'a> {
     pub dns: Udp,
 }
 
-// This entry point stays unregistered until the provisioning owner has a
-// separate attested identity and matching verifier. No implicit pairing.
-#[allow(dead_code)]
-pub(crate) async fn serve(
+pub(crate) struct Accessory<'a> {
+    pub info: &'a BasicInfoConfig<'a>,
+    pub attestation: &'a dyn rs_matter::attest::DeviceAttestation,
+    pub verifier: rs_matter::pairing::VerifierCommData<'a>,
+    pub hostname: &'a str,
+    pub port: u16,
+}
+
+// The factory provisioning owner must verify the chain and declaration.
+// Also check local key consistency before binding or advertising on the LAN.
+impl Accessory<'_> {
+    fn check(&self, crypto: &impl Crypto) -> Result<(), i32> {
+        use rs_matter::{
+            cert::x509::cert::DacCert,
+            crypto::{CryptoSensitive, PublicKey},
+        };
+        if self.info.serial_no.is_empty()
+            || self.info.unique_id.is_empty()
+            || self.verifier.discriminator() > 0xfff
+            || self.attestation.pai().is_empty()
+            || self.attestation.cert_declaration().is_empty()
+        {
+            return Err(-91);
+        }
+        let dac = DacCert::new(self.attestation.dac()).map_err(|_| -91)?;
+        let key = crypto
+            .secret_key(self.attestation.dac_priv_key())
+            .map_err(|_| -91)?;
+        let mut public = CryptoSensitive::<65>::new();
+        key.pub_key()
+            .and_then(|k| k.write_canon(&mut public))
+            .map_err(|_| -91)?;
+        if dac.vendor_id().map_err(|_| -91)? != self.info.vid
+            || dac.product_id().map_err(|_| -91)? != self.info.pid
+            || dac.public_key().map_err(|_| -91)? != public.access().as_slice()
+            || self.attestation.dac_pub_key().access().as_slice() != public.access().as_slice()
+        {
+            return Err(-91);
+        }
+        Ok(())
+    }
+
+    // Only the operator can request the initial window. On a network change
+    // discard every session and reload persisted fabrics into a fresh node.
+    #[allow(dead_code)]
+    pub(crate) async fn supervise(&self, revision: u64, first_window: bool) -> Result<(), i32> {
+        if revision == 0 || self.attestation.dac().is_empty() {
+            return Err(-80);
+        }
+        let crypto = default_crypto(EspRng, self.attestation.dac_priv_key());
+        self.check(&crypto)?;
+        let mut intent = if first_window {
+            Start::FirstWindow
+        } else {
+            Start::Resume
+        };
+        loop {
+            let (result, has_fabric) = {
+                let mut node = Box::<Matter>::new_uninit();
+                node.init_with(Matter::init(
+                    self.info,
+                    self.verifier.into(),
+                    self.attestation,
+                    self.port,
+                ));
+                // Matter::init initializes the complete allocation.
+                let node = unsafe { node.assume_init() };
+                let result = serve(&node, &crypto, self.hostname, revision, intent).await;
+                (result, node.has_fabrics())
+            };
+            if !intent.retry(&result, has_fabric) {
+                return result;
+            }
+            intent = Start::Resume;
+            Timer::after_secs(5).await;
+        }
+    }
+}
+
+async fn serve(
+    node: &Matter<'_>,
+    crypto: &impl Crypto,
+    hostname: &str,
+    revision: u64,
+    intent: Start,
+) -> Result<(), i32> {
+    use crate::bridge_network::{Esp, Sockets};
+    let sockets = Sockets::open(Esp, hostname, node.port())?;
+    let network = Network {
+        name: hostname,
+        addresses: sockets.station.addresses(),
+        scope: sockets.station.scope,
+        service: Udp(sockets.service),
+        dns: Udp(sockets.dns),
+    };
+    let changed = async {
+        loop {
+            Timer::after_millis(500).await;
+            if !sockets.current() {
+                return Err(-88);
+            }
+        }
+    };
+    select(
+        changed,
+        Box::pin(run(node, crypto, network, revision, intent)),
+    )
+    .coalesce()
+    .await
+}
+
+async fn run(
     node: &Matter<'_>,
     crypto: &impl Crypto,
     network: Network<'_>,

@@ -437,10 +437,15 @@ is a deliberate single-lamp exception requiring its own plan and apply.
    in lh_vault with a dedicated HMAC domain. It requires an already
    provisioned hardware key. It is not enabled for lab boot or the
    loopback test. The experimental bridge service supports a timed first
-   commissioning window and a closed restart with saved state. To enable
-   it on the LAN, the firmware still needs to supply device attestation
-   credentials and sockets and manage the service lifecycle. Apple Home
-   commissioning remains untested. No eFuse is programmed by this test.
+   commissioning window and a closed restart with saved state. Its supervisor
+   owns separate IPv6 service and multicast sockets. A Wi-Fi disconnect or
+   address change discards sessions and sockets. Recovery reloads stored
+   fabrics with commissioning closed. An interrupted first window without
+   a fabric requires another explicit request.
+   The supervisor is not registered at boot. It still needs an independently
+   verified accessory identity, commissioning verifier and integration with
+   the managed Zigbee task. Apple Home commissioning remains untested.
+   No eFuse is programmed by this test.
    The controller also subscribes to one lamp's OnOff attribute. Two
    changes made outside Matter must arrive as unsolicited reports with
    the expected path, subscription ID, state and changed data version.

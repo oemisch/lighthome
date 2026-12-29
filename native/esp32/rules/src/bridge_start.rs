@@ -9,6 +9,11 @@ pub(crate) enum Start {
 }
 
 impl Start {
+    // A reconnect must never extend an operator's commissioning window.
+    pub fn retry(self, result: &Result<(), i32>, has_fabric: bool) -> bool {
+        (self == Self::Resume || has_fabric) && matches!(result, Err(-90..=-87 | -85))
+    }
+
     pub fn window(self, has_fabric: bool, records_present: bool) -> Result<Option<u16>, ()> {
         match (self, has_fabric, records_present) {
             (Self::Resume, true, true) => Ok(None),
@@ -37,6 +42,19 @@ pub(crate) fn valid_network(name: &str, addresses: &[Ipv6Addr], scope: u32, port
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_closed_boot_retries_network_and_observation_errors() {
+        for code in -91..=-80 {
+            assert!(!Start::FirstWindow.retry(&Err(code), false));
+            assert_eq!(
+                Start::Resume.retry(&Err(code), false),
+                [-85, -87, -88, -89, -90].contains(&code)
+            );
+        }
+        assert!(!Start::Resume.retry(&Ok(()), true));
+        assert!(Start::FirstWindow.retry(&Err(-88), true));
+        assert!(!Start::FirstWindow.retry(&Err(-81), true));
+    }
     #[test]
     fn credentials_and_boot_intent_must_match() {
         for has in [false, true] {
