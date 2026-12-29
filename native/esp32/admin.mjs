@@ -13,7 +13,7 @@ const commands = [
     ["bridge-status","rev"], ["bridge-open","rev"], ["bridge-close","rev"],
     ["bridge-identity","rev"], ["bridge-import","rev"],
     ["zigbee-status","rev"], ["zigbee-resume","rev"], ["zigbee-open","rev"], ["zigbee-close","rev"],
-    ["zigbee-probe","rev"],
+    ["zigbee-probe","rev"], ["zigbee-inventory","rev"],
 ];
 
 class AdminError extends Error {}
@@ -88,16 +88,23 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
-    if (command === "zigbee-probe") {
+    if (command === "zigbee-probe" || command === "zigbee-inventory") {
         const {coordinator,pan,ieee,endpoint,profile} = reply;
         const valid = value => typeof value === "string" && /^[0-9a-f]{16}$/.test(value) &&
             !/^(0{16}|f{16})$/.test(value);
-        check(revision === header.readBigUInt64BE(1).toString() &&
-            [coordinator,pan,ieee].every(valid) && ieee !== coordinator &&
+        check(revision === header.readBigUInt64BE(1).toString() && valid(coordinator) && valid(pan));
+        const network = [coordinator,pan];
+        if (command === "zigbee-inventory") {
+            const previous = reply.previous;
+            check(previous === "" || (valid(previous) && previous !== coordinator));
+            return {ok:true,revision,network,previousJoin:previous || null};
+        }
+        check(valid(ieee) && ieee !== coordinator &&
             Number.isInteger(endpoint) && endpoint >= 1 && endpoint <= 240 &&
             Number.isInteger(profile) && profile >= 1 && profile <= 4);
         const kind = [null,"white","level","outlet","rgb"][profile];
-        return {ok:true,revision,endpoint,profile:kind,
+        return {ok:true,revision,endpoint,profile:kind,network,
+            lamp:{peer:{type:"zigbee",ieee},endpoint,profile:kind},
             zigbeeNetwork:`Zigbee network: coordinator=${coordinator} pan=${pan}`,
             zigbeeProbes:[`Zigbee probe: coordinator=${coordinator} pan=${pan} ieee=${ieee} endpoint=${endpoint} profile=${kind} verified=1`]};
     }
@@ -240,7 +247,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const result = await administer(host,keyFile,args);
         // Migration tools can consume evidence in memory. Keep device and
         // network identifiers out of ordinary terminal output.
-        if (args[0] === "zigbee-probe") {
+        if (args[0] === "zigbee-inventory") {
+            console.log(JSON.stringify({ok:true,revision:result.revision,hasPrevious:result.previousJoin!==null}));
+        } else if (args[0] === "zigbee-probe") {
             const {ok,revision,endpoint,profile} = result;
             console.log(JSON.stringify({ok,revision,endpoint,profile}));
         } else console.log(JSON.stringify(result));

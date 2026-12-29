@@ -265,3 +265,22 @@ test("network probe produces revision-bound evidence accepted by the migration p
     while(i<variants.length)await assert.rejects(run(),/Invalid device response/);
     assert.throws(()=>request(["zigbee-probe","42","1"]),/Usage/);
 });
+
+test("inventory and verified probe preserve the migration assistant's identity bindings",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="42", coordinator="0102030405060708", pan="1112131415161718", ieee="2122232425262728";
+    const replies=[{previous:""},{previous:ieee},{previous:coordinator},{previous:"?"},{previous:"",revision:"41"},
+        {ieee,endpoint:3,profile:1}];
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],replies.length===1 ? 23 : 24);
+        assert.equal(data.readBigUInt64BE(1),42n);
+        return JSON.stringify({ok:true,revision,coordinator,pan,...replies.shift()})+"\n";
+    });
+    const run=()=>administer(loopback,key,["zigbee-inventory",revision],port);
+    assert.deepEqual(await run(),{ok:true,revision,network:[coordinator,pan],previousJoin:null});
+    assert.equal((await run()).previousJoin,ieee);
+    for(let i=0;i<3;i++)await assert.rejects(run(),/Invalid device response/);
+    const result=await administer(loopback,key,["zigbee-probe",revision],port);
+    assert.deepEqual(result.network,[coordinator,pan]);
+    assert.deepEqual(result.lamp,{peer:{type:"zigbee",ieee},endpoint:3,profile:"white"});
+});

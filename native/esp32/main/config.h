@@ -5,6 +5,7 @@
 #include "peer_journal.h"
 #define LH_CONFIG_MAX 8192
 void lh_config_register_console(void);
+bool lh_config_inventory_ready(void);
 // Authenticated maintenance only. A matching apply commits the topology and
 // stages boot recovery. Rebind and controller start are separate operations.
 bool lh_remote_plan(uint64_t revision,const uint8_t *json,size_t len,char result[256]);

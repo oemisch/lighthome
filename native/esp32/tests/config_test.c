@@ -181,13 +181,19 @@ int main(void){
         0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
     assert(lh_plan_digest((const uint8_t*)"abc",3,hash)&&!memcmp(hash,expected_hash,32));
     init_ok=false;lh_config_register_console();input=first;assert(review(1,plan_args)==1&&!hidden_calls&&!persisted_len);
+    assert(!lh_config_inventory_ready());
     init_ok=true;lh_config_register_console();check_record(0,NULL);
+    assert(lh_config_inventory_ready());
+    assert(acquire_config());
+    assert(!lh_config_inventory_ready());
+    release_config();
     busy=true;assert(review(1,plan_args)==1&&!hidden_calls);busy=false;
     input="{\"lamps\":[],\"wheels\":[],\"unknown\":true}";
     assert(review(1,plan_args)==1&&!candidate&&!set_calls);
     input=NULL;assert(review(1,plan_args)==1&&!candidate&&!set_calls);
     input=first;assert(!review(1,plan_args)&&candidate&&candidate_base==0&&!set_calls&&!commit_calls);
     assert(!plan_status(1,status_args)&&candidate);
+    assert(!lh_config_inventory_ready());
     assert(apply(3,apply1)==1&&!candidate&&!set_calls); // wrong reviewed revision
     assert(!review(1,plan_args)&&!apply(3,apply0)&&!candidate&&set_calls==1&&commit_calls==1);
     check_record(1,first);

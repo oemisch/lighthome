@@ -17,6 +17,7 @@ typedef struct {
     char coordinator[17],pan[17],ieee[17];
     uint8_t endpoint,profile;
 } lh_zigbee_probe_t;
+bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *result);
 bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result);
 bool lh_zigbee_admin(uint8_t op,uint64_t revision,lh_zigbee_status_t *out);
 bool lh_zigbee_route_begin(uint8_t mask);

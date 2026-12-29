@@ -44,28 +44,42 @@ lamp role or change Matter pairings.
    `ready=true`, a channel in 11–26 and zero failure. A successful start
    request alone does not establish readiness. A missing saved network
    needs local investigation.
-2. With the spare device ready and admission authorized, run
+2. For an authorized migration, record the initial controller masks,
+   stop routing and wait for `running=false`. Run `zigbee-inventory REV`
+   to check for pending plans, active watches or ambiguous prior joins.
+3. With the spare device ready and admission authorized, run
    `zigbee-open REV` once. The SDK limits admission to 60 seconds. A second
    request cannot extend an open window. Poll `zigbee-status REV` and run
    `zigbee-close REV` as soon as the device announces itself. Check for zero
    remaining milliseconds. If a response is lost, check status before acting.
-3. Only `one` indicates one announcement with a consistent address mapping.
+4. Only `one` indicates one announcement with a consistent address mapping.
    A previously joined device can announce itself again. Treat `none`,
    `empty`, `unresolved` and `ambiguous` as insufficient evidence. No result
    proves physical identity, endpoint support or successful lamp control.
    The result is volatile and tied to the opening revision.
-4. For an authorized inspection, record the initial controller masks,
-   stop routing and wait for `running=false`. Run `zigbee-probe REV` on
-   the same boot. It accepts a closed window with one resolved device,
+5. Compare the inventory again after closing admission.
+   Run `zigbee-probe REV` on the same boot. It accepts a closed window with one resolved device,
    examines all application endpoints and requires one switchable target.
    The SDK reads attributes to verify the profile. No lamp writes, topology
    changes or automatic role assignment occur. The CLI shows the endpoint
    and profile. The authenticated client also returns the network and probe
    evidence in memory for the migration parser. Keep those identifiers private.
-5. After success or failure, verify the revision, resume the previously
+6. After success or failure, verify the revision, resume the previously
    running controller with `resume REV` and confirm masks recover. If the
    connection drops, allow the bounded probe to finish and check status
    before retrying. Review the physical mapping before planning a change.
+
+### Migration adapter contract
+
+The Node `administer` API returns `network` (coordinator and extended PAN)
+and `previousJoin` (IEEE string or null) from `zigbee-inventory`. Compare the
+revision and complete topology with the private session before admission.
+After closing, require an unchanged network and a new unique announcement.
+`zigbee-probe` returns the same `network` plus `lamp` with its IEEE peer,
+endpoint and verified profile. Pass those values to the session validator
+only after checking the new announcement matches the probed peer. Neither
+command records a mapping. The CLI omits hardware identifiers by default.
+The existing USB assistant remains available.
 
 ## Provisioning a bridge identity
 

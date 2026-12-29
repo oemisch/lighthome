@@ -94,6 +94,12 @@ static int64_t plan_remaining_us(void){
     return CONFIG_PLAN_TTL_US-(now-staged_at);
 }
 static bool plan_live(void){return plan_remaining_us()>0;}
+bool lh_config_inventory_ready(void){
+    if(!acquire_config())return false;
+    bool ok=available && !plan_live();
+    release_config();
+    return ok;
+}
 static bool plan_digest(char out[65]){
     static const char hex[]="0123456789abcdef";
     uint8_t hash[32];

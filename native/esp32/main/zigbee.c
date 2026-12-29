@@ -600,6 +600,23 @@ static bool query_remote(uint64_t revision,const lh_zigbee_probe_t *result,uint8
     return remote_answer && inspect.query.token==token && same_admission(revision,result);
 }
 
+// Include the prior resolved announcement even across configuration
+// revisions so the host cannot mistake an old result for a new admission.
+bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *result){
+    if(!result || !lock_ready())return false;
+    uint8_t ieee[8];
+    *result=(lh_zigbee_probe_t){0};
+    bool ok=!remote_probe && !inspecting() && !lh_watch_active() &&
+        !esp_zb_bdb_is_factory_new() && !lh_join_remaining(&join_window,esp_timer_get_time()) &&
+        !join_window.ambiguous && network_identity(result->coordinator,result->pan);
+    if(ok && join_window.address){
+        ok=inventory_identity(join_window.address,ieee,result->ieee) &&
+           !memcmp(ieee,join_window.ieee,8) && strcmp(result->ieee,result->coordinator);
+    }
+    esp_zb_lock_release();
+    return ok;
+}
+
 bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result){
     if(!revision || !result || !lock_ready())return false;
     bool locked=true,ok=false;
