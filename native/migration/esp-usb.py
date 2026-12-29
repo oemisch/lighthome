@@ -55,6 +55,9 @@ def pair(port, session, network, recover):
         require(device and device[1] != session['previousJoin'],
                 'No new unambiguous admission result to recover.')
     else:
+        review=(session.get('authorized') or {}).get('review',{})
+        require(review.get('censusComplete') is True and review.get('controls')==[] and
+                review.get('offHub')==[], 'USB admission requires a reviewed inventory without controls.')
         require(prior_join(port)==session['previousJoin'], 'Another admission occurred. Do not reset a device.')
         device = SPARE['admit'](port)
         require(device and device[1] != session['previousJoin'],

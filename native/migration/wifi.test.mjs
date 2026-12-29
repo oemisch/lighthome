@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { initialize,candidate } from './session.mjs';
+import { approve } from './bindings.mjs';
+import { reviewTemplate } from './readiness.mjs';
 import { wireless } from './wifi.mjs';
 const revision='41', network=['1234567890abcdef','234567890abcdef1'];
 const ieee='34567890abcdef12', old='4567890abcdef123';
 const topology={lamps:[{id:'desk',peer:{type:'tradfri',id:1},endpoint:1,profile:'white'}],wheels:[]};
-const initial=initialize({revision,topology},{devices:[{id:1,name:'Desk',profile:'white'}],groups:[]});
+const inventory={devices:[{id:1,type:'lightbulb',name:'Desk',profile:'white'}],groups:[]};
+const fresh=initialize({revision,topology},inventory);
+const initial=approve(fresh,{...reviewTemplate(fresh),censusComplete:true},inventory);
 function fixture() {
     const calls=[];
     const board={calls,previous:old,result:'one',active:false,override:()=>({})};
@@ -99,4 +103,11 @@ test('stage only a matching digest, revision, counts and unchanged color profile
         board.override=c=>c==='plan'?bad:{};
         await assert.rejects(stage());
     }
+});
+
+test('neither prepare nor enroll can open admission on an unreviewed session',async()=>{
+    const {board,wifi}=fixture();
+    await assert.rejects(wifi.prepare(fresh,1),/blocked/);
+    await assert.rejects(wifi.enroll({...fresh,pending:1},()=>{},()=>{}),/blocked/);
+    assert.deepEqual(board.calls,[]);
 });

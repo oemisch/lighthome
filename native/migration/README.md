@@ -28,10 +28,9 @@ exclude concurrent console, mobile and agent operations on the board.
   a reset before enrolling an extra device when there is no free slot.
 - IKEA groups are archived for review; the ESP's current topology represents
   group control through wheel target arrays, not hub-native named rooms or
-  scenes. This tool does not invent wheel bindings, import scenes, or promise
-  automatic direct support for Zigbee remotes, motion sensors, repeaters,
-  blinds or other unsupported peripherals. These remain visible as outstanding
-  in the report. Do not shut down the old hub until every needed peripheral,
+  scenes. Never infer Zigbee bindings from room membership. The assistant
+  handles compatible switches, dimmers and motion sensors separately. It
+  does not import scenes, repeaters, blinds or unrelated peripherals. Do not shut down the old hub until every needed peripheral,
   group/scene and automation is independently accounted for.
 
 ## Usage (synthetic placeholders)
@@ -57,6 +56,64 @@ against actual devices before touching them. Initial session and subsequent
 candidates are private files under ignored `.local/tradfri-migration/example/`
 (directory 0700, files 0600). The session includes household identities; do
 not commit, share or publish it. Do not put credentials in the session.
+
+### Mandatory review before the first reset
+
+`begin` saves a private `review.json` next to the ledger. Do not edit the
+ledger itself. With the gateway and all existing pairings untouched, run
+
+```sh
+node native/migration/assistant.mjs review example
+```
+
+This offline interview shows controls, gateway IDs and model/firmware. Walk
+every room. Test each switch, dimmer and motion sensor against its original
+targets including timed-off, dimming, color and scenes. Sleeping devices
+still count. Check standalone controllers, devices hidden from Apple Home
+and off-hub controls. If any are missing, stop. A hub list cannot prove
+completeness. A new review replaces the draft only after validation.
+For private manual editing, keep file permissions at 0600 and all original
+identity fields. The following evidence is required.
+
+- `censusComplete` must be explicitly confirmed, even for zero controls.
+  Any unresolved `offHub` entries, unknown steering types, missing model,
+  unverified firmware or missing assignments block the whole migration.
+- `targets` lists gateway device IDs. Check each original assignment and
+  `mappingConfirmed`. Only enabled supported outputs can be targets.
+  Preserve disabled roles. Resolve conflicts separately before inventory.
+- `direct` uses group zero. The sender must support a binding per destination
+  and cluster. For multiple destinations record measured free entries as
+  `directCapacity`. Mask bits 1, 2 and 4 select power, level and color.
+  Power is mandatory. Motion requires mask 1 and a sender issuing compatible
+  On/Off commands. Occupancy-only devices require different support.
+- `fixed` uses an independently observed existing Zigbee sender group.
+  Verify its membership, behavior and absence of conflicts. Set
+  `groupConfirmed` only with evidence. A TRÅDFRI room ID is never evidence.
+  The assistant cannot sniff or assign a sender group. New group bindings
+  (`group`) are blocked by the pinned ESP SDK. If the sender group can
+  change on reset or cannot be verified, stop before migrating any device.
+- `spareTested` attests to real tests on separate hardware matching the
+  model, firmware, functions, mode and destination count. Confirm sleep,
+  wake, timing, power loss, replay, operation without the controller and
+  restored operation after reboot. These attestations are human evidence.
+  No automated test or SDK acknowledgement is a substitute.
+
+With the approved firmware installed and routing deliberately stopped
+as described below, refresh the inventory and lock the review.
+
+```sh
+node native/migration/assistant.mjs approve example 192.0.2.10 ~/.private/board.key ~/.private/tradfri-gateway.json
+```
+
+This checks the current gateway, complete topology, revision, saved network
+and binding support. It opens no join window. The private ledger stores the
+absolute path of the separate gateway credentials file, never its contents.
+Before each new admission the assistant rereads the hub and checks the
+remaining devices and group memberships against the original snapshot. Changes to `review.json` after
+approval do not alter the locked assignments. Stop on any subsequent change
+in inventory or physical behavior. Legacy sessions without an approved
+census cannot open admission. An unresolved legacy window can be inspected
+using `recover`. Reconcile any earlier resets before creating a new session.
 
 ### One device at a time (only after the physical gates)
 
@@ -146,7 +203,44 @@ node native/migration/assistant.mjs advance example 192.0.2.10 ~/.private/board.
 node native/migration/assistant.mjs status example
 ```
 
-For legacy USB sessions only, substitute `SERIAL_PORT --console-idle` for
+### Restore steering before moving on
+
+Migrate the reviewed targets of one control together when practical. Its
+old link stops working when an output changes networks. Arrange temporary
+manual operation first. After applying and advancing all its targets, the
+assistant blocks additional outputs until the ready controls are verified.
+Stop routing again for admission and binding. For a synthetic control ID 1003
+use the following sequence.
+
+```sh
+node native/migration/assistant.mjs control example 1003 192.0.2.10 ~/.private/board.key --physical-acceptance
+node native/migration/assistant.mjs bind example 192.0.2.10 ~/.private/board.key
+```
+
+Only reset the selected control when prompted. Keep it awake during
+inspection and before each plan and write. Check the unique source and
+identity on the same boot. For a fixed group independently verify the
+actual sender group on this network again before `bind`. Never use the
+old proximity pairing procedure on a migrated lamp. For each additive
+operation the assistant shows the role, cluster, group and digest. A plan
+expires after two minutes. Cancelling before a write leaves acknowledged
+steps intact. Resume with `bind` on the same boot. An uncertain write is
+locked for independent reconciliation. Never repeat admission, assume a
+partial batch rolled back, or edit the ledger to bypass the lock.
+
+When all steps have acknowledgements, restore routing separately. Check
+every assigned and unrelated device, motion timing, wake from sleep,
+controller outage, restart, routing masks and automations. With routing
+running and admission closed, record the physical result.
+
+```sh
+node native/migration/assistant.mjs verify example 192.0.2.10 ~/.private/board.key
+node native/migration/assistant.mjs status example
+```
+
+No command retires the hub. The review applies to this assistant, not to
+separate low-level firmware maintenance tools. For legacy USB recovery
+or reviewed inventories with no steering devices, substitute `SERIAL_PORT --console-idle` for
 `ESP_IP ADMIN_KEYFILE` in pair, recover or plan. Use an idle serial prompt
 and ESP-IDF Python with pyserial (`LIGHTHOME_PYTHON`). Recover over the same
 transport used to open. Never run two clients in parallel.

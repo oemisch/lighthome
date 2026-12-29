@@ -6,6 +6,8 @@ export class MigrationError extends Error {}
 export const check = (ok, message) => { if (!ok) throw new MigrationError(message); };
 export const isId = id => Number.isInteger(id) && id > 0 && id <= 0xffffffff;
 const label = value => typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, '').slice(0, 160) : '';
+// Never turn a truncated or sanitized identifier into a match for tested hardware.
+const identification = value => typeof value === 'string' && value === label(value) ? value.trim() : '';
 function ids(value) {
     check(Array.isArray(value) && value.length <= 512 && value.every(isId) && new Set(value).size === value.length, 'Invalid gateway inventory IDs');
     return [...value].sort((a,b) => a-b);
@@ -25,16 +27,21 @@ export async function readGatewayInventory(client) {
         check(raw && raw['9003'] === id && Number.isInteger(raw['5750']), 'Invalid gateway device');
         const item = new Accessory().parse(raw).fixBuggedProperties().createProxy();
         const type = tradfriDeviceType(item);
+        const category = AccessoryTypes[raw['5750']] ?? 'unknown';
+        check(!(item.switchList?.length && !['remote','slaveRemote','soundRemote','motionSensor','unknown'].includes(category)) &&
+            !((item.lightList?.length || item.plugList?.length) && ['remote','slaveRemote','motionSensor'].includes(category)),
+            'Ambiguous gateway steering device');
         const profile = type === 'plug' ? 'outlet' : type === 'light' ? ({rgb:'rgb',white:'white',none:'level'})[item.lightList[0].spectrum] : null;
-        devices.push({id, name:label(item.name), model:label(item.deviceInfo?.modelNumber),
-            type:AccessoryTypes[raw['5750']] ?? 'unknown', profile:profile ?? null, reachable:item.alive === true});
+        devices.push({id, name:label(item.name), model:identification(item.deviceInfo?.modelNumber),
+            firmware:identification(item.deviceInfo?.firmwareVersion),
+            type:category, profile:profile ?? null, reachable:item.alive === true});
     }
     const groups = [];
     for (const id of groupIds) {
         const raw = await get(client,`15004/${id}`);
         check(raw && raw['9003'] === id, 'Invalid gateway group');
         const group = new Group().parse(raw);
-        const members = ids(group.deviceIDs ?? []);
+        const members = ids(group.deviceIDs);
         check(members.every(member => deviceIds.includes(member)), 'Gateway group membership changed or is incomplete');
         groups.push({id,name:label(group.name),members});
     }

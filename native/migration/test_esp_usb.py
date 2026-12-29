@@ -9,7 +9,7 @@ ADAPTER=runpy.run_path(str(Path(__file__).with_name('esp-usb.py')))
 SPARE=ADAPTER['SPARE']
 NETWORK=('0102030405060708','1112131415161718')
 BASE={'lamps':[],'wheels':[]}
-SESSION={'revision':'17','baseline':BASE,'network':list(NETWORK),'pending':1001,'previousJoin':None}
+SESSION={'authorized':{'review':{'censusComplete':True,'controls':[],'offHub':[]}},'revision':'17','baseline':BASE,'network':list(NETWORK),'pending':1001,'previousJoin':None}
 WATCH=[f'position={i} watch=0 baseline=0 phase=0 awaiting_readback=0 queued_wheel=0 route=0 queued=0' for i in range(1,17)]
 DEVICE=('0x1234','2122232425262728')
 LAMP={'peer':{'type':'zigbee','ieee':DEVICE[1]},'endpoint':1,'profile':'white'}
@@ -38,6 +38,9 @@ class TestAdapter(unittest.TestCase):
         last=Mock(return_value=DEVICE)
         inspect=Mock(return_value=LAMP)
         with patch.dict(SPARE,{'preflight':Mock(return_value=NETWORK),'lines_for':lines,'ask':ask,'admit':admission,'last':last,'inspect':inspect}):
+            with self.assertRaises(SPARE['Refused']):
+                ADAPTER['pair'](None,{**SESSION,'authorized':None},NETWORK,False)
+            admission.assert_not_called()
             self.assertEqual(ADAPTER['pair'](None,SESSION,NETWORK,False),{'network':list(NETWORK),'lamp':LAMP})
             admission.assert_called_once()
             admission.reset_mock()
