@@ -977,6 +977,189 @@ mod tests {
         reading.merge(&response, 1, true, true).unwrap();
     }
 
+    // Invoke the production router and inspect its actual Matter and gateway
+    // queues. No transport connection or guessed device state is involved.
+    fn characterize_route(
+        position: serde_json::Value,
+        endpoint: u16,
+        states: &[(&str, bool)],
+    ) -> (
+        Vec<(String, Option<Command>)>,
+        Vec<(String, Option<Command>)>,
+    ) {
+        let configs: Vec<LampConfig> = serde_json::from_value(serde_json::json!([
+            {"id":"matter-lamp", "enabled":true},
+            {"id":"matter-outlet", "onOffOnly":true, "enabled":true},
+            {"id":"gateway-lamp", "gatewayId":42, "enabled":true},
+            {"id":"gateway-outlet", "gatewayId":43, "onOffOnly":true, "enabled":true},
+            {"id":"disabled", "enabled":false},
+            {"id":"disabled-gateway", "gatewayId":44, "enabled":false}
+        ]))
+        .unwrap();
+        let lamps: Vec<_> = configs
+            .into_iter()
+            .filter(|lamp| lamp.enabled && lamp.gateway_id.is_none())
+            .collect();
+        let lanes: Vec<_> = lamps
+            .iter()
+            .enumerate()
+            .map(|(i, lamp)| Lane {
+                peer: i as u64 + 1,
+                lamps: vec![lamp.clone()],
+                actions: Actions::default(),
+            })
+            .collect();
+        let routes = lanes
+            .iter()
+            .enumerate()
+            .map(|(i, lane)| (lane.lamps[0].id.as_str(), i))
+            .collect();
+        let (gateway, jobs) = std::sync::mpsc::sync_channel(16);
+        let (ready, _reports) = std::sync::mpsc::channel();
+        let (_stop, stop) = std::sync::mpsc::channel();
+        let config: crate::service::WheelConfig = serde_json::from_value(serde_json::json!({
+            "id":"wheel", "positions":[position,null,null]
+        }))
+        .unwrap();
+        let wheel = PairedWheel {
+            source: 0,
+            peer: 90,
+            config: config.clone(),
+        };
+        let service = MatterService {
+            lamps,
+            wheels: vec![config],
+            curve: badlicht::ColorCurve::default(),
+            gateway,
+            ready,
+            stop,
+            states: Default::default(),
+            dry_run: false,
+            diagnostics: false,
+        };
+        service
+            .states
+            .lock()
+            .unwrap()
+            .extend(states.iter().map(|(id, on)| (id.to_string(), *on)));
+        let pending = Cell::new(0);
+        route_event(
+            &service,
+            &lanes,
+            &routes,
+            &pending,
+            &wheel,
+            crate::wheel::WheelEvent {
+                endpoint,
+                kind: if endpoint == 3 { 6 } else { 1 },
+                number: 1,
+                count: 1,
+            },
+            Instant::now(),
+        );
+        let matter: Vec<_> = lanes
+            .iter()
+            .flat_map(|lane| {
+                lane.actions
+                    .queue
+                    .borrow_mut()
+                    .drain(..)
+                    .map(|job| (job.id, job.command))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(pending.get(), matter.len());
+        let gateway = jobs
+            .try_iter()
+            .map(|job| {
+                assert_eq!(job.wheel.is_some(), job.command.is_none());
+                (job.lamp, job.command)
+            })
+            .collect();
+        (matter, gateway)
+    }
+
+    #[test]
+    fn native_power_router_characterizes_zero_single_and_multiple_targets() {
+        use serde_json::json;
+        assert_eq!(
+            characterize_route(serde_json::Value::Null, 3, &[]),
+            (vec![], vec![])
+        );
+        assert_eq!(
+            characterize_route(json!({"power":"matter-lamp"}), 3, &[]),
+            (vec![("matter-lamp".into(), None)], vec![])
+        );
+        assert_eq!(
+            characterize_route(json!({"power":"gateway-outlet"}), 3, &[]),
+            (vec![], vec![("gateway-outlet".into(), None)])
+        );
+        for (states, expected) in [
+            ([("matter-lamp", false), ("gateway-outlet", false)], true),
+            ([("matter-lamp", true), ("gateway-outlet", false)], false),
+            ([("matter-lamp", false), ("gateway-outlet", true)], false),
+        ] {
+            assert_eq!(
+                characterize_route(
+                    json!({"power":["matter-lamp","gateway-outlet"]}),
+                    3,
+                    &states
+                ),
+                (
+                    vec![("matter-lamp".into(), Some(Command::Power(expected)))],
+                    vec![("gateway-outlet".into(), Some(Command::Power(expected)))]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn native_power_router_characterizes_disabled_and_missing_members() {
+        use serde_json::json;
+        for position in [
+            json!({"power":["disabled","disabled-gateway"]}),
+            json!({"power":["matter-lamp","disabled"]}),
+            json!({"power":["matter-lamp","gateway-lamp"]}),
+        ] {
+            assert_eq!(
+                characterize_route(position, 3, &[("matter-lamp", false)]),
+                (vec![], vec![])
+            );
+        }
+        // A disabled singleton falls through to the gateway queue with no worker;
+        // this records the current routing behavior, not a successful command.
+        assert_eq!(
+            characterize_route(json!({"power":"disabled"}), 3, &[]),
+            (vec![], vec![("disabled".into(), None)])
+        );
+    }
+
+    #[test]
+    fn native_dim_router_characterizes_split_and_invalid_outlet_assignments() {
+        use serde_json::json;
+        assert_eq!(
+            characterize_route(
+                json!({"dim":["matter-lamp","gateway-lamp"],"power":["matter-outlet","gateway-outlet"]}),
+                1,
+                &[]
+            ),
+            (
+                vec![("matter-lamp".into(), None)],
+                vec![("gateway-lamp".into(), None)]
+            )
+        );
+        // The Node validator rejects outlet dim assignments. If an invalid
+        // effective snapshot reaches the native router, it queues both jobs:
+        // the command guards are downstream, not in this hot path.
+        assert_eq!(
+            characterize_route(json!({"dim":["matter-outlet","gateway-outlet"]}), 1, &[]),
+            (
+                vec![("matter-outlet".into(), None)],
+                vec![("gateway-outlet".into(), None)]
+            )
+        );
+    }
+
     #[test]
     fn ready_action_is_served_while_another_peer_poll_is_pending() {
         let started = Cell::new(false);
