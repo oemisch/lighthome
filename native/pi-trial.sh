@@ -48,7 +48,8 @@ REMOTE
         # Explicit source list keeps local state and previous build output off the Pi.
         COPYFILE_DISABLE=1 tar -cf - Cargo.toml Cargo.lock src native/Cargo.toml \
             native/Cargo.lock native/src native/export-fabric.mjs native/tradfri/Cargo.toml native/tradfri/Cargo.lock \
-            native/tradfri/build.rs native/tradfri/src |
+            native/tradfri/build.rs native/tradfri/src \
+            native/capabilities/Cargo.toml native/capabilities/src |
             ssh "${ssh_flags[@]}" -- "$target" "export LIGHTHOME_LIBCOAP_BACKEND=$backend"';' '
 set -eu
 umask 077
