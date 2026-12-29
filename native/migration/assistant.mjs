@@ -8,11 +8,12 @@ import { createInterface } from 'node:readline/promises';
 import { wireless } from './wifi.mjs';
 import { administer } from '../esp32/admin.mjs';
 import { check,MigrationError,snapshotGateway } from './inventory.mjs';
-import { initialize,deviceForPair,recordPair,candidate,outstanding } from './session.mjs';
+import { initialize,advance,deviceForPair,recordPair,candidate,outstanding } from './session.mjs';
 const root=fileURLToPath(new URL('../../.local/',import.meta.url));
 const usb=fileURLToPath(new URL('./esp-usb.py',import.meta.url));
 const usage=`Usage (from repository root):
   node native/migration/assistant.mjs begin SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
+  node native/migration/assistant.mjs advance SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
   node native/migration/assistant.mjs status SESSION
   node native/migration/assistant.mjs pair SESSION GATEWAY_ID ESP_IP ADMIN_KEYFILE --physical-acceptance
   node native/migration/assistant.mjs recover SESSION ESP_IP ADMIN_KEYFILE --physical-acceptance
@@ -55,15 +56,16 @@ function show(session) {
     const done=new Set(session.paired.map(p=>p.id));
     console.log(`Revision ${session.revision}; ${done.size}/${session.devices.length} devices enrolled; ${session.baseline.lamps.length}/16 initial output slots.`);
     if(session.pending!==null) console.log(`Unresolved admission for gateway ID ${session.pending}. Recover before continuing.`);
+    for (const d of session.applied ?? []) console.log(`${d.id} applied at revision ${d.revision} -> ${d.role} (do not reset)`);
     for (const d of session.devices) {
         const state=done.has(d.id)?'paired':session.pending===d.id?'pending':d.profile?'waiting':'unsupported';
         console.log(`${d.id} ${state.padEnd(11)} ${d.name || '(unnamed)'} (${d.model || d.type}) -> ${d.role ?? 'manual migration'}${d.reachable?'':' [offline at snapshot]'}`);
     }
-    for(const g of session.groups) console.log(`Group ${g.name || '(unnamed)'}: ${g.members.map(id=>session.devices.find(d=>d.id===id)?.name || id).join(', ')}`);
+    for(const g of session.groups) console.log(`Group ${g.name || '(unnamed)'}: ${g.members.map(id=>session.devices.find(d=>d.id===id)?.name || session.applied?.find(d=>d.id===id)?.name || id).join(', ')}`);
     console.log('Gateway groups are archived for review; existing LightHome routing stays intact. Hub retirement is not authorized by this report.');
 }
 async function main([command,name,...args]) {
-    check(['begin','status','pair','recover','candidate','plan'].includes(command) && /^[a-z0-9][a-z0-9-]{0,39}$/.test(name ?? ''),usage);
+    check(['begin','advance','status','pair','recover','candidate','plan'].includes(command) && /^[a-z0-9][a-z0-9-]{0,39}$/.test(name ?? ''),usage);
     privateDir(root,true);
     const base=join(root,'tradfri-migration');privateDir(base,true);
     const dir=join(base,name);
@@ -71,16 +73,22 @@ async function main([command,name,...args]) {
     const file=join(dir,'session.json'),out=join(dir,'candidate.json'),lock=join(dir,'.lock');
     mkdirSync(lock,{mode:0o700});
     try {
-        if(command==='begin') {
+        if(command==='begin' || command==='advance') {
             check(args.length===3,usage);
             // Refuse to overwrite an existing migration, even if it is incomplete.
-            try{lstatSync(file);throw new MigrationError('Session exists');}catch(e){if(e.code!=='ENOENT')throw e;}
+            if(command==='begin') try{lstatSync(file);throw new MigrationError('Session exists');}catch(e){if(e.code!=='ENOENT')throw e;}
             const [host,key,credentials]=args;
             const config=await administer(host,key,['config']);
             const inventory=await snapshotGateway(credentials);
             const current=await administer(host,key,['config']);
             check(JSON.stringify(current)===JSON.stringify(config),'ESP changed while reading gateway inventory');
-            const session=initialize(config,inventory);
+            let session;
+            if(command==='advance') {
+                const previous=readPrivate(file);
+                check(previous.version===1,'Unknown session version');
+                session=advance(previous,config,inventory);
+                check(await confirm('Confirm separate apply, restart, masks, physical controls and automation tests passed. Type YES to advance this ledger: '),'Progress unchanged');
+            } else session=initialize(config,inventory);
             save(file,session);show(session);return;
         }
         let session=readPrivate(file);

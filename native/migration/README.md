@@ -4,14 +4,14 @@ Standalone administration adapter under `native/migration/`, per the
 embedded-first ownership and integration boundary in `ARCHITECTURE.md`.
 No runtime code, transport SDK, firmware, Rust rules, build path or existing
 entry point changes. It delegates to the existing SDK, authenticated ESP
-admin `config`, serial preflight/admission/probe and revision-checked config
-plan helpers. The board remains authoritative for topology and color rules.
+admin client for config, Zigbee admission, inspection and revision-checked
+planning. No USB connection is needed on a provisioned Wi-Fi board. The board remains authoritative for topology and color rules.
 
 **Physical acceptance is outstanding. Do not use this on household devices
 until the embedded maintainer has passed the spare-device, radio-coexistence,
 read/write, power-loss and recovery gates.** This tool does not authorize a
 release or a live cutover. Coordinate a single maintenance operator and
-reserve the USB console; do not run it while another agent uses the board.
+exclude concurrent console, mobile and agent operations on the board.
 
 ## What moves
 
@@ -36,8 +36,10 @@ reserve the USB console; do not run it while another agent uses the board.
 
 ## Usage (synthetic placeholders)
 
-Use Node.js 22.13+ and the ESP-IDF Python environment with pyserial. Set
-`LIGHTHOME_PYTHON` to that environment's Python executable if needed. Use a
+Use Node.js 22.13+ and a board already provisioned with the authenticated
+[maintenance client](../esp32/ADMIN.md), saved coordinator and firmware with
+`zigbee-inventory` and `zigbee-probe` (cf89b15 or compatible). Initial board
+provisioning is separate. Use a
 separate gateway client identity created with the existing hidden-terminal
 `transport/tradfri-setup.mjs` flow. The credentials file and existing admin key
 must already be private; these arguments are **paths**, not secrets. Do not
@@ -66,23 +68,27 @@ controller automatically. Have a recovery plan, including re-pairing the
 selected accessory to the original hub if necessary. A config rollback alone
 cannot restore a physically removed Zigbee pairing.
 
-Inspect an idle ordinary USB console prompt, release the serial terminal, and
-use the exact gateway ID in `status` (example 1001):
+Before stopping, record the running state, revision, slot and lamp/wheel masks.
+Use `zigbee-status REV` to check readiness and the documented `zigbee-resume REV`
+only for a saved network if necessary. Use the exact gateway ID from `status`.
+Keep the same board and private key throughout the session.
 
 ```sh
-node native/migration/assistant.mjs pair example 1001 /dev/cu.usbmodemEXAMPLE --console-idle --physical-acceptance
+node native/migration/assistant.mjs pair example 1001 192.0.2.10 ~/.private/board.key --physical-acceptance
 ```
 
 The assistant checks the unchanged revision, topology and Zigbee identity,
 requires typed confirmation, durably records the pending device, then opens a
 bounded 60-second window using the existing firmware command. Reset only the
-selected device following its model-specific instructions after the window
-opens. It closes the window, rejects ambiguous, stale/duplicated or already
+selected device following its model-specific instructions after the assistant explicitly announces the open window. It closes the window, rejects ambiguous, stale/duplicated or already
 mapped identities, inspects the actual Zigbee endpoint and probes the profile.
 Confirm the physical identity before recording the mapping. A device's hub ID
 is *not* its Zigbee IEEE address; a unique announcement is not proof of the
 physical identity. The operator must verify it and later test actual controls.
-Nothing is applied to configuration yet. Repeat per selected bulb/plug.
+Nothing is applied to configuration yet. After success or failure check admission
+is closed and follow ADMIN.md to restore previously running routing and verify
+masks when leaving maintenance. A moved accessory may remain unreachable until
+its new topology is separately applied. Do one device per batch initially.
 
 If interrupted, do not reset another accessory or open another join window.
 Check the board, wait for the bounded admission window to expire, and verify
@@ -90,10 +96,15 @@ that the last window belongs to this session. With the same stopped worker and
 unchanged board topology, `recover` inspects that existing window only:
 
 ```sh
-node native/migration/assistant.mjs recover example /dev/cu.usbmodemEXAMPLE --console-idle --physical-acceptance
+node native/migration/assistant.mjs recover example 192.0.2.10 ~/.private/board.key --physical-acceptance
 ```
 
-No new admission is opened. An empty, ambiguous, changed or previously
+No new admission is opened. On lost replies inspect status and config first.
+An attempted open is followed by a close request even after a transport error.
+A killed process or disconnected host cannot guarantee delivery. Recovery
+requires a closed window. Slot and uptime checks can detect some restarts,
+but the admin protocol has no unique boot or window token. Exclusive access
+and the operator's same-boot confirmation are essential. An empty, ambiguous, changed or previously
 observed result is refused. If the board rebooted, an intervening window was
 opened, or the correct physical identity is uncertain, stop and resolve the
 pairing manually with the embedded maintainer; do not guess or edit the ledger.
@@ -105,32 +116,44 @@ for a different device.
 
 ```sh
 node native/migration/assistant.mjs candidate example
-node native/migration/assistant.mjs plan example /dev/cu.usbmodemEXAMPLE --console-idle
+node native/migration/assistant.mjs plan example 192.0.2.10 ~/.private/board.key
 ```
 
 `candidate` constructs a credential-free draft, preserving untouched entries
 and showing the outstanding count. Partial migration is supported: remaining
-hub roles are unchanged; the old hub must stay on. The `plan` command checks
-that the board still has the expected baseline and network, stages through the
-existing firmware plan path, checks the exact candidate echo/digest and
-`diff.colorProfile=0`, and prints effective color values and revision. It
-never applies, rebinds the boot record or restarts anything. If a plan response
-is ambiguous or differs, inspect/cancel it before retrying. Do not blindly
-reuse a printed digest.
+hub roles are unchanged; the old hub must stay on. For Wi-Fi planning stop the
+worker again if necessary and ensure the saved coordinator is ready. The assistant
+checks baseline, network, exact compact candidate digest, revision, counts,
+`changed=true` and `diff.colorProfile=false`. The wireless plan response does
+not include effective color values. Verify them independently before apply.
+Never infer defaults or approve an uncertain plan. Staging never applies,
+rebinds the boot record or restarts anything.
 
 After explicit review and approval, use the existing ESP configuration apply
 procedure with that exact revision and digest, verify the new revision, follow
 the documented protected boot rebind procedure, and restart separately. Test
 actual power/dimming/color, wheel/group control and unattended restart. Check
 that joining stays closed. Do not retire the hub while any required original
-roles or standalone devices remain. After a partial apply, begin a **new**
-session from the new revision; the previous session intentionally refuses
-further plans against a changed topology. Review remaining gateway records for
-stale entries from the already migrated devices; do not reset them again.
+roles or standalone devices remain. After each successful partial apply and physical acceptance, advance the
+**same session**. This refreshes the gateway inventory, requires the exact
+candidate at the next revision, preserves the original groups and coordinator,
+and excludes migrated IDs even when the hub retains stale entries. Missing
+or changed outstanding devices require reconciliation. A reused ID must be
+reviewed manually. The ledger records applied mappings, not physical proof.
+
+```sh
+node native/migration/assistant.mjs advance example 192.0.2.10 ~/.private/board.key ~/.private/tradfri-gateway.json
+node native/migration/assistant.mjs status example
+```
+
+For legacy USB sessions only, substitute `SERIAL_PORT --console-idle` for
+`ESP_IP ADMIN_KEYFILE` in pair, recover or plan. Use an idle serial prompt
+and ESP-IDF Python with pyserial (`LIGHTHOME_PYTHON`). Recover over the same
+transport used to open. Never run two clients in parallel.
 
 ## Validation / handoff
 
-`node --test native/migration/assistant.test.mjs` exercises synthetic SDK
+`node --test native/migration/*.test.mjs native/esp32/admin.test.mjs` exercises synthetic SDK
 inventory, supported and unsupported devices, preservation of existing roles,
 wheel groups and color profile, new slots, duplicate/stale identity and
 capacity checks. It is not hardware evidence. The embedded maintainer owns
@@ -140,7 +163,6 @@ the real household or require credentials.
 
 The USB adapter's synthetic contract tests can be run with
 `PYTHONDONTWRITEBYTECODE=1 python3 native/migration/test_esp_usb.py`.
-The ongoing authenticated Zigbee administration work remains with the
-embedded maintainer. A future remote adapter can replace the USB maintenance
-boundary only after it exposes equivalent revision-bound, unambiguous,
-verified endpoint evidence; no new opcodes are defined here.
+The Wi-Fi tests simulate lost replies, mismatched identities and stale
+sessions. The admin suite separately exercises the authenticated transport.
+Neither replaces spare-device testing.

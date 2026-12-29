@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readGatewayInventory } from './inventory.mjs';
-import { initialize,deviceForPair,recordPair,candidate,outstanding } from './session.mjs';
+import { initialize,advance,deviceForPair,recordPair,candidate,outstanding } from './session.mjs';
 const fixtures={
  '15001':[1002,1001,1003], '15004':[2001],
  '15001/1001':{'9003':1001,'9001':'Reading light','5750':2,'9019':1,'3':{'1':'Synthetic white bulb'},'3311':[{'9003':0,'5850':1,'5851':128,'5711':370}]},
@@ -47,6 +47,7 @@ test('replace only selected peer and add extra output, retaining routing, flags 
 test('reject wrong network, duplicate device, incomplete capability and unknown device',async()=>{
  const s=await session();
  assert.throws(()=>deviceForPair(s,1003));
+ assert.throws(()=>recordPair({...s,pending:1002},result()),/gateway plug/);
  assert.throws(()=>deviceForPair({...s,pending:1001},1002));
  assert.throws(()=>recordPair({...s,pending:1001},result(undefined,'level')));
  const next=recordPair({...s,pending:1001},result());
@@ -61,4 +62,21 @@ test('full topology fails before resetting an additional output but allows exist
  const s=initialize(config,await readGatewayInventory(client()));
  assert.throws(()=>deviceForPair(s,1002));
  assert.equal(deviceForPair(s,1001).role,'desk');
+});
+test('advance only on exact apply and keep stale gateway IDs blocked across successive batches',async()=>{
+ const inventory=await readGatewayInventory(client());
+ const first=recordPair({...await session(),pending:1001},result());
+ const applied={revision:'18',topology:candidate(first)};
+ assert.throws(()=>advance(first,{...applied,revision:'19'},inventory));
+ assert.throws(()=>advance(first,{...applied,topology:baseline.topology},inventory));
+ assert.throws(()=>advance(first,applied,{...inventory,devices:inventory.devices.slice(0,2)}));
+ const next=advance(first,applied,inventory);
+ assert.throws(()=>deviceForPair(next,1001));
+ assert.deepEqual(next.network,network);
+ const second=recordPair({...next,pending:1002},result('3132333435363738','outlet'));
+ const final=advance(second,{revision:'19',topology:candidate(second)},{...inventory,groups:[]});
+ assert.deepEqual(final.applied.map(d=>d.id),[1001,1002]);
+ assert.deepEqual(final.originalGroups,inventory.groups);
+ assert.deepEqual(outstanding(final).map(d=>d.id),[1003]);
+ assert.throws(()=>deviceForPair(final,1001));
 });
