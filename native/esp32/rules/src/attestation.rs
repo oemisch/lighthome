@@ -184,6 +184,16 @@ pub(crate) struct VerifiedDevice {
     dac_key: [u8;65],
     challenge: CryptoSensitive<16>,
 }
+/// Verify the local factory material before sealing it for offline use.
+pub(crate) fn verify_accessory<C:Crypto,T:ProductionTrust>(crypto:&C,trust:&T,
+    dac:&[u8],pai:&[u8],vid:u16,pid:u16,cd:&[u8])->Result<(),Error>{
+    let chain=verify_chain(crypto,trust,dac,pai,vid,pid)?;
+    let certification=CertificationElements::verify(crypto,cd,false)?;
+    require(certification.certification_type==CertificationType::Official)?;
+    certification.validate(&chain.info)?;
+    Ok(())
+}
+
 pub(crate) fn verify_device<C: Crypto,T: ProductionTrust>(crypto: &C, trust: &T,
     dac_der: &[u8], pai_der: &[u8], vid: u16, pid: u16, elements: &[u8],
     signature: &[u8], nonce: &[u8;32], challenge: &[u8;16]) -> Result<VerifiedDevice,Error> {

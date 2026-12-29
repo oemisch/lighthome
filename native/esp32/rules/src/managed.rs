@@ -681,6 +681,16 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
         }));
     }
     tasks.push(Box::pin(super::discovery::run(matter,crypto)));
+    // Only resume a provisioned accessory on the automatic managed route.
+    // A missing or unreadable bridge must never terminate wheel processing.
+    if policy.resume_bridge(passive,config.lamps.iter().any(|l|l.enabled && matches!(l.peer,Peer::Zigbee(_)))) {
+        tasks.push(Box::pin(async {
+            if let Err(code)=Box::pin(crate::bridge_identity::resume(r.target_node)).await {
+                unsafe {lh_radio_matter(5,code,0)};
+            }
+            core::future::pending::<()>().await;
+        }));
+    }
     if matches!(probe,1|2) {
         tasks.push(Box::pin(async {
             while !lanes[0].borrow().ready(now_ms()) {Timer::after_millis(100).await;}

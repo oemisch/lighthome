@@ -13,7 +13,10 @@ bool lh_vault_mobile_registration_allowed(void);
 bool lh_vault_public_peers(uint64_t *local,lh_peer_ledger_t *ledger);
 bool lh_vault_mobile_pair(const lh_matter_mobile_request_t *request);
 
-// Bridge snapshot only. Load returns <0 on failure, 0 if absent, else size.
+// Distinct create-only accessory identity and mutable fabric snapshot.
+// Both loads return <0 on failure, 0 if absent, else size.
+bool lh_accessory_create(const uint8_t *data,size_t len);
+int lh_accessory_load(uint8_t *out,size_t cap);
 int lh_bridge_vault_load(uint8_t *out,size_t cap);
 bool lh_bridge_vault_save(const uint8_t *data,size_t len);
 

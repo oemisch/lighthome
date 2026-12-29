@@ -442,9 +442,18 @@ is a deliberate single-lamp exception requiring its own plan and apply.
    address change discards sessions and sockets. Recovery reloads stored
    fabrics with commissioning closed. An interrupted first window without
    a fabric requires another explicit request.
-   The supervisor is not registered at boot. It still needs an independently
-   verified accessory identity, commissioning verifier and integration with
-   the managed Zigbee task. Apple Home commissioning remains untested.
+   On automatic managed startup with enabled direct Zigbee endpoints, the
+   controller attempts closed recovery only. Missing identity leaves the
+   bridge inactive. An accessory error stops only the bridge task. Lab,
+   passive, and gateway-only configurations never attempt recovery.
+
+   The separate create-only `bridge_id_v1` record contains the accessory
+   identity and SPAKE2+ verifier. Its hardware key domain differs from the
+   controller, mutable bridge fabrics and test snapshots. Factory import
+   validates key correspondence, chain, revocation and signed declaration
+   before storage. The importer still needs an authenticated provisioning
+   transport and an explicit initial window trigger. There is no bundled
+   identity. Apple Home commissioning remains untested.
    No eFuse is programmed by this test.
    The controller also subscribes to one lamp's OnOff attribute. Two
    changes made outside Matter must arrive as unsolicited reports with

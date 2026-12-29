@@ -32,7 +32,7 @@ pub(crate) struct Accessory<'a> {
 // The factory provisioning owner must verify the chain and declaration.
 // Also check local key consistency before binding or advertising on the LAN.
 impl Accessory<'_> {
-    fn check(&self, crypto: &impl Crypto) -> Result<(), i32> {
+    pub(crate) fn check(&self, crypto: &impl Crypto) -> Result<(), i32> {
         use rs_matter::{
             cert::x509::cert::DacCert,
             crypto::{CryptoSensitive, PublicKey},
@@ -65,7 +65,6 @@ impl Accessory<'_> {
 
     // Only the operator can request the initial window. On a network change
     // discard every session and reload persisted fabrics into a fresh node.
-    #[allow(dead_code)]
     pub(crate) async fn supervise(&self, revision: u64, first_window: bool) -> Result<(), i32> {
         if revision == 0 || self.attestation.dac().is_empty() {
             return Err(-80);

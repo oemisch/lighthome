@@ -19,7 +19,9 @@ static envelope_t persisted, pending;
 static uint8_t bridge[BRIDGE_MAX+32],bridge_pending[BRIDGE_MAX+32];
 static size_t bridge_size,bridge_pending_size;
 static uint8_t probe[BRIDGE_MAX+32],probe_pending[BRIDGE_MAX+32];
+static uint8_t accessory[BRIDGE_MAX+32],accessory_pending[BRIDGE_MAX+32];
 static size_t probe_size,probe_pending_size;
+static size_t accessory_size,accessory_pending_size;
 static gateway_envelope_t gateway,gateway_pending;
 static size_t gateway_size,gateway_pending_size;
 static bool cancel_gateway;
@@ -129,6 +131,7 @@ esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handl
     memcpy(admin_pending,admin,admin_size);admin_pending_size=admin_size;
     gateway_pending=gateway;gateway_pending_size=gateway_size;
     memcpy(probe_pending,probe,probe_size);probe_pending_size=probe_size;
+    memcpy(accessory_pending,accessory,accessory_size);accessory_pending_size=accessory_size;
     memcpy(bridge_pending,bridge,bridge_size);bridge_pending_size=bridge_size;
     pending=persisted;pending_present=present;pending_size=persisted_size;owned_pending=owned_persisted;owned_pending_present=owned_present;owned_pending_size=owned_size;return ESP_OK;
 }
@@ -149,6 +152,13 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
         if(out && *size<probe_size)return ESP_FAIL;
         if(out)memcpy(out,probe,probe_size);
         *size=probe_size;return ESP_OK;
+    }
+    if(!strcmp(k,ACCESSORY_KEY)){
+        assert(h==NVS_READONLY || (h==NVS_READWRITE && !out));
+        if(!accessory_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out && *size<accessory_size)return ESP_FAIL;
+        if(out)memcpy(out,accessory,accessory_size);
+        *size=accessory_size;return ESP_OK;
     }
     assert(h==NVS_READONLY);
     if(!strcmp(k,GATEWAY_KEY)){
@@ -187,6 +197,10 @@ esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
         assert(!probe_size && size<=sizeof(probe_pending));
         memcpy(probe_pending,in,size);probe_pending_size=size;return ESP_OK;
     }
+    if(!strcmp(k,ACCESSORY_KEY)){
+        assert(!accessory_size && size<=sizeof(accessory_pending));
+        memcpy(accessory_pending,in,size);accessory_pending_size=size;return ESP_OK;
+    }
     if(!strcmp(k,BRIDGE_KEY)){
         assert(size<=sizeof(bridge_pending));memcpy(bridge_pending,in,size);
         bridge_pending_size=size;return ESP_OK;
@@ -213,6 +227,7 @@ esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)ret
     memcpy(admin,admin_pending,admin_pending_size);admin_size=admin_pending_size;
     successor=successor_pending;successor_size=successor_pending_size;
     memcpy(probe,probe_pending,probe_pending_size);probe_size=probe_pending_size;
+    memcpy(accessory,accessory_pending,accessory_pending_size);accessory_size=accessory_pending_size;
     gateway=gateway_pending;gateway_size=gateway_pending_size;memcpy(bridge,bridge_pending,bridge_pending_size);bridge_size=bridge_pending_size;persisted=pending;present=pending_present;persisted_size=pending_size;owned_persisted=owned_pending;owned_present=owned_pending_present;owned_size=owned_pending_size;return ESP_OK;}
 void nvs_close(nvs_handle_t h){(void)h;}
 void mbedtls_gcm_init(mbedtls_gcm_context *c){memset(c,0,sizeof(*c));}
@@ -277,6 +292,31 @@ static void test_bridge_store(void){
     device_key_variant++;assert(lh_bridge_vault_load(out,sizeof(out))<0);device_key_variant--;
     assert(lh_bridge_vault_load(out,sizeof(out))==128);
 }
+static void test_accessory(void){
+    uint8_t data[2400],out[2400];
+    memset(data,0x6d,sizeof(data));
+    assert(lh_accessory_load(out,sizeof(out))==0);
+    fail_commit=true;
+    assert(!lh_accessory_create(data,sizeof(data)) && !accessory_size);
+    fail_commit=false;
+    assert(!atomic_flag_test_and_set(&accessory_busy));
+    assert(!lh_accessory_create(data,sizeof(data)));
+    atomic_flag_clear(&accessory_busy);
+    assert(lh_accessory_create(data,sizeof(data)));
+    assert(memcmp(accessory+32,data,sizeof(data)));
+    assert(!lh_accessory_create(data,sizeof(data)));
+    assert(lh_accessory_load(out,sizeof(out))==sizeof(data) && !memcmp(out,data,sizeof(out)));
+    assert(!crypt_record(accessory,accessory+32,out,sizeof(out),accessory_slot.magic,bridge_slot.domain,false));
+    device_key_variant++;
+    assert(lh_accessory_load(out,sizeof(out))==-1);
+    device_key_variant--;
+    accessory[64]^=1;
+    assert(lh_accessory_load(out,sizeof(out))==-1 && !lh_accessory_create(data,sizeof(data)));
+    for(size_t i=0;i<sizeof(out);i++)assert(!out[i]);
+    accessory[64]^=1;
+    assert(lh_bridge_probe_clear() && lh_accessory_load(out,sizeof(out))==sizeof(data));
+}
+
 static void test_bridge_probe(void){
     uint8_t data[BRIDGE_MAX+1],out[BRIDGE_MAX],saved[128+32];
     assert(bridge_size==sizeof(saved));
@@ -628,6 +668,7 @@ int main(void){
     memcpy(persisted.magic,imported_magic,4);
     assert(load(&check)==-1&&boot_start(2,start8)==1);persisted=owned_boot_saved;
     test_bridge_probe();
+    test_accessory();
     assert(!memcmp(&owned_persisted,&original_issuer,sizeof(original_issuer)));
     assert(!memcmp(&persisted,&owned_boot_saved,sizeof(persisted)));
     // A genuine legacy owned record needs explicit plan/apply and keeps

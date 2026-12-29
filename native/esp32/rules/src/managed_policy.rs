@@ -3,6 +3,7 @@
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
     pub read_only: bool,
+    automatic: bool,
     pub poll_ms: u64,
     pub single_matter_recovery: bool,
 }
@@ -32,6 +33,10 @@ pub(crate) fn wheel_slot_available(pending: Option<crate::Command>, endpoint: u1
 }
 
 impl Policy {
+    pub fn resume_bridge(self, passive:bool, direct_zigbee:bool)->bool {
+        self.automatic && !self.read_only && !passive && direct_zigbee
+    }
+
     pub fn permits_passive(&self, config: &crate::config::Config, local:u64, node:u64) -> bool {
         !self.read_only && self.single_matter_recovery && config.passive_valid(local,node)
     }
@@ -39,6 +44,7 @@ impl Policy {
     pub fn new(action: u8, target_profile: u8, wheels: usize, single_matter: bool) -> Self {
         let automatic = action == 9 && target_profile == 1;
         Self {
+            automatic,
             read_only: !(automatic || (action == 9 && wheels > 0)),
             // Like the Pi, count from the last complete read, independently
             // of transport deadlines and the maximum age for decisions.
@@ -81,6 +87,20 @@ pub(crate) fn route_wait_ms(wheel:bool,first_octet:u8,hint:i32)->u64 {
 mod tests {
     use super::*;
     use crate::{config::Config, matter_rgb_policy::Active, Command};
+
+    #[test]
+    fn bridge_never_joins_an_observer_lab_or_gateway_only_session() {
+        for action in [9,11,12,13,14] {
+            for profile in [0,1,2,3] {
+                for wheels in [0,2] {
+                    let p=Policy::new(action,profile,wheels,false);
+                    assert!(!p.resume_bridge(true,true));
+                    assert!(!p.resume_bridge(false,false));
+                    assert_eq!(p.resume_bridge(false,true),action==9 && profile==1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_unrouted_ula_wheels_get_a_longer_startup_budget(){

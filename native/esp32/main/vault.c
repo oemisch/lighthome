@@ -148,6 +148,7 @@ done:
 // Never reuse the boot controller or issuer envelope, even on the same board.
 #define BRIDGE_KEY "bridge_v1"
 #define BRIDGE_MAX 8192u
+#define ACCESSORY_KEY "bridge_id_v1"
 #define PROBE_KEY "bridge_probe"
 typedef struct {
     const char *key;
@@ -155,6 +156,8 @@ typedef struct {
     const char *domain;
 } bridge_slot_t;
 static const bridge_slot_t bridge_slot={BRIDGE_KEY,{'L','H','B','V'},"LightHome/Matter/bridge/v1"};
+static const bridge_slot_t accessory_slot={ACCESSORY_KEY,{'L','H','I','1'},"LightHome/Matter/accessory-identity/v1"};
+static atomic_flag accessory_busy=ATOMIC_FLAG_INIT;
 static const bridge_slot_t probe_slot={PROBE_KEY,{'L','H','B','P'},"LightHome/Matter/bridge-probe/v1"};
 // NVS has no create-only operation. Serialize probe mutations without blocking.
 static atomic_flag probe_busy=ATOMIC_FLAG_INIT;
@@ -198,6 +201,18 @@ static bool bridge_save(const bridge_slot_t *slot,const uint8_t *data,size_t len
     }
     lh_wipe(sealed,len+32);free(sealed);
     return ok;
+}
+
+// Only the checked factory importer calls this. Never replace an existing
+// identity, including when its record cannot be decrypted.
+bool lh_accessory_create(const uint8_t *data,size_t len){
+    if(atomic_flag_test_and_set(&accessory_busy))return false;
+    bool ok=bridge_save(&accessory_slot,data,len);
+    atomic_flag_clear(&accessory_busy);
+    return ok;
+}
+int lh_accessory_load(uint8_t *out,size_t cap){
+    return bridge_load(&accessory_slot,out,cap);
 }
 
 int lh_bridge_vault_load(uint8_t *out,size_t cap){
@@ -1108,7 +1123,7 @@ bool lh_vault_allows_lab_observer(void) {
     esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
     if(err==ESP_ERR_NVS_NOT_FOUND)return true;
     if(err!=ESP_OK)return false;
-    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY};
+    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY};
     bool empty=true;
     for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
         size_t n=0;
