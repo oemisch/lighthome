@@ -11,6 +11,7 @@ const commands = [
     null, ["status"], ["config"], ["plan","rev","json"], ["apply","rev","digest"],
     ["rebind","rev"], ["stop"], ["restart"], ["stage","image"], ["activate","digest"], ["confirm"], ["timings"], ["radio"], ["resume","rev"],
     ["bridge-status","rev"], ["bridge-open","rev"], ["bridge-close","rev"],
+    ["bridge-identity","rev"], ["bridge-import","rev"],
 ];
 
 class AdminError extends Error {}
@@ -85,6 +86,14 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command === "bridge-identity" || command === "bridge-import") {
+        const {identity, eligible} = reply;
+        check(revision === header.readBigUInt64BE(1).toString() &&
+            ["empty","stored","unavailable"].includes(identity) &&
+            typeof eligible === "boolean" && (!eligible || identity === "empty"));
+        if (command === "bridge-import") check(identity === "stored");
+        return {ok:true,revision,identity,eligible};
+    }
     if (command.startsWith("bridge-")) {
         const phases = ["inactive","starting","ready","queued","preparing","open","joining","active","closing","failed"];
         check(revision === header.readBigUInt64BE(1).toString() && Number.isInteger(reply.phase) &&
@@ -125,10 +134,40 @@ function response(line, {command,header}) {
     return {ok:true,revision,lamps,wheels,running,slot,pending,uptime_ms,free,rssi};
 }
 
-export async function administer(host, keyFile, args, port = 8444) {
+export async function administer(host, keyFile, args, port = 8444, input = process.stdin) {
     check(isIPv4(host), "Use the device IPv4 address");
     const message = request(args);
     const psk = readLocal(keyFile,32,true);
+    try {
+        if (message.command !== "bridge-import") return await exchange(host,port,psk,message);
+        check(!input.isTTY && (input !== process.stdin || fstatSync(0).isFIFO()),
+            "Use a binary pipe from a trusted provisioning tool");
+        const state = await exchange(host,port,psk,request(["bridge-identity", args[1]]));
+        check(state.eligible, "Bridge identity import is unavailable. Check bridge-identity and the clock lease");
+        const storage = Buffer.alloc(3072);
+        try {
+            let n = 0;
+            for await (const chunk of input) {
+                check(Buffer.isBuffer(chunk), "Expected binary input");
+                try {
+                    check(n + chunk.length <= storage.length, "Oversized factory record");
+                    n += chunk.copy(storage,n);
+                } finally { chunk.fill(0); }
+            }
+            check(n > 6 && storage.toString("latin1",0,4) === "LHAI" && storage.readUInt16LE(4) === 1,
+                "Invalid factory record");
+            message.body = storage.subarray(0,n);
+            message.header.writeUInt32BE(n,9);
+            createHash("sha256").update(message.body).digest().copy(message.header,13);
+            return await exchange(host,port,psk,message);
+        } finally {
+            storage.fill(0);
+            message.header.fill(0);
+        }
+    } finally { psk.fill(0); }
+}
+
+async function exchange(host, port, psk, message) {
     let socket, deadline;
     try {
         return await new Promise((resolve,reject) => {
@@ -137,8 +176,10 @@ export async function administer(host, keyFile, args, port = 8444) {
             socket = connect({host,port,minVersion:"TLSv1.2",maxVersion:"TLSv1.2",
                 ciphers:cipher,rejectUnauthorized:false,
                 pskCallback:() => ({identity:"lighthome-admin-v1",psk})});
-            const lost = () => reject(new AdminError("No verified reply. Check status and config before retrying"));
-            deadline = setTimeout(lost, message.command === "stage" ? 180000 : 20000);
+            const lost = () => reject(new AdminError(message.command === "bridge-import"
+                ? "No verified reply. Check bridge-identity before retrying"
+                : "No verified reply. Check status and config before retrying"));
+            deadline = setTimeout(lost, ["stage","bridge-import"].includes(message.command) ? 180000 : 20000);
             socket.once("error",lost).once("close",lost);
             socket.once("secureConnect",() => {
                 if (socket.getProtocol() !== "TLSv1.2" || socket.getCipher().name !== cipher ||
@@ -160,7 +201,6 @@ export async function administer(host, keyFile, args, port = 8444) {
     } finally {
         clearTimeout(deadline);
         socket?.destroy();
-        psk.fill(0);
     }
 }
 

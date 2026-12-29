@@ -451,9 +451,9 @@ is a deliberate single-lamp exception requiring its own plan and apply.
    identity and SPAKE2+ verifier. Its hardware key domain differs from the
    controller, mutable bridge fabrics and test snapshots. Factory import
    validates key correspondence, chain, revocation and signed declaration
-   before storage. The importer still needs an authenticated provisioning
-   transport. The authenticated [admin client](ADMIN.md#first-bridge-commissioning)
-   can request the initial window once the identity is provisioned. There
+   before storage. The [admin client](ADMIN.md#provisioning-a-bridge-identity)
+   accepts a binary factory stream over authenticated TLS during a physical
+   UTC lease. Request the first window separately after resuming control. There
    is no bundled identity. Apple Home commissioning remains untested.
    No eFuse is programmed by this test.
    The controller also subscribes to one lamp's OnOff attribute. Two

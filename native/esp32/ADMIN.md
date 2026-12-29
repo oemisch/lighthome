@@ -1,7 +1,7 @@
 # ESP maintenance over the LAN
 
 The maintenance client uses Node.js 22.13+ and a device-specific key. It opens
-one TLS 1.2 connection per command to TCP port 8444 on the ESP's IPv4 address.
+one TLS 1.2 connection per request to TCP port 8444 on the ESP's IPv4 address.
 The only permitted suite is `PSK-AES128-GCM-SHA256`. Both peers prove possession
 of the key. Anyone with that key can install firmware. Keep the port local,
 disable TLS debug and key logging, and keep the key off shared or synced drives.
@@ -32,6 +32,43 @@ ssh trusted-mac 'cd ~/Dev/lighthome && node native/esp32/admin.mjs 192.0.2.10 ~/
 Each successful command prints one JSON record. Errors exit nonzero. After any
 lost response, read `status` and `config` before deciding whether to retry.
 A disconnect during a write can occur after the board committed the change.
+
+## Provisioning a bridge identity
+
+This one-time maintenance operation requires a manufacturer-provided accessory
+identity. The controller's credentials, Apple Home sharing codes and loopback
+certificates cannot substitute for it. Never pipe a raw setup code to the
+client. Keep factory material out of files, logs, arguments and source control.
+
+1. Check `bridge-identity REV` over the authenticated client. The response
+   reports `empty`, `stored` or `unavailable`. Only `empty` permits installation.
+   If a record exists or cannot be read, preserve it for diagnosis.
+2. With the factory source available, verify the firmware is confirmed and
+   stop routing during a maintenance window. Establish the current boot's
+   physically verified UTC lease via the USB console as for Matter pairing.
+   The lease lasts 20 minutes. Verify Wi-Fi access to the DCL and check
+   `bridge-identity REV` again. Require `eligible` to be true.
+3. Use the trusted provisioning tool's binary stdout pipe as stdin for
+   `bridge-import REV`. The client checks eligibility over a separate TLS
+   connection before reading the pipe. The device checks the revision,
+   exclusive maintenance lease, empty identity and fabric storage, clock,
+   key correspondence, trust chain, revocation and signed declaration.
+   Import cannot overwrite an existing identity. The reply confirms encrypted
+   storage and readback. A lost reply can follow a successful write, so read
+   `bridge-identity REV` before deciding how to proceed.
+4. Resume the saved route separately with `resume REV`. Import never starts
+   routing, changes the topology or opens a commissioning window. Confirm
+   normal controller operation even if provisioning failed.
+
+The binary factory record is at most 3072 bytes. All integer fields and
+two-byte length prefixes are little-endian. In order, supply the four ASCII
+bytes `LHAI`, version 1 as a 16-bit integer, length-prefixed serial number,
+vendor and product (1–32 bytes each), the 32-byte DAC private key, 16-bit
+discriminator, 32-bit iteration count, 97-byte SPAKE2+ verifier, then
+length-prefixed salt (16–32 bytes), DAC and PAI (DER, up to 600 bytes each)
+and certification declaration (up to 1024 bytes). No trailing fields are
+accepted. Use only a trusted local network and maintenance host. The TLS
+PSK suite does not provide forward secrecy.
 
 ## First bridge commissioning
 

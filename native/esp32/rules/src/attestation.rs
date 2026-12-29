@@ -256,6 +256,16 @@ mod tests {
         }
     }
     #[test]
+    fn accessory_cannot_be_provisioned_with_only_a_valid_chain() {
+        let crypto = test_only_crypto();
+        let now = DacCert::new(DAC).unwrap().not_before_unix().unwrap()+60;
+        let trust = TestTrust { root: Some(PAA), now: Some(now), revocation_ok: true };
+        assert!(verify_chain(&crypto, &trust, DAC, PAI, 0xfff1, 0x8000).is_ok());
+        for malformed in [&[][..], &[0x30,0x00], DAC, PAI] {
+            assert!(verify_accessory(&crypto, &trust, DAC, PAI, 0xfff1, 0x8000, malformed).is_err());
+        }
+    }
+    #[test]
     fn exact_chain_requires_trusted_root_time_and_revocation() {
         let crypto = test_only_crypto();
         let now = DacCert::new(DAC).unwrap().not_before_unix().unwrap()+60;

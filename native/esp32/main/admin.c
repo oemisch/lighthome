@@ -5,6 +5,7 @@ void lh_admin_start(void) {}
 void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #else
 #include "config.h"
+#include "dcl.h"
 #include "radio_log.h"
 #include "vault.h"
 #include "wifi.h"
@@ -14,6 +15,7 @@ void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #include "esp_wifi.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "mbedtls/ssl.h"
@@ -110,6 +112,49 @@ static bool stage(client_t *c,uint32_t len,const uint8_t *digest,uint8_t *buf) {
     staged=part;
     return true;
 }
+// A single authenticated import is possible during a physically verified
+// clock lease. No access to any credential bytes through the status reply.
+#define ACCESSORY_LIMIT 3072u
+extern bool lh_accessory_import(const uint8_t *data,size_t len);
+typedef struct {
+    const uint8_t *bytes;
+    size_t len;
+    SemaphoreHandle_t done;
+    bool ok;
+} accessory_job_t;
+static void import_worker(void *arg){
+    accessory_job_t *job=arg;
+    job->ok=lh_accessory_import(job->bytes,job->len);
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+static bool import_ready(uint8_t *buf){
+    uint64_t utc;
+    return !pending() && lh_wifi_ready() && lh_dcl_trusted_time(&utc) &&
+        lh_accessory_load(buf,ACCESSORY_LIMIT)==0 && lh_bridge_vault_load(buf,LH_CONFIG_MAX)==0;
+}
+static bool import_accessory(client_t *c,uint8_t *buf,uint64_t rev,uint32_t len,const uint8_t *digest){
+    if(!rev || !len || len>ACCESSORY_LIMIT || !lh_matter_maintenance_begin())return false;
+    bool ok=false;
+    uint64_t saved=0;
+    uint8_t actual[32];
+    accessory_job_t job={.bytes=buf,.len=len};
+    if(lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev || !import_ready(buf))goto done;
+    if(!transfer(c,buf,len,false) || mbedtls_sha256(buf,len,actual,0) || memcmp(actual,digest,32))goto done;
+    c->until=esp_timer_get_time()+135000000;
+    job.done=xSemaphoreCreateBinary();
+    // The Rust deadline cancels DCL work. Keep the input and job alive until
+    // the worker returns, even if the maintenance client has disconnected.
+    if(job.done && xTaskCreate(import_worker,"bridge-id",48*1024,&job,4,NULL)==pdPASS){
+        xSemaphoreTake(job.done,portMAX_DELAY);
+        ok=job.ok;
+    }
+done:
+    if(job.done)vSemaphoreDelete(job.done);
+    lh_wipe(buf,LH_CONFIG_MAX);
+    lh_matter_maintenance_end();
+    return ok;
+}
 extern int32_t lh_bridge_control(uint64_t revision,uint8_t op);
 static bool dispatch(client_t *c,uint8_t *buf) {
     uint8_t hdr[45],hash[32];
@@ -122,7 +167,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -166,6 +211,19 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 17:{
+        if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        int n=lh_accessory_load(buf,ACCESSORY_LIMIT);
+        bool ready=n==0 && !lh_matter_route_busy() && import_ready(buf);
+        lh_wipe(buf,LH_CONFIG_MAX);
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"identity\":\"%s\",\"eligible\":%s}\n",
+            saved,n<0?"unavailable":n?"stored":"empty",ready?"true":"false");
+        reply(c,result);return false;
+    }
+    case 18:
+        if(!import_accessory(c,buf,rev,len,digest))break;
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"identity\":\"stored\",\"eligible\":false}\n",rev);
+        reply(c,result);return false;
     case 14: case 15: case 16:{
         if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
         if(hdr[0]==15 && (pending() || !lh_wifi_ready() || !lh_matter_route_busy()))break;

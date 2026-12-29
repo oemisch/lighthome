@@ -157,3 +157,52 @@ test("bridge requests bind to the current revision and distinguish acceptance fr
         await assert.rejects(administer(loopback,key,args,port));
     assert.equal(i,cases.length);
 });
+
+test("accessory import checks eligibility before consuming a bounded binary pipe",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="42";
+    const prefix=Buffer.from([76,72,65,73,1,0]);
+    const payload=randomBytes(128);
+    const expected=Buffer.concat([prefix,payload]);
+    let eligible=false, requests=0, uploads=0;
+    const port=await mock(t,psk,data=>{
+        requests++;
+        assert.equal(data.readBigUInt64BE(1),42n);
+        if(data[0]===17){
+            assert.equal(data.length,45);
+            return JSON.stringify({ok:true,revision,identity:"empty",eligible})+"\n";
+        }
+        assert.equal(data[0],18);
+        uploads++;
+        assert.equal(data.readUInt32BE(9),expected.length);
+        assert.ok(data.subarray(13,45).equals(createHash("sha256").update(expected).digest()));
+        assert.ok(data.subarray(45).equals(expected));
+        return JSON.stringify({ok:true,revision,identity:"stored",eligible:false,extra:"filtered"})+"\n";
+    });
+    const run=input=>administer(loopback,key,["bridge-import",revision],port,input);
+    await assert.rejects(run({isTTY:true}),/binary pipe/);
+    assert.equal(requests,0);
+    await assert.rejects(run([prefix,payload]),/unavailable/);
+    assert.ok(prefix.equals(expected.subarray(0,6)));
+    eligible=true;
+    const big=randomBytes(3073);
+    await assert.rejects(run([big]),/Oversized/);
+    assert.ok(big.every(x=>x===0));
+    await assert.rejects(run([Buffer.from("invalid")]),/Invalid factory/);
+    assert.equal(uploads,0);
+    assert.deepEqual(await run([prefix,payload]),{ok:true,revision,identity:"stored",eligible:false});
+    assert.ok(prefix.every(x=>x===0) && payload.every(x=>x===0));
+    assert.equal(uploads,1);
+});
+
+test("factory client rejects stale or inconsistent identity replies without consuming input",async t=>{
+    const {key,psk}=fixture(t);
+    const replies=[["41","empty",true],["42","stored",true],["42","unavailable",true],["42","empty",1]];
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],17);
+        const [revision,identity,eligible]=replies.shift();
+        return JSON.stringify({ok:true,revision,identity,eligible})+"\n";
+    });
+    while(replies.length)await assert.rejects(administer(loopback,key,["bridge-import","42"],port,[]),/Invalid device response/);
+    assert.throws(()=>request(["bridge-import","42","extra"]),/Usage/);
+});

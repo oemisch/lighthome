@@ -162,6 +162,12 @@ mod board {
             let point =
                 CanonPkcPublicKeyRef::try_new(&record.verifier[32..]).map_err(|_| INVALID)?;
             crypto.pub_key(point).map_err(|_| INVALID)?;
+            // SPAKE2+ w0 is encoded as a nonzero canonical P-256 scalar.
+            crypto
+                .secret_key(
+                    CanonPkcSecretKeyRef::try_new(&record.verifier[..32]).map_err(|_| INVALID)?,
+                )
+                .map_err(|_| INVALID)?;
             Ok(Self {
                 record,
                 public,
@@ -187,11 +193,28 @@ mod board {
         ))
     }
 
-    // Only an authenticated factory transport may supply this buffer. Its
-    // owner must erase it on return, including cancellation. No REPL or LAN
-    // provisioning endpoint is exposed by this module.
-    #[allow(dead_code)]
-    pub(crate) async fn provision(bytes: &[u8]) -> Result<(), i32> {
+    // Called only by the authenticated admin worker while it owns the
+    // maintenance lease. The C caller retains and wipes the input buffer.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn lh_accessory_import(data: *const u8, len: usize) -> bool {
+        use embassy_time::{Duration, with_timeout};
+        if data.is_null() || len == 0 || len > LIMIT {
+            return false;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+        let work = Box::pin(provision(bytes));
+        matches!(
+            crate::matter::block_on(with_timeout(Duration::from_secs(120), work)),
+            Ok(Ok(()))
+        )
+    }
+
+    async fn provision(bytes: &[u8]) -> Result<(), i32> {
+        // Never attach existing controller state to a different accessory.
+        let store = crate::bridge_store::ProtectedStore::open().map_err(|_| -93)?;
+        if store.has_records().map_err(|_| -93)? {
+            return Err(-93);
+        }
         let id = uid(bytes)?;
         let identity = Identity::load(bytes, &id)?;
         let crypto = default_crypto(EspRng, identity.dac_priv_key());
