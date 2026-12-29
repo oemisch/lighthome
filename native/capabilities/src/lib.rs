@@ -1,4 +1,4 @@
-//! Configured power/dimming policy, independent of discovery and live state.
+//! Target capabilities and power decisions, independent of transport and storage.
 #![no_std]
 
 /// The two actions understood by wheel target configuration.
@@ -38,9 +38,36 @@ impl Capability {
     }
 }
 
+/// Decide a group toggle from eligible members only. Adapters supply one
+/// observation per member, using None for unavailable or invalid state.
+/// Single targets use their own gesture path. Never short-circuit on an
+/// "on" observation because a later member may be unavailable.
+pub fn group_power(states: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut members = 0usize;
+    let mut any_on = false;
+    for state in states {
+        any_on |= state?;
+        members += 1;
+    }
+    (members >= 2).then_some(!any_on)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_groups_toggle() {
+        assert_eq!(group_power([]), None);
+        assert_eq!(group_power([Some(false)]), None);
+        assert_eq!(group_power([Some(true), None]), None);
+        assert_eq!(group_power([Some(true), Some(false), None]), None);
+        assert_eq!(group_power([Some(false); 64]), Some(true));
+        assert_eq!(
+            group_power([Some(false), Some(false), Some(true)]),
+            Some(false)
+        );
+    }
 
     #[test]
     fn complete_capability_and_enablement_matrix() {

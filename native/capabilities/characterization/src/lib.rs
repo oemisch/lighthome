@@ -27,6 +27,48 @@ mod tests {
     }
 
     #[test]
+    fn group_power_matches_embedded_dispatch_with_disabled_and_missing_members() {
+        use lighthome_embedded::{ColorProfile, Command, WheelEvent};
+        let config = parse(topology(
+            vec![
+                lamp("white", "white", "42", Some(true)),
+                lamp("disabled", "rgb", "43", Some(false)),
+                lamp("outlet", "outlet", "44", Some(true)),
+            ],
+            vec![],
+            vec!["white", "disabled", "outlet"],
+        ))
+        .unwrap();
+        for left in [None, Some(false), Some(true)] {
+            for right in [None, Some(false), Some(true)] {
+                let mut engine = config.engine(1000);
+                for (slot, state) in [(0, left), (2, right)] {
+                    if let Some(on) = state {
+                        engine.observe(slot, on, 120, ColorProfile::BrightnessOnly, 10);
+                    }
+                }
+                let mut actual = Vec::new();
+                engine.event(
+                    WheelEvent {
+                        source: 0,
+                        endpoint: 3,
+                        kind: 6,
+                        number: 1,
+                        count: 1,
+                        now_ms: 11,
+                    },
+                    |slot, command| actual.push((slot, command)),
+                );
+                let expected = match lighthome_capabilities::group_power([left, right]) {
+                    Some(on) => vec![(0, Command::Power(on)), (2, Command::Power(on))],
+                    None => vec![],
+                };
+                assert_eq!(actual, expected, "left={left:?} right={right:?}");
+            }
+        }
+    }
+
+    #[test]
     fn esp_parser_and_engine_match_matrix() {
         for profile in ["outlet", "level", "white", "rgb"] {
             for enabled in [None, Some(false), Some(true)] {
