@@ -2,6 +2,7 @@
 //! The provisioning owner supplies a verified accessory identity, verifier,
 //! and hostname. Never reuse controller or loopback credentials here.
 use super::*;
+use crate::bridge_control::{self as control, Phase};
 use crate::{
     bridge_start::{Start, valid_network},
     bridge_store::ProtectedStore,
@@ -65,18 +66,25 @@ impl Accessory<'_> {
 
     // Only the operator can request the initial window. On a network change
     // discard every session and reload persisted fabrics into a fresh node.
-    pub(crate) async fn supervise(&self, revision: u64, first_window: bool) -> Result<(), i32> {
+    pub(crate) async fn supervise(&self, revision: u64) -> Result<(), i32> {
         if revision == 0 || self.attestation.dac().is_empty() {
             return Err(-80);
         }
         let crypto = default_crypto(EspRng, self.attestation.dac_priv_key());
         self.check(&crypto)?;
-        let mut intent = if first_window {
-            Start::FirstWindow
-        } else {
-            Start::Resume
-        };
         loop {
+            control::set(Phase::Starting);
+            // Do not bind a LAN socket or hold the vault while awaiting an
+            // operator. Check the store again after obtaining the sockets.
+            let saved = ProtectedStore::open()
+                .and_then(|store| store.has_records())
+                .map_err(|_| -81)?;
+            let intent = if saved {
+                Start::Resume
+            } else {
+                control::wait().await;
+                Start::FirstWindow
+            };
             let (result, has_fabric) = {
                 let mut node = Box::<Matter>::new_uninit();
                 node.init_with(Matter::init(
@@ -90,10 +98,18 @@ impl Accessory<'_> {
                 let result = serve(&node, &crypto, self.hostname, revision, intent).await;
                 (result, node.has_fabrics())
             };
+            control::set(Phase::Starting);
+            if intent == Start::FirstWindow
+                && !has_fabric
+                && matches!(result, Err(-94 | -90..=-87 | -85))
+            {
+                // Expiry, cancellation or loss of the interface consumes
+                // the grant. Only an empty store may accept a new request.
+                continue;
+            }
             if !intent.retry(&result, has_fabric) {
                 return result;
             }
-            intent = Start::Resume;
             Timer::after_secs(5).await;
         }
     }
@@ -118,6 +134,14 @@ async fn serve(
     let changed = async {
         loop {
             Timer::after_millis(500).await;
+            if intent == Start::FirstWindow
+                && !control::can_open()
+                && !node.comm_window_state().is_open()
+                && !node.has_fabrics()
+                && !node.with_state(|s| s.failsafe.is_armed())
+            {
+                return Err(-94);
+            }
             if !sockets.current() {
                 return Err(-88);
             }
@@ -217,6 +241,9 @@ async fn run(
         };
         let mut mdns = Box::new(BuiltinMdns::new());
         if let Some(seconds) = window {
+            if !control::can_open() {
+                return Err(-94);
+            }
             model.open_basic_comm_window(seconds).map_err(|_| -86)?;
         }
         let dns = mdns.run(
@@ -238,10 +265,28 @@ async fn run(
         .coalesce();
         // Cancel all siblings if any socket or worker fails. The owner must
         // discard this node and refresh addresses before a new invocation.
-        select3(Box::pin(service), Box::pin(dns), Box::pin(workers))
-            .coalesce()
-            .await
-            .map_err(|_| -87)
+        let monitor = async {
+            loop {
+                let open = node.comm_window_state().is_open();
+                let armed = node.with_state(|s| s.failsafe.is_armed());
+                let fabric = node.has_fabrics();
+                if control::observe(open, armed, fabric) {
+                    model.close_comm_window().map_err(|_| -86)?;
+                    return Err(-94);
+                }
+                if !open && !armed && !fabric {
+                    return Err(-94);
+                }
+                Timer::after_millis(100).await;
+            }
+        };
+        let runtime = async {
+            select3(Box::pin(service), Box::pin(dns), Box::pin(workers))
+                .coalesce()
+                .await
+                .map_err(|_| -87)
+        };
+        select(monitor, Box::pin(runtime)).coalesce().await
     })
     .await
 }

@@ -110,6 +110,7 @@ static bool stage(client_t *c,uint32_t len,const uint8_t *digest,uint8_t *buf) {
     staged=part;
     return true;
 }
+extern int32_t lh_bridge_control(uint64_t revision,uint8_t op);
 static bool dispatch(client_t *c,uint8_t *buf) {
     uint8_t hdr[45],hash[32];
     if(!transfer(c,hdr,sizeof(hdr),false))return false;
@@ -165,6 +166,14 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 14: case 15: case 16:{
+        if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        if(hdr[0]==15 && (pending() || !lh_wifi_ready() || !lh_matter_route_busy()))break;
+        int32_t phase=lh_bridge_control(rev,hdr[0]);
+        if(phase<0)break;
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"phase\":%" PRId32 "}\n",saved,phase);
+        reply(c,result);return false;
+    }
     case 11:{
         timing_t snapshot[8];
         portENTER_CRITICAL(&metrics_lock);

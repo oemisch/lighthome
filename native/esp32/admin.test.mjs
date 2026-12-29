@@ -129,3 +129,31 @@ test("remote diagnostics and resume carry only typed data", async t=>{
     assert.deepEqual(await administer(loopback,key,["radio"],port),{radio});
     assert.deepEqual(await administer(loopback,key,["resume","5"],port),{ok:true});
 });
+
+test("bridge requests bind to the current revision and distinguish acceptance from live state",async t=>{
+    const {key,psk}=fixture(t);
+    const rev="9007199254740993";
+    const cases=[
+        ["bridge-status",14,2,"ready"],["bridge-open",15,3,"queued"],
+        ["bridge-status",14,5,"open"],["bridge-close",16,8,"closing"],
+        ["bridge-status",14,6,"joining"],["bridge-status",14,7,"active"],
+        ["bridge-status",14,10,null],["bridge-open",15,7,null],
+        ["bridge-close",16,5,null],["bridge-open",15,3,null,"1"],
+    ];
+    let i=0;
+    const port=await mock(t,psk,data=>{
+        const [,op,phase,,revision=rev]=cases[i++];
+        assert.equal(data[0],op);
+        assert.equal(data.readBigUInt64BE(1),BigInt(rev));
+        assert.deepEqual(data.subarray(9),Buffer.alloc(36));
+        return JSON.stringify({ok:true,revision,phase,unexpected:"filtered"})+"\n";
+    });
+    for (const [command,,,phase] of cases){
+        const result=administer(loopback,key,[command,rev],port);
+        if(phase===null)await assert.rejects(result,/Invalid device response/);
+        else assert.deepEqual(await result,{ok:true,revision:rev,phase});
+    }
+    for(const args of [["bridge-open"],["bridge-open","0"],["bridge-open",rev,"extra"]])
+        await assert.rejects(administer(loopback,key,args,port));
+    assert.equal(i,cases.length);
+});

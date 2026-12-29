@@ -452,8 +452,9 @@ is a deliberate single-lamp exception requiring its own plan and apply.
    controller, mutable bridge fabrics and test snapshots. Factory import
    validates key correspondence, chain, revocation and signed declaration
    before storage. The importer still needs an authenticated provisioning
-   transport and an explicit initial window trigger. There is no bundled
-   identity. Apple Home commissioning remains untested.
+   transport. The authenticated [admin client](ADMIN.md#first-bridge-commissioning)
+   can request the initial window once the identity is provisioned. There
+   is no bundled identity. Apple Home commissioning remains untested.
    No eFuse is programmed by this test.
    The controller also subscribes to one lamp's OnOff attribute. Two
    changes made outside Matter must arrive as unsolicited reports with
@@ -588,7 +589,7 @@ is a deliberate single-lamp exception requiring its own plan and apply.
    | level_probe | 1 accepted, -1 unconfirmed | command duration ms |
    | bridge_start | 0 synthetic, 1 configured Zigbee | unused |
    | bridge_sample | consecutive read count during test | ms since previous sample |
-   | bridge_result | loopback result (0 success) | elapsed ms |
+   | bridge_result | loopback result (0 success) or bridge startup error | elapsed ms (0 for startup error) |
    | case_result, lamp_read | result (0 success, -11 timeout) | elapsed ms |
    | wheel_discovery | candidate count | elapsed ms |
    | wheel_case_start | zero-based candidate index | unused |

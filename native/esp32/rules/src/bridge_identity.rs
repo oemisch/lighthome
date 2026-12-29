@@ -237,7 +237,7 @@ mod board {
         let id = uid(data)?;
         let hostname = format!("lighthome-{id}");
         let identity = Identity::load(data, &id)?;
-        Box::pin(identity.accessory(&hostname).supervise(revision, false)).await
+        Box::pin(identity.accessory(&hostname).supervise(revision)).await
     }
 }
 #[cfg(feature = "matter-firmware")]

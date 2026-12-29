@@ -10,6 +10,7 @@ const cipher = "PSK-AES128-GCM-SHA256";
 const commands = [
     null, ["status"], ["config"], ["plan","rev","json"], ["apply","rev","digest"],
     ["rebind","rev"], ["stop"], ["restart"], ["stage","image"], ["activate","digest"], ["confirm"], ["timings"], ["radio"], ["resume","rev"],
+    ["bridge-status","rev"], ["bridge-open","rev"], ["bridge-close","rev"],
 ];
 
 class AdminError extends Error {}
@@ -84,6 +85,15 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command.startsWith("bridge-")) {
+        const phases = ["inactive","starting","ready","queued","preparing","open","joining","active","closing","failed"];
+        check(revision === header.readBigUInt64BE(1).toString() && Number.isInteger(reply.phase) &&
+            reply.phase >= 0 && reply.phase < phases.length);
+        const phase = phases[reply.phase];
+        if (command === "bridge-open") check(phase === "queued");
+        if (command === "bridge-close") check(phase === "closing");
+        return {ok:true,revision,phase};
+    }
     if (command === "radio") {
         check(Array.isArray(reply.radio) && reply.radio.length<=96 &&
             reply.radio.every(row=>Array.isArray(row) && row.length===4 &&

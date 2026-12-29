@@ -685,8 +685,13 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
     // A missing or unreadable bridge must never terminate wheel processing.
     if policy.resume_bridge(passive,config.lamps.iter().any(|l|l.enabled && matches!(l.peer,Peer::Zigbee(_)))) {
         tasks.push(Box::pin(async {
-            if let Err(code)=Box::pin(crate::bridge_identity::resume(r.target_node)).await {
-                unsafe {lh_radio_matter(5,code,0)};
+            use crate::bridge_control::{Owner,Phase,set};
+            if let Some(_owner)=Owner::begin(r.target_node) {
+                match Box::pin(crate::bridge_identity::resume(r.target_node)).await {
+                    Err(code)=>{set(Phase::Failed);unsafe {lh_radio_matter(5,code,0)};}
+                    Ok(())=>set(Phase::Inactive),
+                }
+                core::future::pending::<()>().await;
             }
             core::future::pending::<()>().await;
         }));

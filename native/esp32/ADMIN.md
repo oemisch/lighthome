@@ -33,6 +33,36 @@ Each successful command prints one JSON record. Errors exit nonzero. After any
 lost response, read `status` and `config` before deciding whether to retry.
 A disconnect during a write can occur after the board committed the change.
 
+## First bridge commissioning
+
+The following commands require the current decimal configuration revision.
+They never transmit a setup code. Use the existing authenticated host client.
+A board without an accessory identity or enabled direct Zigbee endpoints
+stays inactive. A gateway-only topology cannot open a window.
+
+1. Read `status`, then `bridge-status REV`. Wait for confirmed firmware and
+   the `ready` phase. This means the identity passed local checks and the
+   bridge store is empty. The Zigbee baseline is checked on request.
+2. Run `bridge-open REV` once. The response `queued` acknowledges the request.
+   Poll `bridge-status REV` until `open` before using the commissioning app.
+   Preparation must finish within 15 seconds. The 180-second window starts
+   only after the network, store and direct device checks pass.
+3. To cancel a queued request, preparation or an unused first window, run
+   `bridge-close REV` and check status again. The response `closing` is a
+   request. A commissioning transaction already under the Matter fail-safe
+   takes precedence. Closing cannot remove a fabric or interrupt a later
+   administrator's pairing window.
+4. During `joining`, wait for the Matter transaction to settle. `active`
+   indicates a running bridge with a fabric, closed window and disarmed
+   fail-safe. Verify discovery, control and reports in the commissioning app
+   and repeat after a normal restart before accepting the installation.
+
+`starting` includes network recovery. A stopped route loses any pending
+request. An unused window that expires requires a new explicit request.
+After a lost response check status before retrying. For `failed` inspect
+the numeric bridge result in `radio`. Preserve the existing store and
+pairings for diagnosis.
+
 ## Configuration
 
 1. Read `status`. Record the current revision, slot, lamp freshness mask and

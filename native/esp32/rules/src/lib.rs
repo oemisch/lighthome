@@ -59,6 +59,8 @@ mod bridge_store;
 #[cfg(any(test,feature="matter-firmware"))]
 mod bridge_start;
 #[cfg(any(test,feature="matter-firmware"))]
+mod bridge_control;
+#[cfg(any(test,feature="matter-firmware"))]
 mod bridge_network;
 #[cfg(any(test,feature="matter-firmware"))]
 mod bridge_identity;
