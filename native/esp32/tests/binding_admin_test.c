@@ -22,7 +22,7 @@ static uint8_t wire[40] = {
     0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef, 3, 0,0, 0,6, 3,1
 };
 static uint64_t saved=41;
-static int64_t now;
+static int64_t now,probe_delay;
 static bool locked,busy,pending,offline,planned,ambiguous,changed,lost;
 static unsigned writes,probes;
 static uint8_t observed=3;
@@ -55,6 +55,7 @@ bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *p){
 bool lh_zigbee_source_probe(uint64_t revision,lh_zigbee_probe_t *p){
     assert(locked && revision==saved);
     probes++;
+    now+=probe_delay;
     if(!lh_zigbee_inventory_preflight(p))return false;
     strcpy(p->ieee,changed?"0404040404040404":"0303030303030303");
     p->endpoint=1;
@@ -62,12 +63,13 @@ bool lh_zigbee_source_probe(uint64_t revision,lh_zigbee_probe_t *p){
     return true;
 }
 bool lh_zigbee_bind_step(uint64_t rev,const lh_zigbee_probe_t *source,
-                         const uint8_t target[8],uint8_t ep,uint16_t group,uint16_t cluster){
+                         const uint8_t target[8],uint8_t ep,uint16_t group,uint16_t cluster,int64_t plan_until_us){
     const uint8_t sdk_ieee[]={0xef,0xcd,0xab,0x90,0x78,0x56,0x34,0x12};
     assert(locked && rev==saved && source->endpoint==1 && source->profile==observed);
     assert(!strcmp(source->ieee,"0303030303030303"));
     assert(!memcmp(target,sdk_ieee,8) && ep==3);
     assert(group==expected_group && cluster==expected_cluster);
+    assert(now<plan_until_us);
     writes++;
     return !lost;
 }
@@ -108,6 +110,13 @@ int main(void){
     observed=3;
     assert(request(26));
     now+=120000000;
+    assert(!request(27));
+    assert(request(26));
+    // Valid on entry, expired exactly when the sleeping sender responds.
+    now+=119000000;
+    probe_delay=1000000;
+    assert(!request(27) && writes==0);
+    probe_delay=0;
     assert(!request(27));
     assert(request(26));
     saved++;

@@ -65,7 +65,8 @@ static bool binding_request(uint8_t op,uint64_t rev,const uint8_t wire[40],
     }else{
         uint8_t target[8];
         for(unsigned i=0;i<8;i++)target[i]=wire[32-i];
-        if(!lh_zigbee_bind_step(rev,&p,target,wire[33],group,cluster))goto done;
+        if(esp_timer_get_time()>=binding_plan.until ||
+           !lh_zigbee_bind_step(rev,&p,target,wire[33],group,cluster,binding_plan.until))goto done;
     }
     n=snprintf(result,320,"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"digest\":\"%s\",\"acknowledged\":%s}\n",
         rev,digest,op==27?"true":"false");

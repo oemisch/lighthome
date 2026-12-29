@@ -738,7 +738,7 @@ static bool same_target(uint16_t address,const uint8_t target[8]){
 // destination against the saved topology. One call issues at most one write.
 // A timeout has an unknown outcome and must not trigger an automatic retry.
 bool lh_zigbee_bind_step(uint64_t revision,const lh_zigbee_probe_t *source,
-                         const uint8_t target[8],uint8_t endpoint,uint16_t group,uint16_t cluster){
+                         const uint8_t target[8],uint8_t endpoint,uint16_t group,uint16_t cluster,int64_t plan_until_us){
     if(!revision || !source || !target || !endpoint || endpoint>240 ||
        !source->endpoint || source->endpoint>240 || !(source->profile&1))return false;
     bool add=cluster==ESP_ZB_ZCL_CLUSTER_ID_GROUPS;
@@ -770,6 +770,9 @@ bool lh_zigbee_bind_step(uint64_t revision,const lh_zigbee_probe_t *source,
     if(!same_admission(revision,source))goto done;
     uintptr_t token=lh_inventory_begin(&inspect.query,esp_timer_get_time());
     if(!token)goto done;
+    // Lock acquisition and address resolution may outlive either deadline.
+    int64_t send_at=esp_timer_get_time();
+    if(send_at>=plan_until_us || send_at>=expiry)goto done;
     if(add){
         esp_zb_zcl_groups_add_group_cmd_t req={
             .zcl_basic_cmd={.dst_addr_u.addr_short=address,.dst_endpoint=endpoint,.src_endpoint=EP},
