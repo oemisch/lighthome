@@ -981,16 +981,24 @@ mod tests {
         reading.merge(&response, 1, true, true).unwrap();
     }
 
-    // Invoke the production router and inspect its actual Matter and gateway
-    // queues. No transport connection or guessed device state is involved.
+    type Queue = Vec<(String, Option<Command>)>;
+
     fn characterize_route(
         position: serde_json::Value,
         endpoint: u16,
         states: &[(&str, bool)],
-    ) -> (
-        Vec<(String, Option<Command>)>,
-        Vec<(String, Option<Command>)>,
-    ) {
+    ) -> (Queue, Queue) {
+        route_with_gateway_capacity(position, endpoint, states, 16)
+    }
+
+    // Invoke the production router and inspect its actual Matter and gateway
+    // queues. No transport connection or guessed device state is involved.
+    fn route_with_gateway_capacity(
+        position: serde_json::Value,
+        endpoint: u16,
+        states: &[(&str, bool)],
+        capacity: usize,
+    ) -> (Queue, Queue) {
         let configs: Vec<LampConfig> = serde_json::from_value(serde_json::json!([
             {"id":"matter-lamp", "enabled":true},
             {"id":"matter-outlet", "onOffOnly":true, "enabled":true},
@@ -1019,7 +1027,7 @@ mod tests {
             .enumerate()
             .map(|(i, lane)| (lane.lamps[0].id.as_str(), i))
             .collect();
-        let (gateway, jobs) = std::sync::mpsc::sync_channel(16);
+        let (gateway, jobs) = std::sync::mpsc::sync_channel(capacity);
         let (ready, _reports) = std::sync::mpsc::channel();
         let (_stop, stop) = std::sync::mpsc::channel();
         let config: crate::service::WheelConfig = serde_json::from_value(serde_json::json!({
@@ -1276,6 +1284,25 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn disabled_dim_assignment_can_take_last_gateway_slot() {
+        use serde_json::json;
+        // A one-slot channel models one remaining slot with no concurrent drain.
+        for endpoint in [1, 2] {
+            for disabled in ["disabled", "disabled-gateway"] {
+                for targets in [[disabled, "gateway-lamp"], ["gateway-lamp", disabled]] {
+                    for position in [json!(targets), json!({"dim":targets})] {
+                        assert_eq!(
+                            route_with_gateway_capacity(position, endpoint, &[], 1),
+                            (vec![], vec![(targets[0].into(), None)]),
+                            "endpoint={endpoint}, targets={targets:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

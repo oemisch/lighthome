@@ -126,6 +126,44 @@ mod tests {
     }
 
     #[test]
+    fn esp_dim_dispatch_skips_disabled_slots_in_both_directions() {
+        use lighthome_embedded::{ColorProfile, Command, WheelEvent};
+        for active in [0, 1] {
+            let config = parse(topology(
+                vec![
+                    lamp("first", "level", "42", Some(active == 0)),
+                    lamp("second", "level", "43", Some(active == 1)),
+                ],
+                vec!["first", "second"],
+                vec![],
+            ))
+            .unwrap();
+            for endpoint in [1, 2] {
+                let mut engine = config.engine(1000);
+                for slot in 0..2 {
+                    engine.observe(slot, true, 100, ColorProfile::BrightnessOnly, 10);
+                }
+                assert_eq!(engine.targets(0, endpoint), 1 << active);
+                let mut actual = Vec::new();
+                engine.event(
+                    WheelEvent {
+                        source: 0,
+                        endpoint,
+                        kind: 1,
+                        number: 1,
+                        count: 1,
+                        now_ms: 11,
+                    },
+                    |slot, command| actual.push((slot, command)),
+                );
+                assert!(
+                    matches!(actual.as_slice(), [(slot, Command::Level(_))] if *slot == active)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn esp_engine_rejects_disabled_outlet_as_dim_target_and_unknown_slot() {
         let mut engine = Engine::new(1000);
         assert!(engine.configure_lamp(
