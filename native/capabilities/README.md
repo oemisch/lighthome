@@ -131,3 +131,34 @@ minimal equivalent guards and the next integration checkpoint. The embedded
 maintainer owns the ESP adaptation. The disabled-group behavior remains a
 separate, intentionally unfixed issue pending explicit joint review. Do not
 apply this series on top of a checkout with unreviewed overlapping changes.
+
+## Checkpoint 3 — power groups
+
+The preceding tables describe historical behavior. The native router tests
+in `cf882b4` reproduced the disabled-member bug on both transports. The Linux
+adapter now captures explicitly disabled IDs before splitting the snapshot
+into transport workers. For power only, it uses the same filtered assignment
+for the group threshold, state lookup and dispatch. A missing route or state
+does not identify a disabled device.
+
+| Eligible power targets | Native routing |
+| --- | --- |
+| None | No queue entries, even with cached states |
+| One | Forward the gesture to the existing worker, including its readiness checks |
+| Two or more | Require a single press and a state for every member. Turn all on only when all are off |
+
+`group_power` accepts one optional observation per eligible member. It does
+not allocate or impose a slot limit. An unavailable observation anywhere
+blocks the decision, even after an observed on state. The adapter owns
+freshness, deduplication and scheduling. A valid decision does not guarantee
+atomic writes across transports.
+
+The host comparison runs the unchanged ESP engine for all nine pairs of
+on, off and missing observations with a disabled third assignment. Firmware
+adoption remains with the embedded maintainer after hardware acceptance.
+Dim routing is unchanged. Disabled dim assignments can still occupy native
+gateway queue entries without a corresponding worker.
+
+Run the checkpoint 1 commands and the native service command above. For the
+full Node suite, install the locked dependencies and run `cargo build --locked`
+before `node --test` so the transport tests can spawn the Rust worker.
