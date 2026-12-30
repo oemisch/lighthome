@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline/promises';
 import { approve,allowOutput,checkInventory,mappings,prepareControl,bind,verified } from './bindings.mjs';
 import { interview } from './interview.mjs';
 import { reviewTemplate } from './readiness.mjs';
+import { diagnose } from './diagnose.mjs';
 import { wireless } from './wifi.mjs';
 import { administer } from '../esp32/admin.mjs';
 import { check,MigrationError,snapshotGateway } from './inventory.mjs';
@@ -15,6 +16,7 @@ import { initialize,advance,deviceForPair,recordPair,candidate,outstanding } fro
 const root=fileURLToPath(new URL('../../.local/',import.meta.url));
 const usb=fileURLToPath(new URL('./esp-usb.py',import.meta.url));
 const usage=`Usage (from repository root):
+  node native/migration/assistant.mjs diagnose ESP_IP ADMIN_KEYFILE
   node native/migration/assistant.mjs begin SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
   node native/migration/assistant.mjs review SESSION
   node native/migration/assistant.mjs approve SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
@@ -85,6 +87,12 @@ function show(session) {
     console.log('Gateway groups are archived for review; existing LightHome routing stays intact. Hub retirement is not authorized by this report.');
 }
 async function main([command,name,...args]) {
+    if(command==='diagnose') {
+        check(name && args.length===1,usage);
+        const result=await diagnose(request=>administer(name,args[0],request));
+        console.log(JSON.stringify(result,null,2));
+        return;
+    }
     check(['begin','review','approve','control','bind','verify','advance','status','pair','recover','candidate','plan'].includes(command) && /^[a-z0-9][a-z0-9-]{0,39}$/.test(name ?? ''),usage);
     privateDir(root,true);
     const base=join(root,'tradfri-migration');privateDir(base,true);

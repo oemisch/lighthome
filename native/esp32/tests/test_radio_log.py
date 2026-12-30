@@ -57,6 +57,11 @@ class RadioLogTest(unittest.TestCase):
                          [row.decode() for row in rows])
         self.assertEqual(list(log.Filter().records(b"radio-log", rows)), [])
 
+    def test_zigbee_cycle_summary_excludes_extra_fields(self):
+        row = b"radio_event seq=1 ms=100 event=zb_cycles a=2 b=33685761"
+        self.assertEqual(list(log.Filter().records(b"radio-log", [row + b" peer=other", row])),
+                         [row.decode()])
+
     def test_wheel_connection_stages(self):
         rows = [f"radio_event seq={i} ms=50 event=wheel_{stage} a=-16 b=100".encode()
                 for i, stage in enumerate(("discovery", "case_start", "case_result", "subscribe"), 1)]

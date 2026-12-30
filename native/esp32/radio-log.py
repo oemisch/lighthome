@@ -41,7 +41,7 @@ EVENT = re.compile(
     rb"radio_event seq=([0-9]{1,10}) ms=([0-9]{1,19}) event="
     rb"(?:sta_start|sta_stop|associated|disconnected|beacon_timeout|channel|scan|connect|cancel|"
     rb"driver_stop|driver_start|link_local|global_ip|routes|router_refresh|lab_drop|zigbee_ready|"
-    rb"case_start|case_result|lamp_read|transport|authmode|heap|scan_hint|zb_resume|zb_failure|bridge_start|bridge_sample|bridge_result|discovery|ip6_request|ip6_recover|peer_route|auto_color|auto_sample|auto_value|level_probe|wheel_discovery|wheel_case_start|wheel_case_result|wheel_subscribe|case_close|wheel_command|wheel_readback|hub_command|hub_readback|case_status) a=-?[0-9]{1,10} b=-?[0-9]{1,10}"
+    rb"case_start|case_result|lamp_read|transport|authmode|heap|scan_hint|zb_resume|zb_failure|bridge_start|bridge_sample|bridge_result|discovery|ip6_request|ip6_recover|peer_route|auto_color|auto_sample|auto_value|level_probe|wheel_discovery|wheel_case_start|wheel_case_result|wheel_subscribe|case_close|wheel_command|wheel_readback|hub_command|hub_readback|case_status|zb_cycles) a=-?[0-9]{1,10} b=-?[0-9]{1,10}"
 )
 COMMANDS = (b"radio-sample", b"wifi-status", b"zigbee-status", b"matter-status", b"radio-log")
 MAX_REPLY = 65536

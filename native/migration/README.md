@@ -260,3 +260,20 @@ The USB adapter's synthetic contract tests can be run with
 The Wi-Fi tests simulate lost replies, mismatched identities and stale
 sessions. The admin suite separately exercises the authenticated transport.
 Neither replaces spare-device testing.
+
+### Investigate a failed motion test without opening admission
+
+With the controller running, use the following read-only check.
+
+```sh
+node native/migration/assistant.mjs diagnose 192.0.2.10 ~/.private/board.key
+```
+
+It samples 35 seconds of ESP radio history. Slots are zero-based positions in
+the current lamp configuration. Each summary counts complete and failed
+observation cycles and reports the last failure and phase. A white lamp
+must provide power, level and color to complete a cycle. The first interval
+is discarded because it may predate the check. Missing telemetry, including
+on older firmware, yields `insufficient`. The current freshness flag is
+separate. Neither successful reads nor a binding acknowledgement prove
+that a motion event reached a lamp. Keep physical acceptance separate.
