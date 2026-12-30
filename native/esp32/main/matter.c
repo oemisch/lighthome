@@ -175,12 +175,15 @@ void lh_matter_route_ready(void) { puts("Matter route ready"); }
 static atomic_uint ready_lamps, ready_wheels, managed_stack_remaining;
 // Only the saved automatic controller can service live admin power tests.
 static uint64_t automatic_revision;
-bool lh_admin_live_slot(uint64_t revision,unsigned slot){
-    if(!revision || slot>=32 || !atomic_load(&routing) || atomic_load(&stop_requested))return false;
+bool lh_admin_live_revision(uint64_t revision){
+    if(!revision || !atomic_load(&routing) || atomic_load(&stop_requested))return false;
     portENTER_CRITICAL(&probe_lock);
     bool match=automatic_revision==revision;
     portEXIT_CRITICAL(&probe_lock);
-    return match && (atomic_load(&ready_lamps)&(1u<<slot));
+    return match;
+}
+bool lh_admin_live_slot(uint64_t revision,unsigned slot){
+    return slot<32 && lh_admin_live_revision(revision) && (atomic_load(&ready_lamps)&(1u<<slot));
 }
 static atomic_uint passive_events;
 static atomic_uint passive_steps[9];

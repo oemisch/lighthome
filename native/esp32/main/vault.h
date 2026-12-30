@@ -33,3 +33,7 @@ bool lh_vault_allows_lab_observer(void);
 typedef struct { char ip[16], identity[129], psk[65]; } lh_gateway_credentials_t;
 bool lh_gateway_load(lh_gateway_credentials_t *out);
 bool lh_remote_resume(uint64_t revision);
+
+// Private to homekit_store.c. A single device-bound authenticated snapshot.
+int lh_homekit_vault_load(uint8_t *out,size_t cap);
+bool lh_homekit_vault_save(const uint8_t *data,size_t len);

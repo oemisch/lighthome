@@ -150,12 +150,14 @@ done:
 #define BRIDGE_MAX 8192u
 #define ACCESSORY_KEY "bridge_id_v1"
 #define PROBE_KEY "bridge_probe"
+#define HOMEKIT_KEY "hap_v1"
 typedef struct {
     const char *key;
     uint8_t magic[4];
     const char *domain;
 } bridge_slot_t;
 static const bridge_slot_t bridge_slot={BRIDGE_KEY,{'L','H','B','V'},"LightHome/Matter/bridge/v1"};
+static const bridge_slot_t homekit_slot={HOMEKIT_KEY,{'L','H','K','1'},"LightHome/HomeKit/snapshot/v1"};
 static const bridge_slot_t accessory_slot={ACCESSORY_KEY,{'L','H','I','1'},"LightHome/Matter/accessory-identity/v1"};
 static atomic_flag accessory_busy=ATOMIC_FLAG_INIT;
 static const bridge_slot_t probe_slot={PROBE_KEY,{'L','H','B','P'},"LightHome/Matter/bridge-probe/v1"};
@@ -195,7 +197,7 @@ static bool bridge_save(const bridge_slot_t *slot,const uint8_t *data,size_t len
     if(crypt_record(sealed,sealed+32,(void*)data,len,slot->magic,slot->domain,true) &&
        nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK){
         size_t size=0;
-        if(slot==&bridge_slot || nvs_get_blob(h,slot->key,NULL,&size)==ESP_ERR_NVS_NOT_FOUND)
+        if(slot==&bridge_slot || slot==&homekit_slot || nvs_get_blob(h,slot->key,NULL,&size)==ESP_ERR_NVS_NOT_FOUND)
             ok=nvs_set_blob(h,slot->key,sealed,len+32)==ESP_OK && nvs_commit(h)==ESP_OK;
         nvs_close(h);
     }
@@ -220,6 +222,14 @@ int lh_bridge_vault_load(uint8_t *out,size_t cap){
 }
 bool lh_bridge_vault_save(const uint8_t *data,size_t len){
     return bridge_save(&bridge_slot,data,len);
+}
+// Only homekit_store.c owns this record. The authenticated snapshot keeps
+// the accessory identity and its controllers together across power loss.
+int lh_homekit_vault_load(uint8_t *out,size_t cap){
+    return bridge_load(&homekit_slot,out,cap);
+}
+bool lh_homekit_vault_save(const uint8_t *data,size_t len){
+    return bridge_save(&homekit_slot,data,len);
 }
 int lh_bridge_probe_load(uint8_t *out,size_t cap){
     return bridge_load(&probe_slot,out,cap);
@@ -1123,7 +1133,7 @@ bool lh_vault_allows_lab_observer(void) {
     esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
     if(err==ESP_ERR_NVS_NOT_FOUND)return true;
     if(err!=ESP_OK)return false;
-    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY};
+    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY};
     bool empty=true;
     for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
         size_t n=0;

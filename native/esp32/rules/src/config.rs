@@ -24,7 +24,7 @@ pub struct MatterPeer { pub node:u64, pub ip:Ipv6Addr, pub port:u16 }
 pub enum Peer { Zigbee([u8;8]), Matter(MatterPeer), Tradfri(u32) }
 
 #[derive(Clone, Debug)]
-pub struct Lamp { pub id:String, pub peer:Peer, pub endpoint:u16, pub profile:Profile, pub enabled:bool, pub bridge_endpoint:Option<u16> }
+pub struct Lamp { pub id:String, pub peer:Peer, pub endpoint:u16, pub profile:Profile, pub enabled:bool, pub apple_home:bool, pub bridge_endpoint:Option<u16> }
 #[derive(Clone)]
 pub struct Wheel { pub id:String, pub peer:MatterPeer, pub positions:[Position;3] }
 pub struct Config { pub lamps:Vec<Lamp>, pub wheels:Vec<Wheel>, pub curve:ColorCurve }
@@ -37,6 +37,7 @@ struct RawConfig { lamps:Vec<RawLamp>, wheels:Vec<RawWheel>, #[serde(default)] c
 struct RawLamp {
     id:String, peer:RawPeer, endpoint:u16, profile:Profile,
     #[serde(default="yes")] enabled:bool,
+    #[serde(default)] apple_home:bool,
     #[serde(default)] bridge_endpoint:Option<u16>,
 }
 fn yes()->bool {true}
@@ -257,7 +258,11 @@ impl Config {
             };
             if raw.endpoint==0 || raw.endpoint==65535 || (matches!(peer,Peer::Zigbee(_)) && raw.endpoint>240) ||
                 lamps.iter().any(|l|l.peer==peer && l.endpoint==raw.endpoint) {return Err("invalid or duplicate lamp endpoint");}
-            lamps.push(Lamp{id:raw.id,peer,endpoint:raw.endpoint,profile:raw.profile,enabled:raw.enabled,bridge_endpoint:raw.bridge_endpoint});
+            if raw.apple_home && !matches!(peer,Peer::Zigbee(_)) {
+                return Err("appleHome requires a direct Zigbee lamp");
+            }
+            lamps.push(Lamp{id:raw.id,peer,endpoint:raw.endpoint,profile:raw.profile,
+                enabled:raw.enabled,apple_home:raw.apple_home,bridge_endpoint:raw.bridge_endpoint});
         }
         bridge_projection::validate_explicit_mappings(&lamps)?;
         let mut wheels:Vec<Wheel>=Vec::new();
@@ -406,6 +411,38 @@ pub unsafe extern "C" fn lh_config_owned_peers_valid(data:*const u8,len:usize,lo
 mod tests{
     use super::*;
     const SAMPLE:&[u8]=include_bytes!("../../examples/topology.example.json");
+    #[test]
+    fn apple_home_requires_a_boolean_and_direct_zigbee_opt_in() {
+        let mut doc=json!({"lamps":[{"id":"lamp","peer":{"type":"zigbee","ieee":"1122334455667788"},
+            "endpoint":1,"profile":"white"}],"wheels":[]});
+        let parse=|value:&serde_json::Value| Config::parse(&serde_json::to_vec(value).unwrap());
+        assert!(!parse(&doc).unwrap().lamps[0].apple_home);
+        for bad in [json!(null),json!("true"),json!(1)] {
+            doc["lamps"][0]["appleHome"]=bad;
+            assert!(parse(&doc).is_err());
+        }
+        doc["lamps"][0]["appleHome"]=json!(true);
+        assert!(parse(&doc).unwrap().lamps[0].apple_home);
+        for peer in [json!({"type":"tradfri","id":43}),json!({"type":"matter","node":"52"})] {
+            doc["lamps"][0]["peer"]=peer;
+            doc["lamps"][0]["appleHome"]=json!(true);
+            assert_eq!(parse(&doc).err(),Some("appleHome requires a direct Zigbee lamp"));
+            doc["lamps"][0]["appleHome"]=json!(false);
+            assert!(!parse(&doc).unwrap().lamps[0].apple_home);
+        }
+    }
+
+    #[test]
+    fn registrations_preserve_apple_home_and_never_grant_it_implicitly() {
+        let raw=br#"{"lamps":[{"id":"lamp","peer":{"type":"zigbee","ieee":"1122334455667788"},"endpoint":1,"profile":"white","appleHome":true}],"wheels":[]}"#;
+        let next=append_zigbee_lamp(raw,"1122334455667790",1,3,"plug").unwrap();
+        let final_doc=append_matter_lamp(&next,52,1,1,"other").unwrap();
+        let config=Config::parse(&final_doc).unwrap();
+        assert_eq!(config.lamps.iter().map(|l|l.apple_home).collect::<Vec<_>>(),[true,false,false]);
+        let encoded:serde_json::Value=serde_json::from_slice(&final_doc).unwrap();
+        assert_eq!(encoded["lamps"][0]["appleHome"],json!(true));
+    }
+
     #[test]
     fn gateway_ids_are_distinct_from_matter_and_direct_zigbee() {
         let doc=json!({

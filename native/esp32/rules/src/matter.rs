@@ -646,9 +646,11 @@ impl Drop for ZigbeeRoute {
     }
 }
 
-async fn connect_peer<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,node:u64,addr:SocketAddr)->Result<u32,i32> {
+async fn connect_peer<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,node:u64,addr:SocketAddr,
+    busy_wait:&mut Option<u16>)->Result<u32,i32> {
+    *busy_wait=None;
     let ex=Exchange::initiate_plaintext(matter.transport(),crypto,Address::Udp(addr)).await.map_err(|_|-3)?;
-    CaseInitiator::perform(matter,ex,crypto,index,node,None).await.map_err(|e| match e.code() {
+    CaseInitiator::perform_with_busy_wait(matter,ex,crypto,index,node,None,busy_wait).await.map_err(|e| match e.code() {
         ErrorCode::TxTimeout | ErrorCode::RxTimeout => -11,
         ErrorCode::StdIoError | ErrorCode::NoNetworkInterface => -12,
         ErrorCode::NoSharedTrustRoots => -13,
@@ -718,7 +720,7 @@ async fn route_session<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,wh
     let target=if r.target_position!=0 {
         let ip=Ipv6Addr::from(r.target_address);
         let addr=SocketAddr::V6(SocketAddrV6::new(ip,r.target_port,0,if ip.is_unicast_link_local(){r.scope}else{0}));
-        let session=match select(connect_peer(matter,crypto,index,r.target_node,addr),Timer::after_secs(15)).await {
+        let session=match select(connect_peer(matter,crypto,index,r.target_node,addr,&mut None),Timer::after_secs(15)).await {
             Either::First(Ok(s))=>s,_=>return Err(-20),
         };
         let mut engine=Box::new(crate::Engine::new(MAX_LAMP_AGE));

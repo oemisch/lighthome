@@ -174,12 +174,15 @@ rollback, radio diagnostics and wheel timing counters. The USB-only factory
 profile leaves the LAN maintenance service disabled.
 
 For a wheel with an IPv6 ULA and no matching advertised route, the
-controller waits up to nine seconds for the border router. It continues
+controller waits up to 25 seconds for the border router, covering the extra
+router solicitation sent after 14 seconds. It continues
 as soon as the route arrives. An on-link ULA remains eligible after this
 bounded wait. This check is independent for each peer.
 
-A wheel that reports Secure Channel Busy waits out the full 16-bit delay
-range before retrying. Other lanes remain active. Short station outages
+On Secure Channel Busy the affected lane waits for the reported minimum
+(at least one second), with staggered retries and normal per-peer backoff.
+An absent or malformed delay uses the full 16-bit interval. Other lanes
+remain active. Short station outages
 allow the current subscription to survive for up to five seconds if the
 underlying session and subscription are still valid. No commands are replayed.
 

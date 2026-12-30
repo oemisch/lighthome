@@ -16,7 +16,7 @@ const commands = [
     ["zigbee-probe","rev"], ["zigbee-inventory","rev"],
     ["zigbee-source","rev"], ["binding-plan","rev","binding"],
     ["binding-apply","rev","binding"], ["binding-support","rev"], ["zigbee-power","rev","power"],
-    ["zigbee-motion","rev","motion"],
+    ["zigbee-motion","rev","motion"], ["homekit-status","rev"], ["homekit-setup","rev"], ["homekit-open","rev"],
 ];
 
 class AdminError extends Error {}
@@ -36,13 +36,14 @@ function readLocal(path, limit, key = false) {
     } finally { closeSync(fd); }
 }
 
-function compact(bytes) {
+function topologyBody(bytes, preserveSpacing=false) {
     const raw = new TextDecoder("utf-8", {fatal:true}).decode(bytes);
     const parsed = JSON.parse(raw);
     check(Array.isArray(parsed?.lamps) && Array.isArray(parsed?.wheels), "Expected a topology");
     // Preserve all number spellings, escapes and duplicate keys for the
     // authoritative strict firmware parser. Remove whitespace outside strings.
-    const body = Buffer.from(raw.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, token => token[0] === '"' ? token : ""));
+    const body = preserveSpacing ? bytes :
+        Buffer.from(raw.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, token => token[0] === '"' ? token : ""));
     check(body.length <= 8192, "Topology exceeds device limit");
     return body;
 }
@@ -104,7 +105,7 @@ export function request([command, ...args]) {
                 break;
             }
             case "binding": body = bindingFrame(value); break;
-            case "json": body = compact(readLocal(value,256*1024)); break;
+            case "json": body = Buffer.isBuffer(value) ? topologyBody(value,true) : topologyBody(readLocal(value,256*1024)); break;
             case "image":
                 body = readLocal(value,0x480000);
                 check(body[0] === 0xe9 && body.length >= 1024, "Expected ESP application image");
@@ -118,8 +119,9 @@ export function request([command, ...args]) {
     return {command,header,body};
 }
 
-function response(line, {command,header,body}) {
-    const reply = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(line));
+function response(line, {command,header,body,keepSource}) {
+    const source = new TextDecoder("utf-8",{fatal:true}).decode(line);
+    const reply = JSON.parse(source);
     check(reply?.ok !== false, "Request rejected by device");
     const digest = header.toString("hex",13);
     const {revision, lamps, wheels} = reply;
@@ -131,6 +133,21 @@ function response(line, {command,header,body}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command==="homekit-status" || command==="homekit-setup" || command==="homekit-open") {
+        const {phase,devices,paired}=reply;
+        check(revision===header.readBigUInt64BE(1).toString() &&
+            ["checking","empty","setup","waiting","starting","online","expired","failed"].includes(phase) &&
+            Number.isInteger(devices) && devices>=0 && devices<=16 && typeof paired==="boolean");
+        const result={ok:true,revision,phase,devices,paired};
+        if (reply.psram!==undefined) {
+            for (const key of ["psram","psramFree","internalFree","internalLargest"]) {
+                check(Number.isSafeInteger(reply[key]) && reply[key]>=0);
+                result[key]=reply[key];
+            }
+            check(result.psramFree<=result.psram);
+        }
+        return result;
+    }
     if (command==="zigbee-motion") {
         const {count,group,direct,ctrl,ontime,ambiguous}=reply;
         const uint=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
@@ -233,7 +250,7 @@ function response(line, {command,header,body}) {
     check(typeof revision === "string" && /^\d{1,20}$/.test(revision));
     if (command === "config") {
         check(Array.isArray(reply.topology?.lamps) && Array.isArray(reply.topology?.wheels));
-        return {ok:true,revision,topology:reply.topology};
+        return {ok:true,revision,topology:reply.topology,...(keepSource ? {source} : {})};
     }
     const {running,slot,pending,uptime_ms,free,rssi} = reply;
     check(typeof running === "boolean" && typeof pending === "boolean" &&
@@ -242,8 +259,90 @@ function response(line, {command,header,body}) {
     return {ok:true,revision,lamps,wheels,running,slot,pending,uptime_ms,free,rssi};
 }
 
+// Split only the outer members of an already validated JSON object/array.
+// Retaining raw fragments avoids rounding wide integers, normalizing decimals
+// or re-encoding strings elsewhere in the saved topology.
+function members(source) {
+    const parts=[];
+    let start, depth=0;
+    for (const {0:token,index} of source.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\],]/gu)) {
+        if (token==="{" || token==="[") {
+            if (depth++===0) start=index+1;
+        } else if (token==="}" || token==="]") {
+            if (--depth===0) parts.push(source.slice(start,index));
+        } else if (token==="," && depth===1) {
+            parts.push(source.slice(start,index));
+            start=index+1;
+        }
+    }
+    return parts;
+}
+
+function field(parts,name,required=true) {
+    let found;
+    for (const [index,part] of parts.entries()) {
+        const match=/^\s*("(?:[^"\\]|\\.)*")\s*:/u.exec(part);
+        check(match);
+        if (JSON.parse(match[1])!==name) continue;
+        check(!found,"Duplicate configuration field");
+        found={index,prefix:match[0],value:part.slice(match[0].length)};
+    }
+    check(found || !required);
+    return found;
+}
+
+function homekitCandidate(source,slot,on) {
+    const rebuild=(raw,parts)=>raw.replace(/^(\s*[\[{])[\s\S]*([\]}]\s*)$/u,
+        (_,open,close)=>open+parts.join(",")+close);
+    const raw=field(members(source),"topology").value;
+    const topology=members(raw);
+    const lamps=field(topology,"lamps");
+    const entries=members(lamps.value);
+    const lamp=members(entries[slot]);
+    const setting=field(lamp,"appleHome",false);
+    if (setting && !on) lamp.splice(setting.index,1);
+    else if (setting) lamp[setting.index]=setting.prefix+setting.value.replace("false","true");
+    else if (on) lamp.push('"appleHome":true');
+    entries[slot]=rebuild(entries[slot],lamp);
+    topology[lamps.index]=lamps.prefix+rebuild(lamps.value,entries);
+    return Buffer.from(rebuild(raw,topology));
+}
+
+async function homekitSelection(host,port,psk,args) {
+    const [command,rev,id,operation]=args;
+    const list=command==="homekit-list";
+    check(list ? args.length===1 : args.length===4 && typeof id==="string" && ["on","off"].includes(operation),
+        "Expected homekit-list or homekit-plan REV DEVICE on|off");
+    const {revision,topology,source}=await exchange(host,port,psk,{...request(["config"]),keepSource:!list});
+    const seen=new Set();
+    const devices=topology.lamps.map(lamp=>{
+        const {id,enabled=true,appleHome=false,peer}=lamp;
+        const transport=peer?.type;
+        check(typeof id==="string" && /^[a-z][a-z0-9-]{0,39}$/.test(id) && !seen.has(id) &&
+            typeof enabled==="boolean" && typeof appleHome==="boolean" &&
+            ["zigbee","matter","tradfri"].includes(transport));
+        seen.add(id);
+        return {id,transport,enabled,eligible:enabled && transport==="zigbee",appleHome};
+    });
+    if (list) return {revision,devices};
+    check(revision===rev,"Configuration revision changed. Run homekit-list again");
+    const slot=devices.findIndex(device=>device.id===id);
+    check(slot>=0,"Unknown device. Run homekit-list");
+    const {eligible,appleHome:from}=devices[slot], to=operation==="on";
+    check(!to || eligible,"Expected enabled direct Zigbee output");
+    const plan=await exchange(host,port,psk,request(["plan",rev,homekitCandidate(source,slot,to)]));
+    check(!plan["diff.colorProfile"] && plan.lamps===devices.length && plan.wheels===topology.wheels.length &&
+        (from===to || plan.changed),"Unexpected HomeKit plan summary");
+    return {...plan,"diff.appleHome":{id,from,to}};
+}
+
 export async function administer(host, keyFile, args, port = 8444, input = process.stdin) {
     check(isIPv4(host), "Use the device IPv4 address");
+    if (args[0]==="homekit-list" || args[0]==="homekit-plan") {
+        const psk=readLocal(keyFile,32,true);
+        try { return await homekitSelection(host,port,psk,args); }
+        finally { psk.fill(0); }
+    }
     if (args[0]==="zigbee-power" && args.length===4) {
         const [,rev,id,operation]=args;
         const {revision,topology}=await administer(host,keyFile,["config"],port);
@@ -256,6 +355,17 @@ export async function administer(host, keyFile, args, port = 8444, input = proce
     const message = request(args);
     const psk = readLocal(keyFile,32,true);
     try {
+        if (message.command==="homekit-setup") {
+            const state=await exchange(host,port,psk,request(["homekit-status",args[1]]));
+            check(state.phase==="empty","HomeKit setup unavailable. Check homekit-status");
+            const {provision}=await import("./homekit/provision.mjs");
+            message.body=await provision();
+            try {
+                message.header.writeUInt32BE(message.body.length,9);
+                createHash("sha256").update(message.body).digest().copy(message.header,13);
+                return await exchange(host,port,psk,message);
+            } finally { message.body.fill(0); }
+        }
         if (message.command !== "bridge-import") return await exchange(host,port,psk,message);
         check(!input.isTTY && (input !== process.stdin || fstatSync(0).isFIFO()),
             "Use a binary pipe from a trusted provisioning tool");

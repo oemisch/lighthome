@@ -1,4 +1,9 @@
 #include "admin.h"
+#include "homekit.h"
+#ifdef LIGHTHOME_HAP
+#include "esp_heap_caps.h"
+#include "esp_psram.h"
+#endif
 #include "sdkconfig.h"
 #ifndef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
 void lh_admin_start(void) {}
@@ -170,7 +175,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30 && hdr[0]!=32)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -297,6 +302,29 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"phase\":%" PRId32 "}\n",saved,phase);
         reply(c,result);return false;
     }
+#ifdef LIGHTHOME_HAP
+    case 31:
+    case 32:
+    case 33:{
+        if(!rev || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        if(hdr[0]==33 && !lh_homekit_reopen(rev))break;
+        if(hdr[0]==32){
+            if(len!=404 || !transfer(c,buf,len,false) || mbedtls_sha256(buf,len,hash,0) ||
+               memcmp(hash,digest,32) || !lh_homekit_provision(buf))break;
+            lh_wipe(buf,len);
+        }
+        unsigned devices;
+        bool paired;
+        const char *phase=lh_homekit_status(&devices,&paired);
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"phase\":\"%s\",\"devices\":%u,\"paired\":%s,"
+            "\"psram\":%u,\"psramFree\":%u,\"internalFree\":%u,\"internalLargest\":%u}\n",
+            saved,phase,devices,paired?"true":"false",(unsigned)esp_psram_get_size(),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+        reply(c,result);return false;
+    }
+#endif
     case 11:{
         timing_t snapshot[8];
         portENTER_CRITICAL(&metrics_lock);

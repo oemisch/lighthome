@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>LightHome · HomeKit bridge</title>
+<style>body{font:17px/1.6 system-ui;max-width:48rem;margin:4rem auto;color:#163040}pre{padding:1rem;background:#edf6f5}b{color:#006651}</style>
+<h1>HomeKit on ESP32-C5</h1>
+<pre>Apple Home ↔ HAP HTTP (priority 2) ↔ Rust ↔ selected direct Zigbee devices
+                                         ↑
+                   Matter wheels (priority 5)
+Mac or USB hidden input → verifier → isolated encrypted HomeKit record</pre>
+<ol><li><b>Done</b> · Pin Espressif HAP and separate the OTA profile.</li>
+<li><b>Done</b> · Expose only enabled, opted-in direct Zigbee endpoints in Rust. Reuse managed observations and defer writes during wheel turns.</li>
+<li><b>Done</b> · Store only the verifier and HAP state. Preserve the boot record, networks and fabrics.</li>
+<li><b>Done</b> · Build and test on host. Check the partition plan and linked storage backend.</li>
+<li><b>Visibility</b> · Review the single-device plan, apply at the expected revision, verify readback, rebind and restart. Check the Apple Home rooms.</li>
+<li><b>Hardware</b> · Initial OTA recovery checked. Compare wheel latency before and during HomeKit use. Verify commissioning, external changes, restart and rollback.</li></ol>
+<p>PSRAM holds HAP accessory data, the mDNS task and the status monitor. Tasks that write flash keep their stacks in internal memory.</p><p>Keep configuration and physical tests separate. Do not update a board during other radio trials.</p></html>

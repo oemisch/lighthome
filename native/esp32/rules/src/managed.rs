@@ -127,7 +127,7 @@ async fn connection<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,peer:
     crate::discovery_policy::prefer_routed(&mut candidates,|ip|unsafe{lh_thread_route_hint(ip.as_ptr())>0});
     // A wheel may be discovered before its border route arrives.
     if let Some(SocketAddr::V6(first))=candidates.first() {
-        let ip=first.ip().octets();
+        let mut ip=first.ip().octets();
         let began=now_ms();
         let mut hint=unsafe { lh_thread_route_hint(ip.as_ptr()) };
         let wait=crate::managed_policy::route_wait_ms(wheel,ip[0],hint);
@@ -135,6 +135,9 @@ async fn connection<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,peer:
         while crate::managed_policy::route_wait_ms(wheel,ip[0],hint)>0 && now_ms().saturating_sub(began)<wait {
             if !unsafe { lh_wifi_ready() } {return None;}
             Timer::after_millis(50).await;
+            // The first usable prefix may belong to a secondary address.
+            crate::discovery_policy::prefer_routed(&mut candidates,|ip|unsafe{lh_thread_route_hint(ip.as_ptr())>0});
+            if let Some(SocketAddr::V6(best))=candidates.first(){ip=best.ip().octets();}
             hint=unsafe { lh_thread_route_hint(ip.as_ptr()) };
         }
         unsafe { lh_radio_matter(7,hint,now_ms().saturating_sub(began) as i32) };
@@ -146,7 +149,8 @@ async fn connection<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,peer:
         // Sleepy wheels may take more than eight seconds for CASE when
         // Thread routes first arrive. Keep lamp deadlines independent.
         let deadline=if wheel {15}else{8};
-        let outcome=select(connect_peer(matter,crypto,index,peer.node,address),Timer::after_secs(deadline)).await;
+        let mut minimum=None;
+        let outcome=select(connect_peer(matter,crypto,index,peer.node,address,&mut minimum),Timer::after_secs(deadline)).await;
         let result=match &outcome {Either::First(Ok(_))=>0,Either::First(Err(e))=>*e,Either::Second(_)=>-11};
         unsafe { lh_radio_matter(if wheel {14}else{1},result,now_ms().saturating_sub(start) as i32) };
         if result == -11 {
@@ -161,7 +165,9 @@ async fn connection<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,peer:
             // Do not immediately try the same busy device via another address.
             // Yield only this peer. Other routes, including its lamps, continue.
             forget(matter,index,peer.node);
-            Timer::after_millis(crate::managed_policy::busy_delay_ms(peer.node)).await;
+            let wait=crate::managed_policy::busy_delay_ms(peer.node,minimum);
+            unsafe{lh_radio_matter(22,minimum.map_or(-1,i32::from),wait as i32)};
+            Timer::after_millis(wait).await;
             return None;
         }
         match outcome {
@@ -580,6 +586,10 @@ async fn dispatch_loop(config:&Config,states:&[RefCell<WheelState>;MAX_WHEELS],l
             let old_epoch=input.epoch!=state.epoch;
             let stale=now.saturating_sub(input.stamp)>3000 || !state.live(now);
             drop(state);
+            #[cfg(feature = "homekit")]
+            if !old_epoch && !stale {
+                crate::homekit::prioritize_wheel(mask,now);
+            }
             let offline=(0..config.lamps.len()).any(|i|mask&(1<<i)!=0 &&
                 lanes[i].borrow().sample.is_none_or(|s|now.saturating_sub(s.stamp)>FRESH));
             if old_epoch||mask==0 {
@@ -624,7 +634,7 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
                 peer: Peer::Matter(MatterPeer {
                     node: r.peer_node, ip: Ipv6Addr::from(r.address), port: r.port,
                 }),
-                profile: Profile::Rgb, bridge_endpoint: None,
+                profile: Profile::Rgb, bridge_endpoint: None, apple_home: false,
             }],
             wheels: Vec::new(), curve: crate::ColorCurve::default(),
         }

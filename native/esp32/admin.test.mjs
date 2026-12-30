@@ -363,3 +363,109 @@ test("motion inspection separates observed traffic from table evidence",async t=
     corrupt=true;
     await assert.rejects(run("read"));
 });
+
+test("HomeKit status binds the revision and never overwrites a provisioned bridge",async t=>{
+    const {key,psk}=fixture(t);
+    const state={ok:true,revision:"5",phase:"online",devices:4,paired:true,psram:8388608,psramFree:7400000,internalFree:31000,internalLargest:13000};
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],31);
+        assert.equal(data.length,45);
+        return JSON.stringify(state)+"\n";
+    });
+    assert.deepEqual(await administer(loopback,key,["homekit-status","5"],port),state);
+    await assert.rejects(administer(loopback,key,["homekit-status","6"],port));
+    await assert.rejects(administer(loopback,key,["homekit-setup","5"],port),/unavailable/);
+    assert.throws(()=>request(["homekit-setup","5","extra"]));
+    assert.equal(request(["homekit-setup","5"]).header[0],32);
+});
+
+test("HomeKit factory verifier matches the firmware on nonnumeric input",async()=>{
+    const {verifier}=await import("./homekit/provision.mjs");
+    const result=verifier(Buffer.from("abcdefgh"),Buffer.alloc(16));
+    assert.equal(result.length,384);
+    assert.equal(createHash("sha512").update(result).digest("hex"),
+        "4c5fc28f255b3008ff225c9b64c4ea1e256ffce9206764c1dea92d6bf7824800"+
+        "45d6139a364edc527c238dc9711b7561daea8d251f73610faec9b875d08ec582");
+});
+
+test("HomeKit discovery reopens using only the revision",async t=>{
+    const {key,psk}=fixture(t);
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],33);
+        assert.equal(data.length,45);
+        assert.equal(data.readBigUInt64BE(1),5n);
+        return JSON.stringify({ok:true,revision:"5",phase:"expired",devices:4,paired:false})+"\n";
+    });
+    assert.equal((await administer(loopback,key,["homekit-open","5"],port)).phase,"expired");
+});
+
+test("HomeKit selection plans edit only one flag and preserve exact topology data",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="9007199254740993";
+    const lamp='"id":"desk","peer":{"type":"zigbee","ieee":"0123456789abcdef"},"endpoint":1,"profile":"white"';
+    const raw=entry=>String.raw`{"wheels":[{"node":18446744073709551611,"positions":[{"power":["desk"]}]}],"lamps" : [ {"id":"other","peer":{"type":"zigbee"},"appleHome":true},  {${entry}} ],"colorProfile":{"gamma": 2.00,"rgbSplit":4e-1},"future":"escaped \" ,} ] \\ \u0061"}`;
+    let current=raw(lamp), sent=0, override={};
+    const port=await mock(t,psk,frame=>{
+        if(frame[0]===2)return `{"ok":true,"revision":"${revision}","topology":${current}}\n`;
+        assert.equal(frame[0],3); // Never apply, stop or restart.
+        sent++;
+        const body=frame.subarray(45);
+        assert.equal(frame.readBigUInt64BE(1),BigInt(revision));
+        const digest=createHash("sha256").update(body).digest("hex");
+        assert.equal(frame.toString("hex",13,45),digest);
+        const changed=current!==body.toString();
+        current=body.toString();
+        return JSON.stringify({revision,changed,lamps:2,wheels:1,"diff.colorProfile":false,digest,...override})+"\n";
+    });
+    const run=op=>administer(loopback,key,["homekit-plan",revision,"desk",op],port);
+    const plan=await run("on");
+    assert.equal(current,raw(lamp+',"appleHome":true'));
+    assert.equal(plan.digest,createHash("sha256").update(current).digest("hex"));
+    assert.deepEqual(plan["diff.appleHome"],{id:"desk",from:false,to:true});
+    assert.equal((await run("on")).changed,false);
+    assert.deepEqual((await run("off"))["diff.appleHome"],{id:"desk",from:true,to:false});
+    assert.equal(current,raw(lamp));
+    assert.equal((await run("off")).changed,false);
+    current=raw('"appleHome":false,'+lamp);
+    await run("on");
+    assert.equal(current,raw('"appleHome":true,'+lamp));
+    await run("off");
+    assert.equal(current,raw(lamp));
+    assert.equal(sent,6);
+    for(override of [{"diff.colorProfile":true},{wheels:0},{lamps:3},{digest:"bad"},{revision:"1"},{changed:false}]) {
+        current=raw(lamp);
+        await assert.rejects(run("on"));
+    }
+});
+
+test("HomeKit list filters identifiers and rejects unavailable outputs before staging",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="42";
+    const lamps=[
+        {id:"light",peer:{type:"zigbee",ieee:"0123456789abcdef"},appleHome:true},
+        {id:"inactive",enabled:false,peer:{type:"zigbee"}},
+        {id:"gateway",peer:{type:"tradfri",id:12}},
+        {id:"native",peer:{type:"matter",node:"22"}},
+    ];
+    const port=await mock(t,psk,frame=>{
+        assert.equal(frame[0],2);
+        return JSON.stringify({ok:true,revision,topology:{lamps,wheels:[]}})+"\n";
+    });
+    const run=(...args)=>administer(loopback,key,args,port);
+    assert.deepEqual(await run("homekit-list"),{revision,devices:[
+        {id:"light",transport:"zigbee",enabled:true,eligible:true,appleHome:true},
+        {id:"inactive",transport:"zigbee",enabled:false,eligible:false,appleHome:false},
+        {id:"gateway",transport:"tradfri",enabled:true,eligible:false,appleHome:false},
+        {id:"native",transport:"matter",enabled:true,eligible:false,appleHome:false}
+    ]});
+    for(const id of ["inactive","gateway","native","missing"])
+        await assert.rejects(run("homekit-plan",revision,id,"on"));
+    await assert.rejects(run("homekit-list","extra"));
+    await assert.rejects(run("homekit-plan",revision,"light","toggle"));
+    await assert.rejects(run("homekit-plan","41","light","off"),/revision changed/);
+    lamps.push({...lamps[0]});
+    await assert.rejects(run("homekit-plan",revision,"light","off"));
+    lamps.pop();
+    lamps[0].appleHome=1;
+    await assert.rejects(run("homekit-plan",revision,"light","off"));
+});

@@ -1,3 +1,4 @@
+#include "homekit.h"
 #include "admin.h"
 #include "radio_log.h"
 #include <stdint.h>
@@ -115,6 +116,9 @@ void app_main(void)
 
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+#ifdef LIGHTHOME_HAP
+    config.task_stack_size = 8192;
+#endif
     config.prompt = "lighthome> ";
     config.max_cmdline_length = 300;
     esp_console_dev_usb_serial_jtag_config_t usb = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
@@ -143,6 +147,9 @@ void app_main(void)
     lh_vault_autostart();
     lh_lab_observer_autostart();
     lh_admin_start();
+#ifdef LIGHTHOME_HAP
+    lh_homekit_start();
+#endif
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     // An authenticated, revision-matched boot record can start radios; joining stays closed.
     ESP_LOGI("lighthome", "Firmware ready; boot-status and matter-status show recovery state");

@@ -79,9 +79,11 @@ impl Policy {
     }
 }
 
-// Cover the full 16-bit delay in a Busy response and stagger peer retries.
-pub(crate) fn busy_delay_ms(node:u64)->u64 {
-    u64::from(u16::MAX) + 1 + node % 2000
+// A Busy report supplies a minimum in milliseconds. Use a short floor
+// for zero and retain the conservative fallback for missing/malformed data.
+// The lane's exponential retry backoff still applies after this minimum.
+pub(crate) fn busy_delay_ms(node:u64, minimum:Option<u16>)->u64 {
+    u64::from(minimum.unwrap_or(u16::MAX)).max(1000) + 1 + node % 500
 }
 
 // Yield for another level after the transport has acknowledged the previous
@@ -102,7 +104,8 @@ pub(crate) fn same_gesture(first:u16,next:u16)->bool {
 // Bound this delay because a ULA may instead belong to the local WLAN.
 pub(crate) fn route_wait_ms(wheel:bool,first_octet:u8,hint:i32)->u64 {
     match (wheel,first_octet&0xfe,hint) {
-        (true,0xfc,..=0)=>9000,
+        // Include the extra router solicitation at 14 s and its response.
+        (true,0xfc,..=0)=>25000,
         (_,_,..=-1)=>2500,
         _=>0,
     }
@@ -192,8 +195,8 @@ mod tests {
     #[test]
     fn only_unrouted_ula_wheels_get_a_longer_startup_budget(){
         for first in [0xfc,0xfd] {
-            assert_eq!(route_wait_ms(true,first,0),9000);
-            assert_eq!(route_wait_ms(true,first,-1),9000);
+            assert_eq!(route_wait_ms(true,first,0),25000);
+            assert_eq!(route_wait_ms(true,first,-1),25000);
             assert_eq!(route_wait_ms(true,first,1),0);
             assert_eq!(route_wait_ms(false,first,0),0);
             assert_eq!(route_wait_ms(false,first,-1),2500);
@@ -217,10 +220,25 @@ mod tests {
 
     #[test]
     fn busy_wait_covers_all_wire_intervals_and_is_bounded(){
-        for n in [0,1,1999,2000,u64::MAX] {
-            assert!((65536..67536).contains(&busy_delay_ms(n)));
+        for n in [0,1,499,500,u64::MAX] {
+            for minimum in 0..=u16::MAX {
+                let ms=busy_delay_ms(n,Some(minimum));
+                assert!(ms>u64::from(minimum));
+                assert!(ms<=u64::from(minimum).max(1000)+500);
+            }
+            assert_eq!(busy_delay_ms(n,None),busy_delay_ms(n,Some(u16::MAX)));
         }
-        assert_ne!(busy_delay_ms(1),busy_delay_ms(2));
+        assert_ne!(busy_delay_ms(1,Some(5000)),busy_delay_ms(2,Some(5000)));
+    }
+
+    #[test]
+    fn late_border_route_precedes_first_wheel_attempt(){
+        // Simulate the controller polling while a second prefix arrives.
+        let first=(0..=30000).step_by(50).find(|&elapsed| {
+            let hint=if elapsed>=13500 {1} else {0};
+            elapsed>=route_wait_ms(true,0xfd,hint)
+        });
+        assert_eq!(first,Some(13500));
     }
 
     #[test]

@@ -201,7 +201,9 @@ They exclude wheel-to-controller radio delay and visible light transitions.
 Use `radio` for the latest 96 numeric events. Each row gives boot-relative
 milliseconds, event name and two numeric fields. A case_status event
 records the received general and secure-channel status codes, which are
-diagnostic hints only. Use `resume REV` to restart the saved, authorized
+diagnostic hints only. A `case_wait` event records the advertised minimum
+in milliseconds (-1 when unavailable) and the selected wait before the
+lane's ordinary retry backoff. Use `resume REV` to restart the saved, authorized
 routes on the current Wi-Fi after a deliberate stop without rebooting.
 
 A burst can contain multiple acknowledged writes and one final readback.
@@ -282,3 +284,72 @@ Run with routing active and admission closed.
 
 These commands never change a binding or group. Verify the destination
 against repeated real motion events before considering a group operation.
+
+## Native Apple Home bridge
+
+Build with `./build-local.sh --homekit-ota`. This optional ESP32-C5 profile
+uses the pinned Espressif HomeKit SDK for personal use. The initial build
+needs GitHub and the Espressif component registry. The normal OTA profile
+does not run HAP. Use only the application image with the OTA procedure
+above. Keep the known-good image and the existing partition table.
+
+After confirming the firmware, run `homekit-status REV`. Only `empty` allows
+initial setup. Use `homekit-setup REV` on a trusted interactive terminal.
+On the Mac press Return at the hidden prompt. A separate local window
+shows a random code and a scannable QR image. Keep the window open until
+pairing finishes. The setup code cannot be retrieved from the ESP. The client sends a verifier, salt and setup ID over the authenticated
+maintenance channel. Keep the code private and use it in Apple Home.
+The USB console also supports `homekit-setup` with hidden input. Neither
+interface accepts a code argument. Never send a code to logs or chat.
+
+Wait for `online` and check Bonjour using `python3 homekit/discovery.py`.
+The launcher checks the advertised bridge category and pairing flag. In
+Apple Home choose Add Accessory and scan the QR code. Manual entry is also
+available under More Options. This experimental bridge is uncertified.
+Check that `paired` becomes true. A lost response requires another status
+check. There is no overwrite or reset command. A storage error disables
+HomeKit control. Investigate it before making further changes.
+
+## Apple Home visibility
+
+Open `homekit/Geräte.command` on a configured Mac. The selection applies to
+this bridge only. Original accessories in Apple Home keep their existing
+pairings. Hiding an accessory can remove its Apple Home room and automation
+assignments for the bridged copy.
+
+Only enabled direct Zigbee lights and outlets with `appleHome: true` in the
+lamp record are exposed. Omission defaults to false, including new devices.
+The controller does not have a reliable Apple Home inventory. All Matter and
+TRÅDFRI peers are excluded, even when absent from Apple Home. A device name
+never determines eligibility. Lights support power and brightness. Outlets
+report power and mirror it for in-use. No sensor exposure is provided.
+
+Use `homekit-list` for the revision and eligibility. Use
+`homekit-plan REV DEVICE on|off` to prepare a change for one lamp ID.
+Check `diff.appleHome`, the device counts, the digest and `diff.colorProfile`.
+Follow configuration steps 4 and 5 above only for a changed plan.
+The bridge rebuilds its list on restart and keeps the existing HomeKit
+pairing and serial-based accessory IDs. After confirming a trial image with
+no selected outputs, the server allows two minutes for migration before
+publishing an empty list. Ordinary restarts have no migration delay.
+Older firmware that rejects the new field needs a compatible topology before
+a downgrade. The HomeKit storage key is independent of the Matter bridge.
+
+The low-priority server consumes observations every 250 ms. Requests may
+return busy during an active wheel turn. A successful write means accepted
+for dispatch. The device report reconciles actual state. Test on/off, dimming,
+external updates and reboot. Compare wheel dispatch, acknowledgement,
+readback and failures over equivalent physical runs with and without HomeKit
+traffic. Confirm lamp and wheel masks and configuration after each restart.
+
+The status response reports byte counts for total PSRAM, free PSRAM,
+free internal 8-bit memory and its largest contiguous block. These are
+snapshots during an admin connection. The HomeKit build puts HAP data,
+mDNS and the monitoring stack in PSRAM. HAP HTTP and provisioning retain
+internal stacks for NVS operations. The startup task releases its stack
+after creating the service. Run `./test-homekit-setup.sh` after installing
+the SDK to check the verifier and the HAP callbacks on the host.
+
+Unpaired discovery expires after ten minutes. If status shows `expired`,
+run `homekit-open REV` to advertise again with the same code. The Mac
+launcher `homekit/Einrichten.command` handles this when reopened.

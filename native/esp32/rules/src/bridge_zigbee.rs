@@ -16,7 +16,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(75);
 const PHYSICAL_TIMEOUT: Duration = Duration::from_secs(4);
 
 unsafe extern "C" {
-    fn lh_zigbee_bridge_observe(
+    pub(crate) fn lh_zigbee_bridge_observe(
         slot: u32,
         ieee: *const u8,
         endpoint: u8,
@@ -65,7 +65,7 @@ unsafe extern "C" {
     ) -> u8;
     fn lh_zigbee_bridge_white_status(slot: u32, ieee: *const u8, endpoint: u8, ticket: u64) -> u8;
     fn lh_zigbee_bridge_level_read(slot: u32, ieee: *const u8, endpoint: u8, level: *mut u8) -> u8;
-    fn lh_zigbee_bridge_level_begin(
+    pub(crate) fn lh_zigbee_bridge_level_begin(
         slot: u32,
         ieee: *const u8,
         endpoint: u8,
@@ -75,11 +75,11 @@ unsafe extern "C" {
         ticket: *mut u64,
     ) -> u8;
     fn lh_zigbee_bridge_level_status(slot: u32, ieee: *const u8, endpoint: u8, ticket: u64) -> u8;
-    fn lh_config_load(out: *mut u8, capacity: usize, revision: *mut u64) -> i32;
+    pub(crate) fn lh_config_load(out: *mut u8, capacity: usize, revision: *mut u64) -> i32;
     fn lh_zigbee_managed_configure(slot: u32, ieee: *const u8, endpoint: u8, profile: u8) -> bool;
     fn lh_zigbee_managed_stop();
     fn lh_zigbee_bridge_power_read(slot: u32, ieee: *const u8, endpoint: u8, on: *mut u8) -> u8;
-    fn lh_zigbee_bridge_power_begin(
+    pub(crate) fn lh_zigbee_bridge_power_begin(
         slot: u32,
         ieee: *const u8,
         endpoint: u8,

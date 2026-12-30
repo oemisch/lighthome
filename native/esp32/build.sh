@@ -5,6 +5,13 @@ cd "$(dirname "$0")"
 command -v idf.py >/dev/null || { echo "Activate ESP-IDF 5.5.x first (source export.sh)." >&2; exit 1; }
 command -v cargo >/dev/null || { echo "Install Rust and add riscv32imac-unknown-none-elf." >&2; exit 1; }
 verify=
+export LIGHTHOME_HAP=0
+if [[ "${1:-}" == --homekit-ota ]]; then
+    [[ $# -eq 1 ]] || exit 2
+    ./prepare-homekit.sh
+    export LIGHTHOME_HAP=1
+    set -- --ota
+fi
 case "${1:-}" in
     "")
         [[ $# -eq 0 ]] || exit 2
@@ -17,16 +24,22 @@ case "${1:-}" in
         [[ $# -eq 1 ]] || exit 2
         build=build/firmware
         verify=--ota
+        profile=ota
+        extra=
+        if [[ "$LIGHTHOME_HAP" == 1 ]]; then
+            profile=homekit-v1
+            extra=";$PWD/sdkconfig.homekit.defaults"
+        fi
         idf.py -B "$build" -D IDF_TARGET=esp32c5 \
-            -D "SDKCONFIG=$PWD/$build/sdkconfig.ota" \
-            -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.ota.defaults" build ;;
+            -D "SDKCONFIG=$PWD/$build/sdkconfig.$profile" \
+            -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.ota.defaults$extra" build ;;
     --ble)
         [[ $# -eq 1 ]] || exit 2
         build=build/firmware-ble
         idf.py -B "$build" -D IDF_TARGET=esp32c5 \
             -D "SDKCONFIG=$PWD/$build/sdkconfig" \
             -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.matter-ble.defaults" build ;;
-    *) echo "Usage: $0 [--ble|--ota]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--ble|--ota|--homekit-ota]" >&2; exit 2 ;;
 esac
 idf.py -B "$build" size
 python3 verify-flash-plan.py "$build" ${verify:+"$verify"}

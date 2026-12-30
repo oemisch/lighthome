@@ -7,6 +7,7 @@
 #define lh_config_boot_valid mock_config_boot_valid
 #define lh_config_owned_peers_valid mock_config_owned_peers_valid
 #include "../main/vault.c"
+#include "../main/homekit_store.c"
 static bool key_protected=true, second_key=false, wifi=true, radio_busy=false, valid_identity=true;
 static bool fail_commit=false,wrong_wifi=false;
 static uint64_t revision=7,topology_node=10;
@@ -29,6 +30,8 @@ static envelope_t successor,successor_pending;
 static size_t successor_size,successor_pending_size;
 static uint8_t admin[64],admin_pending[64];
 static size_t admin_size,admin_pending_size;
+static uint8_t hap[BRIDGE_MAX+32],hap_pending[BRIDGE_MAX+32];
+static size_t hap_size,hap_pending_size;
 static bool valid_admin;
 bool lh_hidden_input(const char *prompt,char *out,size_t cap){
     if(!strcmp(prompt,"Admin PSK")){
@@ -127,6 +130,7 @@ bool lh_config_owned_peers_valid(const uint8_t *data,size_t len,uint64_t local,c
 esp_err_t nvs_flash_init_partition(const char *p){assert(!strcmp(p,PART));return ESP_OK;}
 esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handle_t *h){
     assert(!strcmp(p,PART)&&!strcmp(n,NS));*h=mode;
+    memcpy(hap_pending,hap,hap_size);hap_pending_size=hap_size;
     successor_pending=successor;successor_pending_size=successor_size;
     memcpy(admin_pending,admin,admin_size);admin_pending_size=admin_size;
     gateway_pending=gateway;gateway_pending_size=gateway_size;
@@ -136,6 +140,12 @@ esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handl
     pending=persisted;pending_present=present;pending_size=persisted_size;owned_pending=owned_persisted;owned_pending_present=owned_present;owned_pending_size=owned_size;return ESP_OK;
 }
 esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
+    if(!strcmp(k,HOMEKIT_KEY)){
+        if(!hap_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out && *size<hap_size)return ESP_FAIL;
+        if(out)memcpy(out,hap,hap_size);
+        *size=hap_size;return ESP_OK;
+    }
     if(!strcmp(k,admin_slot.key)){
         if(!admin_size)return ESP_ERR_NVS_NOT_FOUND;
         if(out){assert(*size>=admin_size);memcpy(out,admin,admin_size);}
@@ -181,6 +191,10 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
 }
 esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
     assert(h==NVS_READWRITE);
+    if(!strcmp(k,HOMEKIT_KEY)){
+        assert(size<=sizeof(hap_pending));
+        memcpy(hap_pending,in,size);hap_pending_size=size;return ESP_OK;
+    }
     if(!strcmp(k,admin_slot.key)){
         assert(!admin_size && size==sizeof(admin_pending));
         memcpy(admin_pending,in,size);admin_pending_size=size;return ESP_OK;
@@ -224,6 +238,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){
     assert(!strcmp(k,KEY));pending_present=false;return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)return ESP_FAIL;
+    memcpy(hap,hap_pending,hap_pending_size);hap_size=hap_pending_size;
     memcpy(admin,admin_pending,admin_pending_size);admin_size=admin_pending_size;
     successor=successor_pending;successor_size=successor_pending_size;
     memcpy(probe,probe_pending,probe_pending_size);probe_size=probe_pending_size;
@@ -317,6 +332,64 @@ static void test_accessory(void){
     assert(lh_bridge_probe_clear() && lh_accessory_load(out,sizeof(out))==sizeof(data));
 }
 
+static void test_homekit(void){
+    uint8_t salt[16]={2},verifier[384]={3},secret[32]={4},pub[32]={5},id[6]={6};
+    uint8_t out[384],controller[97]={7},aid[4]={2},next[4]={3};
+    char *part=hap_platform_keystore_get_nvs_partition_name();
+    char *fac=hap_platform_keystore_get_factory_nvs_partition_name();
+    assert(lh_homekit_store_status()==0 && !lh_homekit_store_ok());
+    fail_commit=true;
+    assert(!lh_homekit_store_provision("TEST",salt,verifier) && !hap_size);
+    fail_commit=false;
+    assert(lh_homekit_store_provision("TEST",salt,verifier));
+    assert(!lh_homekit_store_provision("NEXT",salt,verifier) && lh_homekit_store_status()==1);
+    assert(!hap_platform_keystore_init_partition(part,false));
+    assert(!hap_platform_keystore_init_partition(fac,true) && lh_homekit_store_ok());
+    size_t n=sizeof(out);
+    assert(!hap_platform_keystore_get(fac,"hap_setup","setup_verifier",out,&n));
+    assert(n==sizeof(verifier) && !memcmp(out,verifier,n));
+    assert(!hap_platform_keystore_get(fac,"hap_setup","setup_salt",out,&n));
+    assert(n==sizeof(salt) && !memcmp(out,salt,n));
+    assert(!hap_platform_keystore_get(fac,"hap_setup","setup_id",out,&n));
+    assert(n==5 && !strcmp((char*)out,"TEST") && !contains(hap,hap_size,"TEST"));
+    assert(hap_platform_keystore_get(part,"hap_main","acc_id",out,&n)<0);
+    uint8_t before[sizeof(hap)];
+    memcpy(before,hap,hap_size);
+    assert(!hap_platform_keystore_set(part,"hap_main","acc_id",id,sizeof(id)));
+    assert(!hap_platform_keystore_set(part,"hap_main","ltska",secret,sizeof(secret)));
+    assert(!memcmp(before,hap,hap_size)); // no torn identity
+    assert(!hap_platform_keystore_set(part,"hap_main","ltpka",pub,sizeof(pub)));
+    assert(!hap_platform_keystore_set(part,"hap_main","cur_aid",next,sizeof(next)));
+    assert(!hap_platform_keystore_set(part,"hap_main","synthetic",aid,sizeof(aid)));
+    assert(!hap_platform_keystore_set(part,"hap_ctrl","15",controller,sizeof(controller)));
+    initialized=false;
+    assert(!hap_platform_keystore_init_partition(part,false));
+    n=sizeof(out);
+    assert(!hap_platform_keystore_get(part,"hap_ctrl","15",out,&n));
+    assert(n==sizeof(controller) && !memcmp(out,controller,n));
+    assert(!hap_platform_keystore_get(part,"hap_main","ltska",out,&n));
+    assert(n==sizeof(secret) && !memcmp(out,secret,n));
+    assert(!hap_platform_keystore_get(part,"hap_main","synthetic",out,&n));
+    assert(n==4 && !memcmp(out,aid,n));
+    assert(!hap_platform_keystore_get(part,"hap_main","cur_aid",out,&n) && !memcmp(out,next,n));
+    assert(hap_platform_keystore_delete_namespace(part,"hap_ctrl")<0);
+    assert(hap_platfrom_keystore_erase_partition(PART)<0);
+    memcpy(before,hap,hap_size);
+    fail_commit=true;
+    assert(hap_platform_keystore_delete(part,"hap_ctrl","15")<0 && !lh_homekit_store_ok());
+    assert(!memcmp(before,hap,hap_size));
+    fail_commit=false;failed=false;
+    assert(!hap_platform_keystore_delete(part,"hap_ctrl","15"));
+    assert(hap_platform_keystore_get(part,"hap_ctrl","15",out,&n)<0 && lh_homekit_store_ok());
+    device_key_variant++;assert(lh_homekit_store_status()<0);device_key_variant--;
+    hap[16]^=1;
+    assert(lh_homekit_store_status()<0 && !lh_homekit_store_provision("TEST",salt,verifier));
+    assert(hap_platform_keystore_get(part,"hap_main","acc_id",out,&n)<0 && !lh_homekit_store_ok());
+    assert(hap_platform_keystore_set(part,"hap_main","acc_id",id,sizeof(id))<0);
+    hap[16]^=1;
+    assert(lh_homekit_store_status()==1);
+    puts("HomeKit vault isolation, atomic identity, stable accessory IDs, controller reload and fail-closed storage passed");
+}
 static void test_bridge_probe(void){
     uint8_t data[BRIDGE_MAX+1],out[BRIDGE_MAX],saved[128+32];
     assert(bridge_size==sizeof(saved));
@@ -669,6 +742,7 @@ int main(void){
     assert(load(&check)==-1&&boot_start(2,start8)==1);persisted=owned_boot_saved;
     test_bridge_probe();
     test_accessory();
+    test_homekit();
     assert(!memcmp(&owned_persisted,&original_issuer,sizeof(original_issuer)));
     assert(!memcmp(&persisted,&owned_boot_saved,sizeof(persisted)));
     // A genuine legacy owned record needs explicit plan/apply and keeps

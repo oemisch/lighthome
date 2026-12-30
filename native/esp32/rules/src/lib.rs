@@ -70,6 +70,8 @@ mod bridge_mdns;
 mod bridge_test;
 #[cfg(feature = "matter-firmware")]
 mod bridge_zigbee;
+#[cfg(any(test, feature = "homekit"))]
+mod homekit;
 #[cfg(feature = "matter-firmware")]
 #[path = "../../../src/wheel.rs"]
 mod wheel;
