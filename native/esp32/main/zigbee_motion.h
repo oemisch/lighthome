@@ -63,6 +63,7 @@ static bool child_matches(uint16_t address,uint8_t source[8]){
 }
 
 #include "zigbee_motion_rx.h"
+#include "motion_air.h"
 
 static void motion_page(const esp_zb_zdo_binding_table_info_t *page,void *context){
     if(!lh_inventory_finish(&motion_table.query,esp_timer_get_time(),(uintptr_t)context) ||
@@ -246,7 +247,7 @@ static bool sink_apply(const uint8_t wire[35],uint64_t revision,bool *locked){
 }
 
 bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],char out[200]){
-    if(!wire || !out || wire[34]>6 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+    if(!wire || !out || wire[34]>8 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
@@ -269,15 +270,16 @@ bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],
         r=&motion_table.result;
         if(op==34 && !lh_sink_prepare(&sink_plan,wire,revision,router_view.child,esp_timer_get_time(),
             r->count,r->direct,motion_table.sink))goto done;
-    }else if(wire[34]==1 || wire[34]==5){
+    }else if(wire[34]==1 || wire[34]==5 || wire[34]==7){
         uint16_t child=0;
-        if(wire[34]==5){
+        if(wire[34]==5 || wire[34]==7){
             uint8_t source[8];
             for(unsigned i=0;i<8;i++)source[i]=wire[23-i];
             if(!router_neighbors(wire,&locked,NULL,esp_timer_get_time()+15000000LL) ||
                !child_matches(router_view.child,source))goto done;
             child=router_view.child;
         }
+        air_stop();
         motion.child=child;
         motion.received=motion.onoff=motion.control=motion.hints=motion.flagged=0;
         motion_neighbors(wire);
@@ -286,13 +288,21 @@ bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],
         motion.result=(motion_result_t){0};
         motion.until=esp_timer_get_time()+600000000LL;
         motion_armed=true;
+        if(wire[34]==7){
+            uint8_t lamp[8];
+            for(unsigned i=0;i<8;i++)lamp[i]=wire[32-i];
+            ok=air_start(esp_zb_address_short_by_ieee(lamp)) && air_read(out);
+            if(!ok){air_stop();motion_armed=false;}
+            goto done;
+        }
     }else if(!motion_armed || memcmp(motion.wire,wire,34))goto done;
-    if(wire[34]==6){
+    if(wire[34]==6 || wire[34]==8){
         if(!motion.child || esp_timer_get_time()>=motion.until ||
            !router_neighbors(wire,&locked,NULL,esp_timer_get_time()+15000000LL) ||
            !motion_armed || motion.child!=router_view.child || !child_matches(motion.child,motion.source) ||
            esp_timer_get_time()>=motion.until)goto done;
     }else if(!wire[34] && motion.child)goto done;
+    if(wire[34]==8){ok=air_read(out);goto done;}
     int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");
     if(n>0 && n<200 && wire[34]==4){

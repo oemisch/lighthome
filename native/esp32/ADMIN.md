@@ -424,3 +424,35 @@ network, source, lamp and `mode: "child-table"` for both programmatic calls.
    `sink` with a separate `zigbee-motion` child-table read. Use the passive
    observation procedure above. No unbind or group change is performed.
    A routing decision still requires confirmed, attributable motion traffic.
+
+### Inspect group traffic before endpoint delivery
+
+Use `zigbee-motion` with `air-observe` (7), then poll `air-read` (8)
+using the same sender, parent lamp and revision. This opens a ten-minute
+RAM diagnostic on the existing channel with normal radio filtering.
+Start only with the child relationship verified. Each read confirms that
+relationship again. A new observation resets the window.
+
+The callback passes every packet on to the SDK. It buffers up to eight
+candidate frames from the selected short address and one control frame
+from the selected lamp. The coordinator uses its current network key
+locally with mbedTLS CCM to authenticate standard Zigbee network data.
+No key, packet payload or device address goes into the diagnostic reply.
+Only short-address, PAN-compressed frames from the selected sender or
+its parent are supported. Source-routed or APS-secured payloads are not
+interpreted as motion.
+
+Compare the following counters during a quiet interval and a controlled
+walk after the cooldown. Poll regularly to avoid dropping candidates.
+
+- `controls` counts lamp frames. `verified` counts authenticated lamp samples.
+- `frames` counts sender candidates, `valid` authenticated sender frames
+  and `dropped` buffer overflows.
+- `count` counts matching timed commands after consecutive duplicate
+  suppression. `group` is zero for a non-group destination, absent commands
+  or conflicting destinations. `ctrl` and `ontime` are the last control
+  byte and requested duration in tenths of a second.
+
+This is diagnostic evidence only. A network key is shared, so the counters
+alone cannot authorize actuation. Confirm repeatability, check for conflicts
+and verify the target independently before changing group membership.

@@ -61,3 +61,6 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/motion_sink_test.c -o "$target_dir/motion-sink-test"
 "$target_dir/motion-sink-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/motion_frame_test.c -o "$target_dir/motion-frame-test"
+"$target_dir/motion-frame-test"

@@ -90,7 +90,7 @@ export function request([command, ...args]) {
                 header.write(value,13,32,"hex");
                 break;
             case "motion": {
-                const mode=["read","observe","table","router","child-table","child-observe","child-read"].indexOf(value?.mode);
+                const mode=["read","observe","table","router","child-table","child-observe","child-read","air-observe","air-read"].indexOf(value?.mode);
                 check(mode>=0 && (command==="zigbee-motion" || mode===4));
                 body=bindingFrame({...value,kind:"motion",mask:1,cluster:6,group:0}).subarray(0,35);
                 body[34]=mode;
@@ -157,6 +157,15 @@ function response(line, {command,header,body,keepSource}) {
     if (command==="zigbee-motion" || command==="motion-sink-plan") {
         const {count,group,direct,ctrl,ontime,ambiguous}=reply;
         const uint=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
+        if(body[34]===7 || body[34]===8){
+            const {frames,valid,controls,verified,dropped}=reply;
+            check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
+                uint(frames,65535) && uint(valid,frames) && uint(controls,65535) && uint(verified,controls) &&
+                uint(dropped,frames) && uint(count,valid) && uint(group,0xfff7) && uint(ctrl,255) &&
+                uint(ontime,65535) && typeof ambiguous==="boolean" && !(ambiguous && group) &&
+                (count>0 || !(group || ctrl || ontime || ambiguous)));
+            return {revision,frames,valid,controls,verified,dropped,count,group,ctrl,ontime,ambiguous};
+        }
         if(body[34]===3){
             const {entries,relationship,lqi,controllerLqi}=reply;
             check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&

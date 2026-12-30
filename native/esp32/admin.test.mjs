@@ -520,3 +520,25 @@ test("motion sink plan requires a single existing lamp binding and a matching bo
     wrong=true;
     await assert.rejects(run("motion-sink-apply"));
 });
+
+test("air observation keeps unauthenticated or ambiguous group results out of the admin client",async t=>{
+    const {key,psk}=fixture(t);
+    const step={network:["0000000000000001","0000000000000002"],
+        source:{ieee:"0000000000000003",endpoint:1},target:{ieee:"0000000000000004",endpoint:1}};
+    let stats={frames:3,valid:2,controls:10,verified:1,dropped:0,count:2,group:123,ctrl:0,ontime:600,ambiguous:false};
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],30);
+        assert.ok([7,8].includes(data[79]));
+        const digest=createHash("sha256").update(data.subarray(45)).digest("hex");
+        return JSON.stringify({ok:true,revision:"4",digest,...stats})+"\n";
+    });
+    const run=mode=>administer(loopback,key,["zigbee-motion","4",{...step,mode}],port);
+    assert.equal((await run("air-observe")).group,123);
+    assert.equal((await run("air-read")).count,2);
+    stats.ambiguous=true;
+    await assert.rejects(run("air-read"));
+    stats.ambiguous=false;stats.valid=0;
+    await assert.rejects(run("air-read"));
+    stats.count=0;
+    await assert.rejects(run("air-read"));
+});

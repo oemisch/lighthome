@@ -39,6 +39,8 @@ static atomic_bool resume_only;
 static lh_join_window_t join_window;
 static bool motion_indication(esp_zb_apsde_data_ind_t ind);
 static bool motion_armed;
+static void air_stop(void);
+static void air_install(void);
 static bool source_probe;
 static int64_t source_until_us; // one just-probed endpoint, consumed by a single bind step
 static lh_group_request_t pending_group;
@@ -57,7 +59,7 @@ enum {ZB_FAIL_ENDPOINT=1,ZB_FAIL_REGISTER,ZB_FAIL_CHANNEL,ZB_FAIL_START,
       ZB_FAIL_PARTITIONS,ZB_FAIL_COEX};
 
 static void unavailable(unsigned failure){
-    motion_armed=false;
+    motion_armed=false;air_stop();
     atomic_store(&ready,false);
     formation_requested=false;
     lh_watch_network_ready(false);
@@ -79,7 +81,7 @@ static void finish_network(void)
     esp_err_t err = esp_zb_bdb_close_network();
     if (err == ESP_OK) {
         source_until_us=0;
-        motion_armed=false;
+        motion_armed=false;air_stop();
         join_window=(lh_join_window_t){0};
         lh_watch_network_ready(true);
         atomic_store(&startup_failure,0);
@@ -229,6 +231,7 @@ static void zigbee_task(void *arg)
     if(esp_zb_device_register(endpoints)!=ESP_OK)goto failed;
     esp_zb_core_action_handler_register(action);
     esp_zb_aps_data_indication_handler_register(motion_indication);
+    air_install();
     failure=ZB_FAIL_CHANNEL;
     if(esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK)!=ESP_OK)goto failed;
     failure=ZB_FAIL_START;
