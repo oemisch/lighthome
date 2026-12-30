@@ -16,6 +16,7 @@ const commands = [
     ["zigbee-probe","rev"], ["zigbee-inventory","rev"],
     ["zigbee-source","rev"], ["binding-plan","rev","binding"],
     ["binding-apply","rev","binding"], ["binding-support","rev"], ["zigbee-power","rev","power"],
+    ["zigbee-motion","rev","motion"],
 ];
 
 class AdminError extends Error {}
@@ -86,6 +87,13 @@ export function request([command, ...args]) {
                 check(/^[a-fA-F0-9]{64}$/.test(value), "Expected SHA-256 digest");
                 header.write(value,13,32,"hex");
                 break;
+            case "motion": {
+                const mode=["read","observe","table"].indexOf(value?.mode);
+                check(mode>=0);
+                body=bindingFrame({...value,kind:"motion",mask:1,cluster:6,group:0}).subarray(0,35);
+                body[34]=mode;
+                break;
+            }
             case "power": {
                 const {slot,ieee,endpoint,operation}=value ?? {};
                 const op=["off","on","read"].indexOf(operation);
@@ -123,6 +131,15 @@ function response(line, {command,header,body}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command==="zigbee-motion") {
+        const {count,group,direct,ctrl,ontime,ambiguous}=reply;
+        const uint=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
+        check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
+            uint(count,0xffffffff) && uint(group,0xfff7) && uint(ctrl,255) && uint(ontime,65535) &&
+            typeof direct==="boolean" && typeof ambiguous==="boolean" &&
+            (body[34]===2 || !direct) && (count>0 || (!group && !direct)) && !(ambiguous && group));
+        return {revision,count,group,direct,ctrl,ontime,ambiguous};
+    }
     if (command==="zigbee-power") {
         check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
             typeof reply.on==="boolean" && (body[10]===2 || reply.on===(body[10]===1)));
@@ -279,7 +296,7 @@ async function exchange(host, port, psk, message) {
             const lost = () => reject(new AdminError(message.command === "bridge-import"
                 ? "No verified reply. Check bridge-identity before retrying"
                 : "No verified reply. Check status and config before retrying"));
-            deadline = setTimeout(lost, ["stage","bridge-import","zigbee-probe","zigbee-source","binding-plan","binding-apply"].includes(message.command) ? 180000 : 20000);
+            deadline = setTimeout(lost, ["zigbee-motion","stage","bridge-import","zigbee-probe","zigbee-source","binding-plan","binding-apply"].includes(message.command) ? 180000 : 20000);
             socket.once("error",lost).once("close",lost);
             socket.once("secureConnect",() => {
                 if (socket.getProtocol() !== "TLSv1.2" || socket.getCipher().name !== cipher ||

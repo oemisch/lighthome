@@ -170,7 +170,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -214,6 +214,21 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 30:{
+        uint8_t wire[35];
+        char fields[200]={0};
+        if(!rev || !lh_matter_route_busy() || len!=sizeof(wire) ||
+           !transfer(c,wire,len,false) || mbedtls_sha256(wire,len,hash,0) ||
+           memcmp(hash,digest,32) || wire[34]>2 ||
+           lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        c->until=esp_timer_get_time()+35000000;
+        if(!lh_zigbee_motion_check(wire,fields))break;
+        for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
+        int n=snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"digest\":\"%s\",%s}\n",
+            rev,hex,fields);
+        if(n>0 && (size_t)n<sizeof(result))reply(c,result);
+        return false;
+    }
     case 29:{
         // Slot, big-endian IEEE, endpoint, operation (0 off, 1 on, 2 read).
         uint8_t frame[11],ieee[8],on=0;

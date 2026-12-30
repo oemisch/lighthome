@@ -262,3 +262,23 @@ IEEE (8), endpoint (1) and operation (0 off, 1 on, 2 read). The automatic
 controller checks its revision and readiness. The existing managed bridge
 path checks the exact endpoint and address. A write requires a confirmed
 ticket and matching readback. The response includes the request digest.
+
+## Motion diagnostics
+
+The authenticated programmatic command `zigbee-motion` (30) takes the
+current revision and an object with the same network, source and target
+as a binding step plus a mode. The binary payload uses the first 34 bytes
+of a binding frame followed by mode 0 (read), 1 (observe), or 2 (table).
+Run with routing active and admission closed.
+
+- `observe` starts a ten-minute RAM observation for that sender. `read`
+  returns the accumulated count, group, ambiguity flag and last timed
+  command's control byte and duration in tenths of a second. Only matching
+  secured commands delivered to the coordinator can be counted. A zero
+  count cannot rule out messages sent directly to another device.
+- `table` queries the awake sender's binding table across all pages.
+  Count covers On/Off entries for that source endpoint. Direct indicates
+  the exact requested target. A table entry cannot prove actual delivery.
+
+These commands never change a binding or group. Verify the destination
+against repeated real motion events before considering a group operation.

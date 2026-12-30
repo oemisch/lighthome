@@ -343,3 +343,23 @@ test("live power uses the exact enabled direct slot, revision and confirmed valu
     await assert.rejects(run("read"));
     assert.equal(sent,5);
 });
+
+test("motion inspection separates observed traffic from table evidence",async t=>{
+    const {key,psk}=fixture(t);
+    const target={network:["0000000000000001","0000000000000002"],
+        source:{ieee:"0000000000000003",endpoint:1},target:{ieee:"0000000000000004",endpoint:2}};
+    let corrupt=false;
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],30);
+        assert.equal(data.length,80);
+        const table=data[79]===2;
+        return JSON.stringify({ok:true,revision:"4",digest:createHash("sha256").update(data.subarray(45)).digest("hex"),
+            count:1,group:table?0:45,direct:table,ctrl:0,ontime:table?0:600,ambiguous:corrupt})+"\n";
+    });
+    const run=mode=>administer(loopback,key,["zigbee-motion","4",{...target,mode}],port);
+    assert.equal((await run("table")).direct,true);
+    assert.equal((await run("read")).group,45);
+    await assert.rejects(run("write"));
+    corrupt=true;
+    await assert.rejects(run("read"));
+});

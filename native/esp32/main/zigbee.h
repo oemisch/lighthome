@@ -24,6 +24,8 @@ typedef struct {
 bool lh_zigbee_source_probe(uint64_t revision,lh_zigbee_probe_t *result);
 bool lh_zigbee_bind_step(uint64_t revision,const lh_zigbee_probe_t *source,
                          const uint8_t target[8],uint8_t endpoint,uint16_t group,uint16_t cluster,int64_t plan_until_us);
+// Only reads binding records or arms/reads a volatile, filtered APS observation.
+bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]);
 bool lh_zigbee_inventory_preflight(lh_zigbee_probe_t *result);
 bool lh_zigbee_admin_probe(uint64_t revision,lh_zigbee_probe_t *result);
 bool lh_zigbee_admin(uint8_t op,uint64_t revision,lh_zigbee_status_t *out);

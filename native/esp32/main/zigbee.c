@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "esp_partition.h"
 #include "esp_zigbee_core.h"
+#include "aps/esp_zigbee_aps.h"
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zigbee_watch.h"
@@ -35,6 +36,8 @@ static atomic_bool ready;
 static atomic_bool sdk_running;
 static atomic_bool resume_only;
 static lh_join_window_t join_window;
+static bool motion_indication(esp_zb_apsde_data_ind_t ind);
+static bool motion_armed;
 static bool source_probe;
 static int64_t source_until_us; // one just-probed endpoint, consumed by a single bind step
 static lh_group_request_t pending_group;
@@ -53,6 +56,7 @@ enum {ZB_FAIL_ENDPOINT=1,ZB_FAIL_REGISTER,ZB_FAIL_CHANNEL,ZB_FAIL_START,
       ZB_FAIL_PARTITIONS,ZB_FAIL_COEX};
 
 static void unavailable(unsigned failure){
+    motion_armed=false;
     atomic_store(&ready,false);
     formation_requested=false;
     lh_watch_network_ready(false);
@@ -74,6 +78,7 @@ static void finish_network(void)
     esp_err_t err = esp_zb_bdb_close_network();
     if (err == ESP_OK) {
         source_until_us=0;
+        motion_armed=false;
         join_window=(lh_join_window_t){0};
         lh_watch_network_ready(true);
         atomic_store(&startup_failure,0);
@@ -213,6 +218,7 @@ static void zigbee_task(void *arg)
     failure=ZB_FAIL_REGISTER;
     if(esp_zb_device_register(endpoints)!=ESP_OK)goto failed;
     esp_zb_core_action_handler_register(action);
+    esp_zb_aps_data_indication_handler_register(motion_indication);
     failure=ZB_FAIL_CHANNEL;
     if(esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK)!=ESP_OK)goto failed;
     failure=ZB_FAIL_START;
@@ -733,6 +739,8 @@ static bool same_target(uint16_t address,const uint8_t target[8]){
     uint8_t actual[8];char text[17];
     return address && address<0xfff8 && inventory_identity(address,actual,text) && !memcmp(actual,target,8);
 }
+
+#include "zigbee_motion.h"
 
 // The dispatcher has just probed the sender and validated the enabled
 // destination against the saved topology. One call issues at most one write.

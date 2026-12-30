@@ -1,0 +1,146 @@
+#pragma once
+// Private to zigbee.c. The Zigbee lock serializes the two callbacks with
+// admin reads. Neither callback retains an admin buffer or consumes a frame.
+typedef struct {
+    uint16_t count,group,ontime;
+    uint8_t ctrl;
+    bool direct,ambiguous;
+} motion_result_t;
+static struct {
+    uint8_t wire[34],source[8],tsn;
+    int64_t until;
+    motion_result_t result;
+} motion;
+static struct {
+    uint8_t source[8],target[8],src_ep,dst_ep,index,total;
+    bool complete_page;
+    lh_inventory_query_t query;
+    motion_result_t result;
+} motion_table;
+
+static void motion_group(motion_result_t *r,uint16_t group){
+    if(r->group && r->group!=group)r->ambiguous=true;
+    r->group=r->ambiguous?0:group;
+}
+
+static bool motion_network(const uint8_t *wire){
+    uint8_t owner[8],pan[8];
+    if(!atomic_load(&ready) || esp_zb_bdb_is_factory_new())return false;
+    esp_zb_get_long_address(owner);
+    esp_zb_get_extended_pan_id(pan);
+    for(unsigned i=0;i<8;i++)
+        if(owner[i]!=wire[7-i] || pan[i]!=wire[15-i])return false;
+    return true;
+}
+
+static bool motion_indication(esp_zb_apsde_data_ind_t ind){
+    // Pinned SDK APS security status values: secured with link/network key.
+    if(!motion_armed || esp_timer_get_time()>=motion.until || ind.status ||
+       (ind.security_status!=0xab && ind.security_status!=0xac) ||
+       ind.cluster_id!=ESP_ZB_ZCL_CLUSTER_ID_ON_OFF || ind.src_endpoint!=motion.wire[24] ||
+       (ind.profile_id!=ESP_ZB_AF_HA_PROFILE_ID && ind.profile_id!=ESP_ZB_AF_ZLL_PROFILE_ID) ||
+       !ind.asdu || ind.asdu_length!=8 || (ind.asdu[0]&0xef)!=1 ||
+       ind.asdu[2]!=ESP_ZB_ZCL_CMD_ON_OFF_ON_WITH_TIMED_OFF_ID ||
+       !same_target(ind.src_short_addr,motion.source) || !motion_network(motion.wire))return false;
+    uint16_t group=0;
+    if(ind.dst_addr_mode==ESP_ZB_APS_ADDR_MODE_16_GROUP_ENDP_NOT_PRESENT){
+        group=ind.dst_short_addr;
+        if(!group || group>0xfff7)return false;
+    }else if(ind.dst_addr_mode!=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT ||
+             ind.dst_short_addr!=esp_zb_get_short_address())return false;
+    motion_result_t *r=&motion.result;
+    if(r->count && r->group!=group)r->ambiguous=true;
+    motion_group(r,group);
+    if(r->count && motion.tsn==ind.asdu[1])return false;
+    motion.tsn=ind.asdu[1];
+    if(r->count<UINT16_MAX)r->count++;
+    r->ctrl=ind.asdu[3];
+    r->ontime=ind.asdu[4]|((uint16_t)ind.asdu[5]<<8);
+    return false;
+}
+
+static void motion_page(const esp_zb_zdo_binding_table_info_t *page,void *context){
+    if(!lh_inventory_finish(&motion_table.query,esp_timer_get_time(),(uintptr_t)context) ||
+       !page || page->status!=ESP_ZB_ZDP_STATUS_SUCCESS || page->index!=motion_table.index ||
+       (page->index && page->total!=motion_table.total) ||
+       page->index+page->count>page->total || (!page->count && page->total))return;
+    const esp_zb_zdo_binding_table_record_t *entry=page->record;
+    motion_result_t *r=&motion_table.result;
+    for(unsigned i=0;i<page->count;i++){
+        if(!entry)return;
+        if(!memcmp(entry->src_address,motion_table.source,8) && entry->src_endp==motion_table.src_ep &&
+           entry->cluster_id==ESP_ZB_ZCL_CLUSTER_ID_ON_OFF){
+            r->count++;
+            if(entry->dst_addr_mode==ESP_ZB_ZDO_BIND_DST_ADDR_MODE_16_BIT_GROUP){
+                uint16_t group=entry->dst_address.addr_short;
+                if(!group || group>0xfff7)return;
+                motion_group(r,group);
+            }else if(entry->dst_addr_mode==ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED){
+                if(entry->dst_endp==motion_table.dst_ep && !memcmp(entry->dst_address.addr_long,motion_table.target,8))
+                    r->direct=true;
+            }else return;
+        }
+        entry=entry->next;
+    }
+    if(entry)return;
+    motion_table.index+=page->count;
+    motion_table.total=page->total;
+    motion_table.complete_page=true;
+}
+
+static bool motion_read_table(const uint8_t wire[35],bool *locked){
+    // Keep the monotonically increasing callback token even across failed reads.
+    motion_table.result=(motion_result_t){0};
+    motion_table.index=0;
+    motion_table.src_ep=wire[24];
+    motion_table.dst_ep=wire[33];
+    for(unsigned i=0;i<8;i++){
+        motion_table.source[i]=wire[23-i];
+        motion_table.target[i]=wire[32-i];
+    }
+    uint16_t address=esp_zb_address_short_by_ieee(motion_table.source);
+    int64_t deadline=esp_timer_get_time()+15000000LL;
+    do{
+        if(!same_target(address,motion_table.source) || esp_timer_get_time()>=deadline)return false;
+        uintptr_t token=lh_inventory_begin(&motion_table.query,esp_timer_get_time());
+        if(!token)return false;
+        motion_table.query.until_us=deadline;
+        motion_table.complete_page=false;
+        esp_zb_zdo_mgmt_bind_param_t req={.start_index=motion_table.index,.dst_addr=address};
+        esp_zb_zdo_binding_table_req(&req,motion_page,(void *)token);
+        while(lh_inventory_busy(&motion_table.query,esp_timer_get_time())){
+            esp_zb_lock_release();
+            vTaskDelay(pdMS_TO_TICKS(40));
+            *locked=lock_ready();
+            if(!*locked)return false;
+        }
+        if(!motion_table.complete_page || !motion_network(wire) ||
+           !same_target(address,motion_table.source))return false;
+    }while(motion_table.index<motion_table.total);
+    return true;
+}
+
+bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
+    if(!wire || !out || wire[34]>2 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+       !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
+       !lock_ready())return false;
+    bool locked=true,ok=false;
+    const motion_result_t *r=&motion.result;
+    if(!motion_network(wire) || remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()))goto done;
+    if(wire[34]==2){
+        if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
+        r=&motion_table.result;
+    }else if(wire[34]==1){
+        memcpy(motion.wire,wire,34);
+        for(unsigned i=0;i<8;i++)motion.source[i]=wire[23-i];
+        motion.result=(motion_result_t){0};
+        motion.until=esp_timer_get_time()+600000000LL;
+        motion_armed=true;
+    }else if(!motion_armed || memcmp(motion.wire,wire,34))goto done;
+    int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
+        r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");
+    ok=n>0 && n<200;
+done:
+    if(locked)esp_zb_lock_release();
+    return ok;
+}
