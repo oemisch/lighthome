@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "rules.h"
+#include "radio_log.h"
 #include "zigbee_watch.h"
 
 #define TAG "lh-watch"
@@ -63,6 +64,8 @@ typedef struct {
     unsigned head, length;
     uint64_t last_number;
     bool seen_number;
+    uint64_t report_due;
+    uint8_t completed, failed, last_error, failed_phase;
 } watch_t;
 static watch_t watches[WATCH_COUNT];
 static input_t bench_queues[BENCH_COUNT][QUEUE_CAPACITY];
@@ -96,8 +99,35 @@ static bool resolve(watch_t *w, uint16_t *address)
         memcmp(actual, w->ieee, sizeof(actual)) == 0;
 }
 
-static void reset_observation(watch_t *w, const char *reason)
+// One summary per managed slot per 15 seconds, under the existing SDK lock.
+// Keep radio diagnostics independent from admin polling. No addresses or values.
+typedef enum {
+    CYCLE_OK, CYCLE_ADDRESS, CYCLE_TIMEOUT, CYCLE_STALE, CYCLE_STATUS,
+    CYCLE_ATTRIBUTE, CYCLE_AGE, CYCLE_MISMATCH, CYCLE_DISPATCH
+} cycle_result_t;
+
+static void record_cycle(watch_t *w, cycle_result_t result)
 {
+    if (!w->managed || w->probe) return;
+    if (result == CYCLE_OK) {
+        if (w->completed < UINT8_MAX) ++w->completed;
+    } else {
+        if (w->failed < UINT8_MAX) ++w->failed;
+        w->last_error = result;
+        w->failed_phase = w->phase;
+    }
+    uint64_t now = millis();
+    if (now < w->report_due) return;
+    // a = zero-based slot. b = completed, failed, last failure, phase (low byte first).
+    lh_radio_record(LH_ZB_CYCLES, (int)(w-watches),
+        w->completed | (w->failed << 8) | (w->last_error << 16) | (w->failed_phase << 24));
+    w->completed = w->failed = w->last_error = w->failed_phase = 0;
+    w->report_due = now + 15000;
+}
+
+static void reset_observation(watch_t *w, cycle_result_t result, const char *reason)
+{
+    record_cycle(w, result);
     ESP_LOGW(TAG, "%s; requiring fresh baseline", reason);
     if (route_mask & (1u << (w-watches))) clear_route();
     if (w->engine) lh_engine_disconnect(w->engine, 0);
@@ -252,7 +282,7 @@ static void complete_observation(watch_t *w)
 {
     uint64_t now = millis();
     if (now - w->cycle_started > MAX_AGE_MS) {
-        reset_observation(w,"Observation too old");
+        reset_observation(w,CYCLE_AGE,"Observation too old");
         return;
     }
     w->phase = PHASE_IDLE;
@@ -275,13 +305,14 @@ static void complete_observation(watch_t *w)
         }
         w->confirm = false;
         if (!matched) {
-            reset_observation(w,"Command readback differs");
+            reset_observation(w,CYCLE_MISMATCH,"Command readback differs");
             return;
         }
         if (w->bridge_status == LH_WRITE_PENDING) w->bridge_status = LH_WRITE_CONFIRMED;
         ESP_LOGI(TAG, "Command readback confirmed");
     }
 
+    record_cycle(w, CYCLE_OK);
     w->fresh_at = now;
     w->baseline = true;
     w->emitted = false;
@@ -300,7 +331,7 @@ static void complete_observation(watch_t *w)
         lh_engine_event(w->engine, 0, endpoint, 6, ++w->number, 1, now, capture, w);
     }
     if (!w->emitted) drain(w,now);
-    if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,"Could not dispatch command");
+    if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,CYCLE_DISPATCH,"Could not dispatch command");
 }
 
 static void send_read(watch_t *w)
@@ -323,7 +354,7 @@ static void send_read(watch_t *w)
     };
     uint16_t address;
     if (!resolve(w,&address)) {
-        reset_observation(w,"IEEE address not currently resolved");
+        reset_observation(w,CYCLE_ADDRESS,"IEEE address not currently resolved");
         return;
     }
     esp_zb_zcl_read_attr_cmd_t req = {0};
@@ -396,10 +427,10 @@ static void tick(uint8_t index)
         if (!w->waiting && !w->confirm && w->phase==PHASE_IDLE && w->length) {
             w->emitted=false;
             drain(w,now);
-            if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,"Could not dispatch routed command");
+            if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,CYCLE_DISPATCH,"Could not dispatch routed command");
         }
         if (w->waiting && now >= w->deadline) {
-            reset_observation(w,"Read timeout");
+            reset_observation(w,CYCLE_TIMEOUT,"Read timeout");
         }
         if (!w->waiting && w->phase == PHASE_IDLE && now >= w->due) {
             w->cycle_started = now;
@@ -621,7 +652,7 @@ static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message
 
     uint16_t address;
     if (!resolve(w,&address) || address != w->source || millis() >= w->deadline) {
-        reset_observation(w,"Stale response or changed address");
+        reset_observation(w,CYCLE_STALE,"Stale response or changed address");
         return;
     }
     const uint16_t cluster = response->info.cluster;
@@ -631,7 +662,7 @@ static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message
 
     w->waiting = false;
     if (response->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) {
-        reset_observation(w,"Read response failed");
+        reset_observation(w,CYCLE_STATUS,"Read response failed");
         return;
     }
     switch (w->phase) {
@@ -657,7 +688,7 @@ static void read_response(watch_t *w,const esp_zb_zcl_cmd_read_attr_resp_message
     default:
         return;
     }
-    reset_observation(w,"Missing or invalid attribute");
+    reset_observation(w,CYCLE_ATTRIBUTE,"Missing or invalid attribute");
 }
 
 void lh_watch_read_response(const esp_zb_zcl_cmd_read_attr_resp_message_t *response)
@@ -683,6 +714,8 @@ bool lh_watch_managed_configure(unsigned slot,const uint8_t ieee[8],uint8_t endp
     memcpy(w->ieee,ieee,8);
     w->endpoint=endpoint;
     w->profile=selected;
+    w->report_due = 0;
+    w->completed = w->failed = w->last_error = w->failed_phase = 0;
     w->probe=false;w->managed=true;w->active=true;w->reconfigure=true;
     w->bridge_ticket=0;w->bridge_status=LH_WRITE_UNKNOWN;
     w->baseline=false;w->waiting=false;w->confirm=false;w->wheel=0;w->length=0;
@@ -725,7 +758,7 @@ static bool managed_send(unsigned slot,uint64_t stamp,lh_command_t command,dispa
     watch_t *w=&watches[slot];
     if(!w->active || !w->managed || w->probe || !w->baseline || w->confirm || w->waiting ||
        w->phase!=PHASE_IDLE || w->fresh_at!=stamp || millis()-stamp>MAX_AGE_MS) return false;
-    if(!dispatch(w,command,options)){reset_observation(w,"Managed write rejected");return false;}
+    if(!dispatch(w,command,options)){reset_observation(w,CYCLE_DISPATCH,"Managed write rejected");return false;}
     return true;
 }
 bool lh_watch_managed_send(unsigned slot,uint64_t stamp,lh_command_t command)

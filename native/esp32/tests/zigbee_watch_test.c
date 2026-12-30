@@ -6,6 +6,17 @@
 #include <string.h>
 #include "../main/zigbee_watch.h"
 #include "../main/rules.h"
+#include "../main/radio_log.h"
+
+static unsigned reports;
+static int reported_slot, summary;
+void lh_radio_record(lh_radio_event_t event,int slot,int data)
+{
+    assert(event==LH_ZB_CYCLES);
+    ++reports;
+    reported_slot=slot;
+    summary=data;
+}
 
 void *lh_alloc(size_t size, size_t align)
 {
@@ -734,6 +745,19 @@ int main(void)
     assert(lh_watch_managed_configure(15,ieee,1,2));
     assert(!lh_watch_managed_configure(15,ieee,1,1)); // no silent profile takeover
     lh_watch_managed_stop();tick_at(15,100);
+    unsigned previous=reports;
+    assert(lh_watch_managed_configure(10,ieee,1,2));
+    tick_at(10,100);power(1);tick_at(10,100);level(100);
+    assert(reports==previous+1 && reported_slot==10 && summary==1);
+    tick_at(10,2000);power(1);tick_at(10,100);tick_at(10,1500);
+    assert(reports==previous+1);
+    tick_at(10,15000);power(1);tick_at(10,100);level(110);
+    assert(reports==previous+2 && reported_slot==10 && summary==0x02020101);
+    lh_watch_managed_stop();tick_at(10,100);
+    assert(lh_watch_managed_configure(10,ieee,1,2));
+    mapped=false;tick_at(10,100);mapped=true;
+    assert(reports==previous+3 && reported_slot==10 && summary==0x01010100);
+    lh_watch_managed_stop();tick_at(10,100);
     test_rgb();
     test_power_tickets();
     test_plain_level();
