@@ -11,7 +11,7 @@ struct ESPOverview: View {
 
     private var issue: String {
         switch status {
-        case .unavailable: "The hub responded, but app access is paused. Check the access window in ESP Connection."
+        case .unavailable: "The hub responded but couldn’t load devices. Its 20-minute access window may have expired."
         case .credentials: "Reconnect this hub in ESP Connection."
         case .offline: "Check that the hub has power and your iPhone is on the same Wi-Fi."
         default: status.message
@@ -61,10 +61,9 @@ struct ESPOverview: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .refreshable { await load() }
-        .onChange(of: phase) { _, value in
-            if value == .active && status != .checking { generation = UUID() }
+        .task(id: phase == .active ? generation : nil) {
+            if phase == .active { await load() }
         }
-        .task(id: generation) { await load() }
         .sheet(item: $selected) { item in
             NavigationStack {
                 List {

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LightHome hub setup</title>
+<style>body{max-width:48rem;margin:3rem auto;padding:0 1rem;font:17px/1.55 system-ui;color:#23352d}aside,figure{padding:1rem;background:#edf5ee;border-radius:1rem;margin:1rem 0}li{margin-bottom:.8rem}a{color:#165f50}</style>
+<h1>Connect a phone to a hub</h1>
+<aside>Implemented in iOS: setup searches for nearby bridges when the address is empty. A saved hub uses its existing Keychain identity. Devices loads GET /v1/config on entry and foreground. The hub still requires the <a href="MOBILE_PAIRING.md">USB bench procedure</a>. A Matter accessory QR cannot authorize an administrator.</aside>
+<h2>Current limits</h2>
+<p>In main/mobile_https.c the listener and credentials are volatile. The request gate requires trusted time. GET /v1/config in main/mobile_api.c returns saved topology, even outside accessory commissioning when mobile access is valid. It has no room catalog, live brightness or general sensor list. A motion binding describes an assignment. A 503 can also mean a failed configuration read.</p>
+<h2>Proposed first ownership flow</h2>
+<figure>Scan hub label → prove possession → issue phone identity → confirm via mTLS → show devices</figure>
+<ol>
+<li>Provision a unique high-entropy secret and stable device ID per hub. Print the QR privately. Store a salt and verifier in protected storage. Keep the setup secret out of logs, URLs, telemetry and backups. Never accept a generic credential. Existing hubs require an authenticated migration and retain their current owners.</li>
+<li>Use a short physical setup window on an unclaimed unit. Evaluate SoftAP for initial Wi-Fi setup since Bluetooth is disabled in the shipping candidate profile. For a hub on the LAN, Bonjour only suggests addresses. Verify <a href="https://docs.espressif.com/projects/esp-idf/en/latest/esp32c5/api-reference/provisioning/protocomm.html">ESP-IDF protocomm Security 2</a> interoperability with a pinned <a href="https://github.com/espressif/esp-idf-provisioning-ios">iOS provisioning client</a> before adoption. Require SRP6a and AES-GCM, disable fallback, expose only setup, and limit attempts globally across reconnects and restarts. Stop after five failures or two minutes.</li>
+<li>Within the authenticated session check the label ID, deliver the per-hub server trust anchor and DNS SAN, and bind a fresh challenge to a signed CSR. Generate a non-exportable P-256 key on the phone using SecKeyCreateRandomKey. Keep the private key in Keychain. Use a protected per-hub issuer for clientAuth only, separate from the existing offline CA. Reject replay, duplicate claims and concurrent owners. Never transmit a client private key.</li>
+<li>Stage one pending claim, allow only a matching mTLS confirmation, then atomically consume the verifier and enable the owner. Expire unfinished claims safely across reboot. Support per-client revocation, closing existing sessions and invalidating resumption. Additional phones require existing owner approval. Preserve existing SSH, Mac, iOS and Matter identities and routing.</li>
+<li>Start the normal mTLS listener after Wi-Fi and authenticated time are ready. Validate a signed time response bound to a fresh boot nonce using a provisioned verification key and a persistent rollback floor. Fail closed if unavailable. Keep commissioning time authorization separate. Keep certificate chain, hostname, client authorization and validity checks. Never extend the current clock lease silently.</li>
+</ol>
+<h2>Release gates</h2>
+<p>First validate secure boot, encrypted storage and protected keys on a lab board. The current build lacks flash encryption. Test wrong labels, replay, rogue discovery, stale time, revoked clients, failed writes and interrupted migration. Measure minimum internal heap and largest free block under concurrent TLS, HomeKit and Zigbee traffic. Verify wheel latency with a slow peer, reboot recovery and phone reconnect without opening accessory pairing. Do not deploy until these pass.</p>
+</html>

@@ -16,7 +16,12 @@ struct ESPControllerDestination: View {
             if !manageConnection, let activeClient, let activeConnection {
                 ESPPairingView(client: activeClient, connectionID: "\(activeConnection.host):\(activeConnection.port)")
             } else {
-                ESPConnectionForm(host: host, port: port) { connection in
+                ESPConnectionForm(host: host, port: port, onRemove: { removed in
+                    if removed == (try? ESPConnection(host: host, port: port)) {
+                        host = ""
+                        port = 8443
+                    }
+                }) { connection in
                     preferPi = false
                     host = connection.host
                     port = connection.port
@@ -48,17 +53,20 @@ private struct ESPConnectionForm: View {
     @State private var importKind: Import = .serverCertificate
     @State private var importing = false
     @State private var confirmRemoval = false
-    @State private var saved = false
+    @State private var advanced = false
     @State private var hasCredentials = false
     @StateObject private var discovery = BridgeSearch()
     @State private var status: ESPConnectionState = .unconfigured
     @State private var check: Task<Void, Never>?
     @State private var error: String?
+    let onRemove: (ESPConnection) -> Void
     let onSave: (ESPConnection) -> Void
 
-    init(host: String, port: Int, onSave: @escaping (ESPConnection) -> Void) {
+    init(host: String, port: Int, onRemove: @escaping (ESPConnection) -> Void,
+         onSave: @escaping (ESPConnection) -> Void) {
         _host = State(initialValue: host)
         _port = State(initialValue: String(port))
+        self.onRemove = onRemove
         self.onSave = onSave
     }
 
@@ -69,52 +77,60 @@ private struct ESPConnectionForm: View {
 
     var body: some View {
         Form {
-            Section {
-                Button(action: discovery.search) {
-                    Label(discovery.searching ? "Looking nearby…" : "Find a nearby bridge",
-                          systemImage: "house.and.flag")
-                }.disabled(discovery.searching || status == .checking)
-                ForEach(discovery.hosts, id: \.self) { address in
-                    Button {
-                        if host != address { clearImports() }
-                        host = address
-                    } label: {
-                        Label(address, systemImage: "house")
-                    }.disabled(status == .checking)
+            if hasCredentials {
+                Section("Your hub") {
+                    Label(host, systemImage: "house.fill")
+                    Text("This iPhone has saved credentials for this hub.")
                 }
-                if let note = discovery.note {
-                    Text(note).font(.footnote).foregroundStyle(.secondary)
-                }
-                TextField("Host or IP address", text: $host)
-                    .textContentType(.URL).keyboardType(.URL)
-                TextField("HTTPS port", text: $port)
-                    .keyboardType(.numberPad)
-            } header: {
-                Text("ESP Controller")
-            } footer: {
-                Text("Nearby HomeKit bridges suggest an address only. Check it against your ESP certificate. On the ESP USB console, set the clock and run mobile-start. Use mobile-status to check the 20-minute access window.")
             }
+            if !hasCredentials || advanced {
+                Section {
+                    Button(action: discovery.search) {
+                        Label(discovery.searching ? "Looking nearby…" : "Find a nearby bridge",
+                              systemImage: "house.and.flag")
+                    }.disabled(discovery.searching || status == .checking)
+                    ForEach(discovery.hosts, id: \.self) { address in
+                        Button {
+                            if host != address { clearImports() }
+                            host = address
+                        } label: {
+                            Label(address, systemImage: "house")
+                        }.disabled(status == .checking)
+                    }
+                    if let note = discovery.note {
+                        Text(note).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    TextField("Host or IP address", text: $host)
+                        .textContentType(.URL).keyboardType(.URL)
+                    TextField("HTTPS port", text: $port)
+                        .keyboardType(.numberPad)
+                } header: {
+                    Text("ESP Controller")
+                } footer: {
+                    Text("Nearby hubs are suggestions. Use the address on your hub’s certificate. This firmware needs a 20-minute access window opened over USB.")
+                }
 
-            Section {
-                Button(serverCertificate == nil ? "Import Server Trust Certificate…" : "Replace Selected Certificate…",
-                       systemImage: serverCertificate == nil ? "doc.badge.plus" : "checkmark.circle") {
-                    importFile(.serverCertificate)
+                Section {
+                    Button(serverCertificate == nil ? "Import Server Trust Certificate…" : "Replace Selected Certificate…",
+                           systemImage: serverCertificate == nil ? "doc.badge.plus" : "checkmark.circle") {
+                        importFile(.serverCertificate)
+                    }
+                    Button(clientIdentity == nil ? "Import Client Identity…" : "Replace Selected Client Identity…",
+                           systemImage: clientIdentity == nil ? "key" : "checkmark.circle") {
+                        importFile(.clientIdentity)
+                    }
+                    if clientIdentity != nil {
+                        SecureField("PKCS#12 passphrase", text: $passphrase)
+                    }
+
+                } header: {
+                    Text("Mutual TLS")
+                } footer: {
+                    Text("Import a trusted server CA or pinned server certificate and the client’s PKCS#12 identity. LightHome stores the credentials in this device’s Keychain.")
                 }
-                Button(clientIdentity == nil ? "Import Client Identity…" : "Replace Selected Client Identity…",
-                       systemImage: clientIdentity == nil ? "key" : "checkmark.circle") {
-                    importFile(.clientIdentity)
-                }
-                if clientIdentity != nil {
-                    SecureField("PKCS#12 passphrase", text: $passphrase)
-                }
-                if hasCredentials {
-                    Label("Credentials saved for this controller", systemImage: "checkmark.shield")
-                    Button("Remove Saved Credentials", role: .destructive) { confirmRemoval = true }
-                }
-            } header: {
-                Text("Mutual TLS")
-            } footer: {
-                Text("Import a trusted server CA or pinned server certificate and the client’s PKCS#12 identity. LightHome stores the credentials in this device’s Keychain.")
+
+                Button("Save and Connect") { save() }
+                    .disabled(connection == nil || serverCertificate == nil || clientIdentity == nil || status == .checking)
             }
 
             Section("Connection") {
@@ -131,13 +147,24 @@ private struct ESPConnectionForm: View {
                 }
             }
 
-            Button("Save ESP Connection") { save() }
-                .disabled(connection == nil || serverCertificate == nil || clientIdentity == nil)
+            if hasCredentials {
+                Button(advanced ? "Hide Connection Details" : "Manage Connection") { advanced.toggle() }
+                if advanced {
+                    Button("Remove Saved Credentials", role: .destructive) { confirmRemoval = true }
+                }
+            }
         }
         .autocorrectionDisabled()
         .textInputAutocapitalization(.never)
-        .onAppear(perform: refreshCredentials)
-        .onChange(of: connection) { _, _ in refreshCredentials() }
+        .onAppear {
+            refreshCredentials()
+            if host.isEmpty { discovery.search() }
+            else if hasCredentials { verify(selectHub: false) }
+        }
+        .onChange(of: connection) { _, _ in
+            clearImports()
+            refreshCredentials()
+        }
         .onDisappear {
             check?.cancel()
             discovery.stop()
@@ -149,12 +176,12 @@ private struct ESPConnectionForm: View {
             Button("Remove Credentials", role: .destructive) { removeCredentials() }
         }
         .alert("ESP Connection", isPresented: Binding(
-            get: { error != nil || saved },
-            set: { if !$0 { error = nil; saved = false } }
+            get: { error != nil },
+            set: { if !$0 { error = nil } }
         )) {
-            Button("OK") { error = nil; saved = false }
+            Button("OK") { error = nil }
         } message: {
-            Text(error ?? "Connection saved. Open Pair with ESP to scan an accessory.")
+            Text(error ?? "")
         }
     }
 
@@ -193,14 +220,15 @@ private struct ESPConnectionForm: View {
                                     clientPKCS12: clientIdentity, passphrase: passphrase)
             clearImports()
             refreshCredentials()
+            advanced = false
             onSave(connection)
-            saved = true
+            verify(selectHub: false)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    private func verify() {
+    private func verify(selectHub: Bool = true) {
         guard let connection, hasCredentials else { return }
         check?.cancel()
         status = .checking
@@ -209,7 +237,7 @@ private struct ESPConnectionForm: View {
                 try await ESPClient(connection: connection).revision()
             }
             guard !Task.isCancelled, self.connection == connection else { return }
-            if result == .connected { onSave(connection) }
+            if selectHub && result == .connected { onSave(connection) }
             status = result
         }
     }
@@ -224,6 +252,8 @@ private struct ESPConnectionForm: View {
         guard let connection else { return }
         do {
             try ESPCredentials.remove(for: connection)
+            onRemove(connection)
+            clearImports()
             refreshCredentials()
         } catch {
             self.error = error.localizedDescription
@@ -239,7 +269,7 @@ private struct ESPConnectionForm: View {
     private enum ImportError: Error { case unreadable }
 }
 
-// User-initiated Bonjour lookup on the main run loop. No HTTP, Keychain
+// Setup-only Bonjour lookup on the main run loop. No HTTP, Keychain
 // writes, pairing or automatic selection takes place during discovery.
 @MainActor
 private final class BridgeSearch: NSObject, ObservableObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
