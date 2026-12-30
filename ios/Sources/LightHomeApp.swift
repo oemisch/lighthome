@@ -13,6 +13,14 @@ private enum AppTab: Hashable {
 
 struct MobileDashboard: View {
     @State private var session = MobileSession()
+    @AppStorage("esp.controller.host") private var espHost = ""
+    @AppStorage("esp.controller.port") private var espPort = 8443
+    @AppStorage("devices.preferPi") private var preferPi = false
+
+    private var esp: ESPConnection? {
+        guard !session.demo, !preferPi else { return nil }
+        return try? ESPConnection(host: espHost, port: espPort)
+    }
     @State private var showAddDevice = false
     @State private var pendingDevice: DeviceRegistration?
     @State private var pairingDevice: MatterPairingTarget?
@@ -29,7 +37,11 @@ struct MobileDashboard: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .primaryAction) {
-                            if session.busy {
+                            if esp != nil {
+                                NavigationLink { ESPControllerDestination(manageConnection: true) } label: {
+                                    Label("ESP Connection", systemImage: "gearshape")
+                                }
+                            } else if session.busy {
                                 ProgressView().accessibilityLabel("Connecting")
                             } else {
                                 if session.configuration != nil {
@@ -42,7 +54,7 @@ struct MobileDashboard: View {
                                         Label("Pair with ESP", systemImage: "qrcode.viewfinder")
                                     }
                                 }
-                                if session.demo || session.connection.complete {
+                                if session.demo || (esp == nil && session.connection.complete) {
                                     Button("Refresh", systemImage: "arrow.clockwise") {
                                         session.perform { try await session.load() }
                                     }
@@ -57,7 +69,9 @@ struct MobileDashboard: View {
 
             NavigationStack {
                 Group {
-                    if session.configuration != nil {
+                    if esp != nil {
+                        ContentUnavailableView("Warmth is available on Pi only", systemImage: "sun.max")
+                    } else if session.configuration != nil {
                         ColorProfileView(profile: $session.profile, reset: $session.resetProfile) {
                             session.perform { try await session.previewProfile() }
                         }.disabled(session.busy)
@@ -74,6 +88,15 @@ struct MobileDashboard: View {
 
             NavigationStack {
                 List {
+                    if !session.demo && !espHost.isEmpty && session.connection.complete {
+                        Picker("Show devices from", selection: $preferPi) {
+                            Text("LightHome ESP").tag(false)
+                            Text("Raspberry Pi").tag(true)
+                        }
+                        .onChange(of: preferPi) { _, selected in
+                            if selected { session.perform { try await session.load() } }
+                        }
+                    }
                     Section("ESP Controller") {
                         NavigationLink {
                             ESPControllerDestination(manageConnection: true)
@@ -86,6 +109,7 @@ struct MobileDashboard: View {
                         NavigationLink {
                             ConnectionForm(draft: session.connection, busy: session.busy) { connection in
                                 tab = .devices
+                                preferPi = true
                                 session.connect(connection)
                             }.navigationTitle("SSH Connection")
                         } label: { Label("SSH Connection", systemImage: "network") }
@@ -124,7 +148,7 @@ struct MobileDashboard: View {
         }
         .tint(Color(red: 0.65, green: 0.32, blue: 0.08))
         .task {
-            if session.demo || session.connection.complete {
+            if session.demo || (esp == nil && session.connection.complete) {
                 session.perform {
                     try await session.load()
                     if session.demo {
@@ -228,7 +252,9 @@ struct MobileDashboard: View {
     }
 
     @ViewBuilder private var devices: some View {
-        if let status = session.status {
+        if let esp {
+            ESPOverview(connection: esp).id(esp)
+        } else if let status = session.status {
             HomeOverview(status: status, configuration: session.configuration, demo: session.demo) {
                 tab = .color
             }
@@ -239,9 +265,9 @@ struct MobileDashboard: View {
             ContentUnavailableView {
                 Label("Connect to LightHome", systemImage: "lightbulb")
             } description: {
-                Text("Pair new devices with an ESP controller or manage your lighting on a Raspberry Pi.")
+                Text("Connect to your hub to see its devices and assignments.")
             } actions: {
-                NavigationLink("Pair with ESP") { ESPControllerDestination() }
+                NavigationLink("Connect to ESP") { ESPControllerDestination(manageConnection: true) }
                     .buttonStyle(.borderedProminent)
                 Button("Pi Connection Settings") { tab = .settings }
                 Button("Try Demo") {

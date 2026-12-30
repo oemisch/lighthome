@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Security
 
-struct ESPConnection: Equatable, Codable {
+struct ESPConnection: Hashable, Codable {
     let host: String
     let port: Int
 
@@ -303,7 +303,8 @@ final class ESPClient {
 
     func applyRegistration(_ plan: ESPRegistrationPlan) async throws -> String {
         let expected = try plan.nextRevision()
-        let result: ESPRevisionResponse = try await post("/v1/register/apply",
+        struct Receipt: Decodable { let revision: String }
+        let result: Receipt = try await post("/v1/register/apply",
             body: ApplyPayload(revision: plan.revision, digest: plan.digest))
         guard result.revision == String(expected) else {
             throw ESPClientError.invalidResponse

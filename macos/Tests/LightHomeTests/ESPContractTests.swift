@@ -201,3 +201,33 @@ extension ESPContractTests {
         }
     }
 }
+
+extension ESPContractTests {
+    func testInventoryIncludesDisabledAndFutureRoles() throws {
+        let items = try ESPInventory(topology(enabled: false)).items
+        XCTAssertEqual(items.map(\.kind), [.lamp, .unknown, .outlet])
+        XCTAssertEqual(items.map(\.enabled), [false, true, true])
+        XCTAssertThrowsError(try ESPInventory(topology("01")))
+    }
+
+    func testSavedMotionAndDimmerTargets() throws {
+        let json = #"""
+        {"revision":"8","topology":{"lamps":[
+          {"id":"desk-light","peer":{"type":"zigbee"},"endpoint":1,"profile":"white",
+           "motionGroupZero":{"endpoint":1,"timeoutSeconds":60}}
+        ],"wheels":[{"id":"desk-wheel","positions":[{},{"dim":["desk-light"],"power":["desk-light"]}]}]}}
+        """#
+        let items = try ESPInventory(decoder.decode(ESPRevisionResponse.self, from: Data(json.utf8))).items
+        XCTAssertEqual(items.map(\.kind), [.lamp, .sensor, .dimmer])
+        XCTAssertEqual(items.last?.details, ["2 · Desk Light"])
+        XCTAssertTrue(items[1].details.contains("Timer: 60 seconds"))
+        let duplicate = json.replacingOccurrences(of: "desk-wheel", with: "desk-light")
+        XCTAssertThrowsError(try ESPInventory(decoder.decode(ESPRevisionResponse.self, from: Data(duplicate.utf8))))
+    }
+
+    func testMissingTopologyIsNotAnEmptyHub() throws {
+        let empty = Data(#"{"revision":"0","topology":null}"#.utf8)
+        XCTAssertTrue(try ESPInventory(decoder.decode(ESPRevisionResponse.self, from: empty)).items.isEmpty)
+        XCTAssertThrowsError(try decoder.decode(ESPRevisionResponse.self, from: Data(#"{"revision":"0"}"#.utf8)))
+    }
+}

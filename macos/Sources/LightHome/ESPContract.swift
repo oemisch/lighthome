@@ -119,8 +119,28 @@ struct ESPRevisionResponse: Decodable {
     let revision: String
     let topology: Topology?
 
+    private enum CodingKeys: CodingKey { case revision, manual11, topology }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try values.decode(String.self, forKey: .revision)
+        manual11 = try values.decodeIfPresent(Bool.self, forKey: .manual11)
+        // Explicit null means an empty hub. Missing topology is a broken response.
+        topology = try values.decode(Topology?.self, forKey: .topology)
+    }
+
     struct Topology: Decodable {
         let lamps: [Lamp]
+        let wheels: [Wheel]?
+
+        struct Wheel: Decodable {
+            let id: String
+            let positions: [Position]?
+            struct Position: Decodable {
+                let dim: [String]?
+                let power: [String]?
+            }
+        }
 
         struct Lamp: Decodable {
             let id: String
@@ -128,6 +148,12 @@ struct ESPRevisionResponse: Decodable {
             let endpoint: Int
             let profile: ESPProfile
             let enabled: Bool?
+            let appleHome: Bool?
+            let motionGroupZero: Motion?
+
+            struct Motion: Decodable {
+                let timeoutSeconds: Int
+            }
 
             struct Peer: Decodable {
                 let type: String
@@ -266,5 +292,62 @@ struct ESPManualPair: Encodable {
         }
         manual = digits
         self.id = id
+    }
+}
+
+/// GET /v1/config describes saved roles. It has no room, power or reachability data.
+struct ESPInventory: Sendable {
+    struct Item: Identifiable, Sendable {
+        enum Kind: String, Sendable { case lamp, outlet, dimmer, sensor, unknown }
+        let id: String
+        let name: String
+        let kind: Kind
+        let subtitle: String
+        let enabled: Bool
+        let details: [String]
+    }
+
+    let items: [Item]
+
+    init(_ response: ESPRevisionResponse) throws {
+        guard let revision = UInt64(response.revision), String(revision) == response.revision else {
+            throw ESPClientError.invalidResponse
+        }
+        let lamps = response.topology?.lamps ?? []
+        let wheels = response.topology?.wheels ?? []
+        let names = lamps.map(\.id) + wheels.map(\.id)
+        guard Set(names).count == names.count, !names.contains("") else { throw ESPClientError.invalidResponse }
+        func title(_ id: String) -> String {
+            id.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        var entries = [Item]()
+        for lamp in lamps {
+            let kind: Item.Kind = switch lamp.profile {
+            case .white, .level, .rgb: .lamp
+            case .outlet: .outlet
+            default: .unknown
+            }
+            let network = ["tradfri": "TRÅDFRI", "matter": "Matter", "zigbee": "Zigbee"][lamp.peer.type]
+            var details = [network ?? "Other connection"]
+            if lamp.appleHome == true { details.append("Shared through the HomeKit bridge") }
+            entries.append(Item(id: lamp.id, name: title(lamp.id), kind: kind,
+                                subtitle: lamp.profile.title, enabled: lamp.enabled ?? true, details: details))
+            if let motion = lamp.motionGroupZero {
+                entries.append(Item(id: "motion:" + lamp.id, name: "Motion sensor", kind: .sensor,
+                                    subtitle: title(lamp.id), enabled: lamp.enabled ?? true,
+                                    details: ["Zigbee", "Assigned to " + title(lamp.id),
+                                              "Timer: \(motion.timeoutSeconds) seconds"]))
+            }
+        }
+        for wheel in wheels {
+            let positions = (wheel.positions ?? []).enumerated().compactMap { index, position -> String? in
+                let targets = Set((position.dim ?? []) + (position.power ?? []))
+                guard !targets.isEmpty else { return nil }
+                return "\(index + 1) · " + targets.sorted().map(title).joined(separator: ", ")
+            }
+            entries.append(Item(id: wheel.id, name: title(wheel.id), kind: .dimmer, subtitle: "Dimmer",
+                                enabled: true, details: positions))
+        }
+        items = entries
     }
 }

@@ -7,6 +7,7 @@ struct ESPControllerDestination: View {
 
     @AppStorage("esp.controller.host") private var host = ""
     @AppStorage("esp.controller.port") private var port = 8443
+    @AppStorage("devices.preferPi") private var preferPi = false
     @State private var activeClient: ESPClient?
     @State private var activeConnection: ESPConnection?
 
@@ -16,6 +17,7 @@ struct ESPControllerDestination: View {
                 ESPPairingView(client: activeClient, connectionID: "\(activeConnection.host):\(activeConnection.port)")
             } else {
                 ESPConnectionForm(host: host, port: port) { connection in
+                    preferPi = false
                     host = connection.host
                     port = connection.port
                     loadClient()
@@ -207,6 +209,7 @@ private struct ESPConnectionForm: View {
                 try await ESPClient(connection: connection).revision()
             }
             guard !Task.isCancelled, self.connection == connection else { return }
+            if result == .connected { onSave(connection) }
             status = result
         }
     }
