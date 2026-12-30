@@ -463,3 +463,23 @@ classes 0, 1 and 2 mean coordinator, other unicast and broadcast. The
 group is the little-endian APS group field decoded as a number, including
 zero if transmitted. Only group delivery mode identifies a group. No
 command arguments or raw addresses are returned.
+
+### Optional local motion for group zero
+
+Only after observing a matching group-addressed On With Timed Off command
+to group zero, add a field like `"motionGroupZero":{"ieee":"0000000000000002","endpoint":1,"timeoutSeconds":180}`
+to the direct Zigbee lamp in a reviewed topology. Use the sender IEEE and
+endpoint. Follow the normal plan, apply, rebind and restart procedure.
+Remove the field using the same procedure before reverting to older software.
+
+One rule is supported. It requires the enabled lamp to be the sender's
+parent router. The managed bridge refreshes the child mapping and requires
+authenticated forwarding by that router after a lamp counter baseline.
+Only fresh, unambiguous timed commands with control byte zero qualify.
+Network authentication is shared and does not prove individual identity.
+No binding or group membership changes. While active, only matching
+`air-read` and `air-header` diagnostics are available for this receiver.
+
+The timeout is 30–3600 seconds. Motion extends the local timer. A lamp
+already on at first motion stays under manual control. Manual off cancels
+the timer when observed. Restart clears timers without switching the lamp.

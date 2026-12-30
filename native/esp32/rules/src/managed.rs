@@ -29,6 +29,7 @@ unsafe extern "C"{
     fn lh_zigbee_managed_snapshot(slot:u32,out:*mut ZbReading)->bool;
     fn lh_zigbee_managed_send(slot:u32,stamp:u64,cmd:crate::ffi::WireCommand)->bool;
     fn lh_zigbee_managed_stop();
+    fn lh_motion_poll(ieee:*const u8,endpoint:u8,source:*const u8,src_ep:u8)->bool;
     fn lh_wifi_ready()->bool;
     fn lh_thread_route_hint(address:*const u8)->i32;
     fn lh_wifi_scope()->u32;
@@ -352,10 +353,17 @@ async fn matter_lane<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,lamp
         Timer::after_secs(backoff.next()).await;
     }
 }
-async fn zigbee_lane(slot:usize,lamp:&Lamp,ieee:[u8;8],lane:&RefCell<Lane>,read_only:bool){
+async fn zigbee_lane(slot:usize,lamp:&Lamp,ieee:[u8;8],lane:&RefCell<Lane>,read_only:bool,automatic:bool){
+    let sensor=lamp.motion.filter(|_|automatic && !read_only);
+    let mut timer=crate::motion::Timer::default();
     loop{
         if !unsafe{lh_zigbee_managed_configure(slot as u32,ieee.as_ptr(),lamp.endpoint as u8,lamp.profile.wire())}{
             lane.borrow_mut().invalidate();Timer::after_secs(2).await;continue;
+        }
+        if let Some(src)=sensor {
+            if unsafe{lh_motion_poll(ieee.as_ptr(),lamp.endpoint as u8,src.ieee.as_ptr(),src.endpoint)} {
+                timer.motion(now_ms(),src.seconds);
+            }
         }
         let mut read=ZbReading::default();
         if !unsafe{lh_zigbee_managed_snapshot(slot as u32,&mut read)} || read.valid==0 {
@@ -373,12 +381,21 @@ async fn zigbee_lane(slot:usize,lamp:&Lamp,ieee:[u8;8],lane:&RefCell<Lane>,read_
                 // A new physical observation overtook the queued decision.
                 l.invalidate();
             }
-            l.publish(reading,read.stamp);l.pending.take()
+            l.publish(reading,read.stamp);
+            if let Some(cmd)=l.pending.take(){
+                if matches!(cmd,Command::Power(_)|Command::Level(_)){timer=crate::motion::Timer::default();}
+                Some(cmd)
+            }else{
+                sensor.and_then(|src|timer.decide(now_ms(),src.seconds,reading.on)).map(Command::Power)
+            }
         };
         if let Some(cmd)=command {
             if read_only {lane.borrow_mut().invalidate();continue;}
             lane.borrow_mut().busy=true;
-            if !unsafe{lh_zigbee_managed_send(slot as u32,read.stamp,cmd.into())}{lane.borrow_mut().invalidate();}
+            if !unsafe{lh_zigbee_managed_send(slot as u32,read.stamp,cmd.into())}{
+                timer=crate::motion::Timer::default();
+                lane.borrow_mut().invalidate();
+            }
         }
         lane_idle(lane,100).await;
     }
@@ -606,7 +623,7 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
     let config = if monitor {
         Config {
             lamps: vec![Lamp {
-                id: "monitor".into(), endpoint: r.endpoint, enabled: true,
+                motion:None, id: "monitor".into(), endpoint: r.endpoint, enabled: true,
                 peer: Peer::Matter(MatterPeer {
                     node: r.peer_node, ip: Ipv6Addr::from(r.address), port: r.port,
                 }),
@@ -667,7 +684,7 @@ pub(super) async fn run<C:Crypto>(matter:&Matter<'_>,crypto:&C,index:NonZeroU8,r
         if !lamp.enabled{continue;}
         match lamp.peer{
             Peer::Tradfri(id)=>tasks.push(Box::pin(hub.as_ref().ok_or(-30)?.run(i as u32,id,lamp.profile,&lanes[i],read_only))),
-            Peer::Zigbee(ieee)=>tasks.push(Box::pin(zigbee_lane(i,lamp,ieee,&lanes[i],read_only))),
+            Peer::Zigbee(ieee)=>tasks.push(Box::pin(zigbee_lane(i,lamp,ieee,&lanes[i],read_only,policy.resume_bridge(passive,true)))),
             Peer::Matter(peer)=>tasks.push(Box::pin(matter_lane(matter,crypto,index,lamp,peer,&lanes[i],&connecting,policy,r.target_node))),
         }
     }

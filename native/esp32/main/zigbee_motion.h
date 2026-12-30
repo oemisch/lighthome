@@ -135,6 +135,8 @@ static void router_page(const esp_zb_zdo_mgmt_lqi_rsp_t *page,void *context){
     router_view.complete=true;
 }
 
+#include "motion_route.h"
+
 static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200],int64_t deadline){
     if(lh_inventory_busy(&router_view.query,esp_timer_get_time()))return false;
     router_view.index=0;
@@ -253,6 +255,13 @@ bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],
     bool locked=true,ok=false;
     const motion_result_t *r=&motion.result;
     if(!motion_network(wire) || remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()))goto done;
+    if(motion_route.active){
+        if(op!=30 || !motion_armed || !motion.child || memcmp(motion.wire,wire,34) ||
+           esp_timer_get_time()>=motion_route.expires)goto done;
+        if(wire[34]==8)ok=air_read(out);
+        if(wire[34]==9)ok=air_header(out);
+        goto done;
+    }
     if(op!=30 && (wire[34]!=4 || (op!=34 && op!=35)))goto done;
     if(op==35){
         if(!sink_apply(wire,revision,&locked))goto done;

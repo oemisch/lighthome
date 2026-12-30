@@ -1260,6 +1260,7 @@ uint8_t lh_zigbee_bridge_rgb_status(uint32_t slot,const uint8_t *ieee,uint8_t en
 
 void lh_zigbee_managed_stop(void){
     if(atomic_load(&sdk_running)&&esp_zb_lock_acquire(portMAX_DELAY)){
+        motion_route_stop();
         lh_watch_managed_stop();
         esp_zb_lock_release();
     }

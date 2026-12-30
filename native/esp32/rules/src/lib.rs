@@ -8,6 +8,7 @@ mod peer_journal;
 #[cfg(any(test,feature="matter-firmware"))]
 mod cancel_poll;
 pub mod config;
+pub mod motion;
 pub mod gateway_codec;
 mod gateway_coap;
 #[cfg(any(test,feature="matter-firmware"))]

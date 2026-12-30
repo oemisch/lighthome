@@ -63,7 +63,7 @@ static inline void lh_motion_header(lh_motion_header_t *r,const uint8_t *p,size_
 typedef struct {
     uint16_t count,group,ontime;
     uint8_t ctrl,tsn;
-    bool ambiguous;
+    bool ambiguous,grouped;
 } lh_motion_air_t;
 
 // Only authenticated network payloads enter this parser. Never dispatch
@@ -77,15 +77,35 @@ static inline __attribute__((always_inline)) void lh_motion_aps(lh_motion_air_t 
     uint16_t profile=lh_frame_u16(p+i+2);
     if(profile!=0x0104 && profile!=0xc05e)return;
     uint16_t group=mode==3?lh_frame_u16(p+1):0;
-    if(mode==3 && (!group || group>0xfff7 || destination<0xfff8))return;
+    if(mode==3 && (group>0xfff7 || destination<0xfff8))return;
     if(mode==0 && destination!=0)return;
     const uint8_t *z=p+i+6;
     if((z[0]&0xef)!=1 || z[2]!=0x42)return;
-    if(r->count && r->group!=group){r->ambiguous=true;r->group=0;}
+    if(r->count && (r->group!=group || r->grouped!=(mode==3))){r->ambiguous=true;r->group=0;}
     if(r->count && r->tsn==z[1])return;
     if(r->count<UINT16_MAX)r->count++;
     r->group=r->ambiguous?0:group;
+    r->grouped=mode==3;
     r->tsn=z[1];
     r->ctrl=z[3];
     r->ontime=lh_frame_u16(z+4);
+}
+
+// A group-zero event must be forwarded by the selected router, with a
+// counter newer than a verified lamp baseline on this boot. The register
+// is per transmitting hop and shared with its ordinary read responses.
+typedef struct {
+    uint32_t highest;
+    uint8_t sequence;
+    bool anchored;
+} lh_motion_counter_t;
+
+static inline bool lh_motion_forward(lh_motion_counter_t *c,uint32_t frame,uint8_t sequence,bool control){
+    if(!c->anchored){
+        if(control)*c=(lh_motion_counter_t){frame,sequence,true};
+        return false;
+    }
+    if(sequence!=c->sequence || frame<=c->highest)return false;
+    c->highest=frame;
+    return !control;
 }

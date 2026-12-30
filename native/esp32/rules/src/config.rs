@@ -24,7 +24,7 @@ pub struct MatterPeer { pub node:u64, pub ip:Ipv6Addr, pub port:u16 }
 pub enum Peer { Zigbee([u8;8]), Matter(MatterPeer), Tradfri(u32) }
 
 #[derive(Clone, Debug)]
-pub struct Lamp { pub id:String, pub peer:Peer, pub endpoint:u16, pub profile:Profile, pub enabled:bool, pub apple_home:bool, pub bridge_endpoint:Option<u16> }
+pub struct Lamp { pub motion:Option<crate::motion::Source>, pub id:String, pub peer:Peer, pub endpoint:u16, pub profile:Profile, pub enabled:bool, pub apple_home:bool, pub bridge_endpoint:Option<u16> }
 #[derive(Clone)]
 pub struct Wheel { pub id:String, pub peer:MatterPeer, pub positions:[Position;3] }
 pub struct Config { pub lamps:Vec<Lamp>, pub wheels:Vec<Wheel>, pub curve:ColorCurve }
@@ -34,7 +34,11 @@ pub struct Config { pub lamps:Vec<Lamp>, pub wheels:Vec<Wheel>, pub curve:ColorC
 struct RawConfig { lamps:Vec<RawLamp>, wheels:Vec<RawWheel>, #[serde(default)] color_profile:RawCurve }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
+struct RawMotion { ieee:String, endpoint:u8, timeout_seconds:u16 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
 struct RawLamp {
+    #[serde(default)] motion_group_zero:Option<RawMotion>,
     id:String, peer:RawPeer, endpoint:u16, profile:Profile,
     #[serde(default="yes")] enabled:bool,
     #[serde(default)] apple_home:bool,
@@ -261,8 +265,17 @@ impl Config {
             if raw.apple_home && !matches!(peer,Peer::Zigbee(_)) {
                 return Err("appleHome requires a direct Zigbee lamp");
             }
-            lamps.push(Lamp{id:raw.id,peer,endpoint:raw.endpoint,profile:raw.profile,
+            let motion=if let Some(source)=raw.motion_group_zero {
+                if !matches!(peer,Peer::Zigbee(_)) || raw.profile==Profile::Outlet ||
+                    !(1..=240).contains(&source.endpoint) || !(30..=3600).contains(&source.timeout_seconds) ||
+                    lamps.iter().any(|l|l.motion.is_some()) {return Err("invalid motion receiver");}
+                Some(crate::motion::Source{ieee:ieee(&source.ieee)?,endpoint:source.endpoint,seconds:source.timeout_seconds})
+            }else{None};
+            lamps.push(Lamp{motion,id:raw.id,peer,endpoint:raw.endpoint,profile:raw.profile,
                 enabled:raw.enabled,apple_home:raw.apple_home,bridge_endpoint:raw.bridge_endpoint});
+        }
+        if let Some(source)=lamps.iter().find_map(|l|l.motion) {
+            if lamps.iter().any(|l|l.peer==Peer::Zigbee(source.ieee)){return Err("motion source is a lamp");}
         }
         bridge_projection::validate_explicit_mappings(&lamps)?;
         let mut wheels:Vec<Wheel>=Vec::new();
