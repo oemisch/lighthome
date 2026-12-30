@@ -87,8 +87,8 @@ private struct ESPConnectionForm: View {
                     Text("This iPhone has saved credentials for this hub.")
                 }
             }
-            #if DEBUG
-            if !hasCredentials {
+            #if DEBUG || LIGHTHOME_INTERNAL_TEST
+            if !hasCredentials || advanced {
                 Section {
                     Button("Scan Hub Label", systemImage: "qrcode.viewfinder") {
                         Task { await openHubScanner() }
