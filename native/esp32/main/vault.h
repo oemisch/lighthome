@@ -37,3 +37,7 @@ bool lh_remote_resume(uint64_t revision);
 // Private to homekit_store.c. A single device-bound authenticated snapshot.
 int lh_homekit_vault_load(uint8_t *out,size_t cap);
 bool lh_homekit_vault_save(const uint8_t *data,size_t len);
+
+// Dedicated create-only first-claim tombstone. No reset or replacement API.
+bool lh_claim_unused(void);
+bool lh_claim_mark_used(void);

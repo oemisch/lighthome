@@ -94,7 +94,7 @@ enum ESPCredentials {
     }
 
     static func save(for connection: ESPConnection, serverCertificate: Data,
-                     clientPKCS12: Data, passphrase: String) throws {
+                     clientPKCS12: Data, passphrase: String, createOnly: Bool = false) throws {
         let certificate = try certificate(from: serverCertificate)
         _ = try importIdentity(clientPKCS12, passphrase: passphrase)
         // Keep the entire credential replacement atomic. Keychain encrypts
@@ -103,7 +103,7 @@ enum ESPCredentials {
                             pkcs12: clientPKCS12, passphrase: passphrase)
         let item = query(connection)
         let values = [kSecValueData as String: try JSONEncoder().encode(stored)]
-        let updated = SecItemUpdate(item as CFDictionary, values as CFDictionary)
+        let updated = createOnly ? errSecItemNotFound : SecItemUpdate(item as CFDictionary, values as CFDictionary)
         if updated == errSecItemNotFound {
             var added = item.merging(values) { _, rhs in rhs }
             added[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -460,13 +460,21 @@ final class ESPClient {
 // URLCredentialStorage entry or follows an HTTP redirect.
 private final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let connection: ESPConnection
-    private let material: ESPCredentials.TLSMaterial
+    private let material: ESPCredentials.TLSMaterial?
+    private let anchor: SecCertificate
     private var verifiedServer = false
     private var offeredIdentity = false
 
     init(connection: ESPConnection, material: ESPCredentials.TLSMaterial) {
         self.connection = connection
         self.material = material
+        anchor = material.anchor
+    }
+
+    init(setup: ESPConnection, leaf: SecCertificate) {
+        connection = setup
+        material = nil
+        anchor = leaf
     }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -500,17 +508,18 @@ private final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Se
             verifiedServer = false
             guard let trust = space.serverTrust,
                   SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, connection.host as CFString)) == errSecSuccess,
-                  SecTrustSetAnchorCertificates(trust, [material.anchor] as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificates(trust, [anchor] as CFArray) == errSecSuccess,
                   SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
                   SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
-                  SecTrustEvaluateWithError(trust, nil) else {
+                  SecTrustEvaluateWithError(trust, nil),
+                  material != nil || (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first == anchor else {
                 done(.cancelAuthenticationChallenge, nil)
                 return
             }
             verifiedServer = true
             done(.useCredential, URLCredential(trust: trust))
         case NSURLAuthenticationMethodClientCertificate:
-            guard verifiedServer, !offeredIdentity else {
+            guard let material, verifiedServer, !offeredIdentity else {
                 done(.cancelAuthenticationChallenge, nil)
                 return
             }
@@ -523,3 +532,78 @@ private final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Se
         }
     }
 }
+
+#if os(iOS)
+/// The label is a physical trust anchor. Never accept this data from Bonjour or a URL.
+struct HubLabel {
+    let host: String
+    let port: Int
+    private let leaf: SecCertificate
+    private let bearer: String
+    private let password: String
+
+    init(scan: String) throws {
+        guard scan.utf8.count <= 2300 else { throw ESPClientError.invalidInput }
+        let fields = scan.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 6, fields[0] == "LH1",
+              let host = ESPAddressHint.host(fields[1]), host == fields[1],
+              let port = Int(fields[2]), String(port) == fields[2], (49152...65535).contains(port),
+              let der = Data(base64Encoded: fields[3]), der.count <= 1536,
+              let leaf = SecCertificateCreateWithData(nil, der as CFData),
+              SecCertificateCopyData(leaf) as Data == der,
+              fields[4] != fields[5],
+              fields.suffix(2).allSatisfy({ field in
+                  field.utf8.count == 64 && field.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+              }) else { throw ESPClientError.invalidInput }
+        self.host = host
+        self.port = port
+        self.leaf = leaf
+        bearer = fields[4]
+        password = fields[5]
+    }
+
+    func claim() async throws -> ESPConnection {
+        let target = try ESPConnection(host: host)
+        try await redeem(at: ESPConnection(host: host, port: port), for: target)
+        return target
+    }
+
+    // Separate addresses permit isolated loopback integration tests.
+    func redeem(at setup: ESPConnection, for target: ESPConnection) async throws {
+        #if targetEnvironment(simulator)
+        let loopback = setup.host == "127.0.0.1"
+        #else
+        let loopback = false
+        #endif
+        guard setup.host == target.host, setup.port == port, (loopback || (setup.host == host && target.port == 8443)),
+              !ESPCredentials.contains(for: target) else {
+            throw ESPClientError.invalidInput
+        }
+        let url = try setup.url(path: "/setup/claim")
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        config.timeoutIntervalForResource = 15
+        let session = URLSession(configuration: config, delegate: TLSDelegate(setup: setup, leaf: leaf),
+                                 delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, result) = try await session.bytes(for: request)
+        guard let response = result as? HTTPURLResponse, response.url == url,
+              response.statusCode == 200, response.mimeType == "application/x-pkcs12",
+              (1...4096).contains(response.expectedContentLength) else { throw ESPClientError.invalidResponse }
+        var archive = Data()
+        for try await byte in bytes {
+            guard archive.count < 4096 else { throw ESPClientError.invalidResponse }
+            archive.append(byte)
+        }
+        guard archive.count == response.expectedContentLength else { throw ESPClientError.invalidResponse }
+        try ESPCredentials.save(for: target, serverCertificate: SecCertificateCopyData(leaf) as Data,
+                                clientPKCS12: archive, passphrase: password, createOnly: true)
+    }
+}
+#endif

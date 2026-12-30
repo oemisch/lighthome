@@ -19,7 +19,7 @@
 	<key>CFBundleVersion</key>
 	<string>2</string>
 	<key>NSCameraUsageDescription</key>
-	<string>LightHome uses the camera to scan Matter setup QR codes.</string>
+	<string>LightHome uses the camera to scan LightHome hub and Matter accessory QR codes.</string>
 	<key>NSBonjourServices</key>
 	<array><string>_hap._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>

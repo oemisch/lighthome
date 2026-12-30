@@ -231,3 +231,41 @@ extension ESPContractTests {
         XCTAssertThrowsError(try decoder.decode(ESPRevisionResponse.self, from: Data(#"{"revision":"0"}"#.utf8)))
     }
 }
+
+#if targetEnvironment(simulator)
+extension ESPContractTests {
+    func testInvalidHubLabels() {
+        for label in ["", "MT:", "LH1:example.com", String(repeating: "a", count: 2301)] {
+            XCTAssertThrowsError(try HubLabel(scan: label))
+        }
+    }
+
+    func testHubLoopback() async throws {
+        guard let port = ProcessInfo.processInfo.environment["LH_HUB_TEST_PORT"].flatMap(Int.init),
+              (1024...65535).contains(port) else { throw XCTSkip("Requires hub_fixture.py") }
+        struct Fixture: Decodable { let label, wrong: String; let admin: Int }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/fixture"))
+        let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
+        let fixture = try JSONDecoder().decode(Fixture.self, from: data)
+        let label = try HubLabel(scan: fixture.label)
+        let setup = try ESPConnection(host: "127.0.0.1", port: label.port)
+        let target = try ESPConnection(host: setup.host, port: fixture.admin)
+        guard !ESPCredentials.contains(for: target) else { throw ESPClientError.invalidInput }
+        do {
+            try await HubLabel(scan: fixture.wrong).redeem(at: setup, for: target)
+            XCTFail("Untrusted leaf accepted")
+        } catch { }
+        XCTAssertFalse(ESPCredentials.contains(for: target))
+        try await label.redeem(at: setup, for: target)
+        defer { try? ESPCredentials.remove(for: target) }
+        do {
+            try await label.redeem(at: setup, for: target)
+            XCTFail("Existing credentials replaced")
+        } catch { }
+        for _ in 0..<2 {
+            let config = try await ESPClient(connection: target).configuration()
+            XCTAssertEqual(try ESPInventory(config).items.first?.name, "Desk")
+        }
+    }
+}
+#endif

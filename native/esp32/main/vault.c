@@ -1183,3 +1183,28 @@ bool lh_remote_resume(uint64_t revision){
     char *args[]={"boot-start",rev};
     return revision && !boot_start(2,args);
 }
+
+static const bridge_slot_t claim_slot={"hub_claim",{'L','H','C','1'},"LightHome/hub/claimed/v1"};
+bool lh_claim_unused(void){
+    hmac_key_id_t id;
+    if(!storage_ready || !protected_key(&id))return false;
+    nvs_handle_t h;
+    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(err!=ESP_OK)return false;
+    // A legacy controller has no claim marker. Never infer first ownership
+    // from that absence alone, even if a legacy record is unreadable.
+    const char *keys[]={claim_slot.key,admin_slot.key,KEY,NEXT_KEY,OWNED_KEY,
+                        BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY};
+    bool empty=true;
+    for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
+        size_t size=0;
+        if(nvs_get_blob(h,keys[i],NULL,&size)!=ESP_ERR_NVS_NOT_FOUND){empty=false;break;}
+    }
+    nvs_close(h);
+    return empty;
+}
+bool lh_claim_mark_used(void){
+    const uint8_t marker=1;
+    return lh_claim_unused() && bridge_save(&claim_slot,&marker,1);
+}

@@ -1,3 +1,5 @@
+import AVFoundation
+import VisionKit
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -53,6 +55,8 @@ private struct ESPConnectionForm: View {
     @State private var importKind: Import = .serverCertificate
     @State private var importing = false
     @State private var confirmRemoval = false
+    @State private var scanHub = false
+    @State private var claiming = false
     @State private var advanced = false
     @State private var hasCredentials = false
     @StateObject private var discovery = BridgeSearch()
@@ -83,6 +87,18 @@ private struct ESPConnectionForm: View {
                     Text("This iPhone has saved credentials for this hub.")
                 }
             }
+            #if DEBUG
+            if !hasCredentials {
+                Section {
+                    Button("Scan Hub Label", systemImage: "qrcode.viewfinder") {
+                        Task { await openHubScanner() }
+                    }
+                    if claiming { ProgressView("Connecting to hub…") }
+                } footer: {
+                    Text("For new hubs with a LightHome setup label. For an existing hub, use its saved connection.")
+                }
+            }
+            #endif
             if !hasCredentials || advanced {
                 Section {
                     Button(action: discovery.search) {
@@ -154,6 +170,36 @@ private struct ESPConnectionForm: View {
                 }
             }
         }
+        .disabled(claiming)
+        .sheet(isPresented: $scanHub) {
+            NavigationStack {
+                MatterCameraScanner(onCode: { value in
+                    scanHub = false
+                    guard let label = try? HubLabel(scan: value) else {
+                        error = "Scan the LightHome hub label. Accessory codes belong in Pair an accessory."
+                        return
+                    }
+                    claiming = true
+                    Task {
+                        defer { claiming = false }
+                        do {
+                            let savedHub = try await label.claim()
+                            host = savedHub.host
+                            port = String(savedHub.port)
+                            onSave(savedHub)
+                            refreshCredentials()
+                        } catch {
+                            self.error = "Couldn’t add this hub. Check the setup window and label. Existing credentials were kept."
+                        }
+                    }
+                }, onFailure: {
+                    scanHub = false
+                    error = "Camera interrupted. Try again."
+                }, rejectUnrecognized: true)
+                .navigationTitle("Scan Hub Label")
+                .toolbar { Button("Cancel") { scanHub = false } }
+            }
+        }
         .autocorrectionDisabled()
         .textInputAutocapitalization(.never)
         .onAppear {
@@ -183,6 +229,16 @@ private struct ESPConnectionForm: View {
         } message: {
             Text(error ?? "")
         }
+    }
+
+    @MainActor private func openHubScanner() async {
+        guard DataScannerViewController.isSupported,
+              await AVCaptureDevice.requestAccess(for: .video),
+              DataScannerViewController.isAvailable else {
+            error = "Check camera access in Settings or try again on a supported iPhone."
+            return
+        }
+        scanHub = true
     }
 
     private func importFile(_ kind: Import) {
