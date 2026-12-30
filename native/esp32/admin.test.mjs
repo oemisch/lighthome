@@ -469,3 +469,24 @@ test("HomeKit list filters identifiers and rejects unavailable outputs before st
     lamps[0].appleHome=1;
     await assert.rejects(run("homekit-plan",revision,"light","off"));
 });
+
+test("remote Zigbee neighbor report distinguishes absent peers and invalid evidence",async t=>{
+    const {key,psk}=fixture(t);
+    const target={network:["0000000000000001","0000000000000002"],mode:"router",
+        source:{ieee:"0000000000000003",endpoint:1},target:{ieee:"0000000000000004",endpoint:2}};
+    const sample={entries:2,relationship:1,lqi:160,controllerLqi:110};
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[0],30);
+        assert.equal(data[79],3);
+        return JSON.stringify({ok:true,revision:"4",digest:createHash("sha256").update(data.subarray(45)).digest("hex"),
+            ...sample})+"\n";
+    });
+    const run=()=>administer(loopback,key,["zigbee-motion","4",target],port);
+    assert.deepEqual(await run(),{revision:"4",...sample});
+    sample.entries=1;
+    await assert.rejects(run());
+    sample.relationship=-1;
+    await assert.rejects(run());
+    sample.lqi=-1;
+    assert.deepEqual(await run(),{revision:"4",...sample});
+});

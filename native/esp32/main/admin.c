@@ -221,11 +221,18 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     case 13:ok=lh_remote_resume(rev);break;
     case 30:{
         uint8_t wire[35];
+        int topology_len;
         char fields[200]={0};
         if(!rev || !lh_matter_route_busy() || len!=sizeof(wire) ||
            !transfer(c,wire,len,false) || mbedtls_sha256(wire,len,hash,0) ||
-           memcmp(hash,digest,32) || wire[34]>2 ||
-           lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+           memcmp(hash,digest,32) || wire[34]>3 ||
+           (topology_len=lh_config_load(buf,LH_CONFIG_MAX,&saved))<=0 || saved!=rev)break;
+        if(wire[34]==3){
+            // Reuse the Rust target validator for the selected On/Off endpoint.
+            uint8_t target[40]={[37]=6,[38]=1,[39]=2};
+            memcpy(target,wire,34);
+            if(!lh_binding_valid(buf,topology_len,target,1))break;
+        }
         c->until=esp_timer_get_time()+35000000;
         if(!lh_zigbee_motion_check(wire,fields))break;
         for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);

@@ -147,13 +147,87 @@ static bool motion_read_table(const uint8_t wire[35],bool *locked){
     return true;
 }
 
+// The sender may be a sleepy child of the lamp. Read its router's neighbor
+// table without changing bindings or trusting an old short address.
+static struct {
+    lh_inventory_query_t query;
+    uint8_t source[8],pan[8],index,total;
+    int relationship,lqi,controller_lqi;
+    bool complete;
+} router_view;
+
+static void router_page(const esp_zb_zdo_mgmt_lqi_rsp_t *page,void *context){
+    if(!lh_inventory_finish(&router_view.query,esp_timer_get_time(),(uintptr_t)context) ||
+       !page || page->status!=ESP_ZB_ZDP_STATUS_SUCCESS ||
+       page->start_index!=router_view.index ||
+       (page->start_index && page->neighbor_table_entries!=router_view.total) ||
+       page->start_index+page->neighbor_table_list_count>page->neighbor_table_entries ||
+       (!page->neighbor_table_list_count && page->neighbor_table_entries) ||
+       (page->neighbor_table_list_count && !page->neighbor_table_list))return;
+    uint8_t local[8];
+    esp_zb_get_long_address(local);
+    for(unsigned i=0;i<page->neighbor_table_list_count;i++){
+        const esp_zb_zdo_neighbor_table_list_record_t *e=&page->neighbor_table_list[i];
+        if(memcmp(e->extended_pan_id,router_view.pan,8))return;
+        if(!memcmp(e->extended_addr,router_view.source,8)){
+            if(router_view.relationship!=-1 || e->relationship>5 || !e->network_addr ||
+               e->network_addr>=0xfff8)return;
+            router_view.relationship=e->relationship;
+            router_view.lqi=e->lqi;
+        }else if(!memcmp(e->extended_addr,local,8)){
+            if(e->network_addr || router_view.controller_lqi!=-1)return;
+            router_view.controller_lqi=e->lqi;
+        }
+    }
+    router_view.index+=page->neighbor_table_list_count;
+    router_view.total=page->neighbor_table_entries;
+    router_view.complete=true;
+}
+
+static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200]){
+    if(lh_inventory_busy(&router_view.query,esp_timer_get_time()))return false;
+    router_view.index=0;
+    router_view.relationship=router_view.lqi=router_view.controller_lqi=-1;
+    uint8_t target[8];
+    esp_zb_get_extended_pan_id(router_view.pan);
+    for(unsigned i=0;i<8;i++){
+        target[i]=wire[32-i];
+        router_view.source[i]=wire[23-i];
+    }
+    uint16_t address=esp_zb_address_short_by_ieee(target);
+    int64_t deadline=esp_timer_get_time()+15000000LL;
+    do{
+        if(!same_target(address,target) || esp_timer_get_time()>=deadline)return false;
+        uintptr_t token=lh_inventory_begin(&router_view.query,esp_timer_get_time());
+        if(!token)return false;
+        router_view.query.until_us=deadline;
+        router_view.complete=false;
+        esp_zb_zdo_mgmt_lqi_req_param_t req={.start_index=router_view.index,.dst_addr=address};
+        esp_zb_zdo_mgmt_lqi_req(&req,router_page,(void *)token);
+        while(lh_inventory_busy(&router_view.query,esp_timer_get_time())){
+            esp_zb_lock_release();
+            vTaskDelay(pdMS_TO_TICKS(40));
+            *locked=lock_ready();
+            if(!*locked)return false;
+        }
+        if(!router_view.complete || !motion_network(wire) || !same_target(address,target))return false;
+    }while(router_view.index<router_view.total);
+    int n=snprintf(out,200,"\"entries\":%u,\"relationship\":%d,\"lqi\":%d,\"controllerLqi\":%d",
+        router_view.total,router_view.relationship,router_view.lqi,router_view.controller_lqi);
+    return n>0 && n<200;
+}
+
 bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
-    if(!wire || !out || wire[34]>2 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+    if(!wire || !out || wire[34]>3 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
     const motion_result_t *r=&motion.result;
     if(!motion_network(wire) || remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()))goto done;
+    if(wire[34]==3){
+        ok=router_neighbors(wire,&locked,out);
+        goto done;
+    }
     if(wire[34]==2){
         if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
         r=&motion_table.result;

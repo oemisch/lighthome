@@ -39,7 +39,7 @@ typedef struct {
     bool scheduled;
     bool active;
     bool reconfigure;
-    bool waiting;
+    bool waiting, retried;
     bool baseline;
     bool confirm;
     bool emitted;
@@ -430,9 +430,18 @@ static void tick(uint8_t index)
             if (w->emitted && !dispatch(w,w->command,(dispatch_options_t){.transition_ds=2})) reset_observation(w,CYCLE_DISPATCH,"Could not dispatch routed command");
         }
         if (w->waiting && now >= w->deadline) {
-            reset_observation(w,CYCLE_TIMEOUT,"Read timeout");
+            // Retry just the missing attribute read once per periodic cycle.
+            // Never replay a command, extend freshness or retry write readback.
+            if (w->managed && !w->probe && !w->confirm && !w->retried &&
+                now-w->cycle_started < MAX_AGE_MS-TIMEOUT_MS) {
+                w->retried = true;
+                w->waiting = false; // send_read resolves identity and issues a new TSN below
+            } else {
+                reset_observation(w,CYCLE_TIMEOUT,"Read timeout");
+            }
         }
         if (!w->waiting && w->phase == PHASE_IDLE && now >= w->due) {
+            w->retried = false;
             w->cycle_started = now;
             w->level = 0;
             w->mired = w->min = w->max = 0;

@@ -751,12 +751,26 @@ int main(void)
     assert(reports==previous+1 && reported_slot==10 && summary==1);
     tick_at(10,2000);power(1);tick_at(10,100);tick_at(10,1500);
     assert(reports==previous+1);
+    tick_at(10,1500); // The retry also timed out.
     tick_at(10,15000);power(1);tick_at(10,100);level(110);
     assert(reports==previous+2 && reported_slot==10 && summary==0x02020101);
     lh_watch_managed_stop();tick_at(10,100);
     assert(lh_watch_managed_configure(10,ieee,1,2));
     mapped=false;tick_at(10,100);mapped=true;
     assert(reports==previous+3 && reported_slot==10 && summary==0x01010100);
+    lh_watch_managed_stop();tick_at(10,100);
+    unsigned original_writes=writes;
+    assert(lh_watch_managed_configure(10,ieee,1,2));
+    tick_at(10,100);
+    uint8_t old_tsn=last_read_sequence;
+    unsigned first=reads;
+    tick_at(10,1500);
+    assert(reads==first+1 && old_tsn!=last_read_sequence);
+    reply(short_address,old_tsn,&v);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && !snapshot.valid && snapshot.busy);
+    power(1);tick_at(10,100);level(100);
+    assert(lh_watch_managed_snapshot(10,&snapshot) && snapshot.valid && !snapshot.busy);
+    assert(writes==original_writes);
     lh_watch_managed_stop();tick_at(10,100);
     test_rgb();
     test_power_tickets();

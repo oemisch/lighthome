@@ -353,3 +353,17 @@ the SDK to check the verifier and the HAP callbacks on the host.
 Unpaired discovery expires after ten minutes. If status shows `expired`,
 run `homekit-open REV` to advertise again with the same code. The Mac
 launcher `homekit/Einrichten.command` handles this when reopened.
+
+### Router and polling diagnostics
+
+The programmatic `zigbee-motion` mode `router` (3) reads the selected active
+lamp's neighbor table with paginated ZDO management requests. Only the
+entry count, sender relationship and link quality, and coordinator link
+quality are returned. Relationship 1 means child. A value of -1 indicates
+absence from a complete table. An unsuccessful read proves nothing about
+membership. An entry does not establish a working binding.
+
+Periodic managed observations retry a missing attribute read once per
+cycle within the original freshness limit. Probes, commands and write
+confirmation are excluded. The `zb_cycles` reports count completed or
+failed cycles after any retry, not individual radio attempts.
