@@ -41,7 +41,10 @@ int main(void){
     assert(!motion_indication(frame) && !motion.received);
     conflict=false;
     frame.security_status=0;
-    assert(!motion_indication(frame) && !motion.received);
+    assert(!motion_indication(frame) && motion.hints==1 && !motion.result.count);
+    frame.security_status=1;
+    assert(!motion_indication(frame) && motion.hints==2 && motion.flagged==1 && !motion.result.count);
+    motion.received=motion.onoff=motion.hints=motion.flagged=0;
     frame.security_status=0xab;
     frame.profile_id=0;
     assert(!motion_indication(frame) && motion.received==1 && !motion.onoff);

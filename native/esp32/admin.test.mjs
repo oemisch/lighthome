@@ -354,14 +354,15 @@ test("motion inspection separates observed traffic from table evidence",async t=
         assert.equal(data.length,80);
         const table=data[79]===2 || data[79]===4;
         return JSON.stringify({ok:true,revision:"4",digest:createHash("sha256").update(data.subarray(45)).digest("hex"),
-            ...data[79]>=5?{received:3,onoff:corrupt?4:2,control:7}:{},
-            count:1,group:table?0:45,direct:table,ctrl:0,ontime:table?0:600,ambiguous:corrupt})+"\n";
+            ...(data[79]>=5?{received:3,onoff:2,control:7,hints:corrupt?3:1,flagged:0}:{}),
+            count:1,group:table?0:45,direct:table,ctrl:0,ontime:table?0:600,ambiguous:corrupt && data[79]<5})+"\n";
     });
     const run=mode=>administer(loopback,key,["zigbee-motion","4",{...target,mode}],port);
     assert.equal((await run("table")).direct,true);
     assert.equal((await run("child-table")).direct,true);
     assert.equal((await run("child-observe")).received,3);
     assert.equal((await run("child-read")).control,7);
+    assert.equal((await run("child-read")).hints,1);
     assert.equal((await run("read")).group,45);
     await assert.rejects(run("write"));
     corrupt=true;

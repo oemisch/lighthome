@@ -231,7 +231,7 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
             child=router_view.child;
         }
         motion.child=child;
-        motion.received=motion.onoff=motion.control=0;
+        motion.received=motion.onoff=motion.control=motion.hints=motion.flagged=0;
         motion_neighbors(wire);
         memcpy(motion.wire,wire,34);
         for(unsigned i=0;i<8;i++)motion.source[i]=wire[23-i];
@@ -248,8 +248,8 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
     int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");
     if(n>0 && n<200 && wire[34]>=5){
-        int extra=snprintf(out+n,200-n,",\"received\":%u,\"onoff\":%u,\"control\":%u",
-            motion.received,motion.onoff,motion.control);
+        int extra=snprintf(out+n,200-n,",\"received\":%u,\"onoff\":%u,\"control\":%u,\"hints\":%u,\"flagged\":%u",
+            motion.received,motion.onoff,motion.control,motion.hints,motion.flagged);
         if(extra<=0 || extra>=200-n)goto done;
     }
     ok=n>0 && n<200;

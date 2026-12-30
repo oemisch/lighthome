@@ -168,7 +168,10 @@ function response(line, {command,header,body,keepSource}) {
         if(body[34]>=5){
             const {received,onoff,control}=reply;
             check(uint(received,65535) && uint(onoff,received) && uint(control,65535) && count<=onoff);
-            return {...result,received,onoff,control};
+            if(reply.hints===undefined && reply.flagged===undefined)return {...result,received,onoff,control};
+            const {hints,flagged}=reply;
+            check(uint(hints,onoff) && count<=hints && uint(flagged,received));
+            return {...result,received,onoff,control,hints,flagged};
         }
         return result;
     }

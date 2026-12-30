@@ -386,16 +386,21 @@ local identities and expired windows fail closed. Restart observation after
 a change. No binding, admission or group changes are made.
 
 1. Read the selected lamp's power and sample the counters. `control`
-   counts secured APS deliveries from the lamp, including management
+   counts APS indications attributed to the lamp, including management
    traffic if exposed by the stack. It is not a motion signal.
 2. While the sensor is awake, optionally use `child-table` to verify its
    binding separately. Record a fresh baseline after all wake activity.
 3. Leave the dark room empty for at least two minutes, then walk past
    the sensor once without pressing a button. Sample again and record
    the actual lamp state. Repeat after the sensor's cooldown.
-4. Compare `received` (secured APS deliveries from the selected child),
-   `onoff` (matching On/Off endpoint and profile) and `count` (accepted
-   timed commands with consecutive duplicate sequence numbers suppressed).
+4. Compare `received` (APS indications attributed to the selected child),
+   `onoff` (matching On/Off endpoint and profile) and `hints` (timed-command shapes, including duplicates). The
+   `flagged` counter records how many sender indications set the SDK's
+   one-bit security flag. These counters are diagnostic only. The
+   separate `count` (accepted
+   timed commands with consecutive duplicate sequence numbers suppressed) requires explicit security status values. The pinned
+   ESP Zigbee 1.6.8 wrapper only supplies a bit, so this stricter count
+   stays zero on that version. Do not bind or actuate from hints.
    Counters saturate at 65535. No payloads or addresses are logged.
    Only repeated timed commands with consistent destinations support
    a routing decision. Zero deliveries cannot distinguish an idle sender
