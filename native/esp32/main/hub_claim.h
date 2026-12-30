@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "hub_clock.h"
 
 // Provisioning fixture supplies a dedicated per-hub CA. Never send its key.
 typedef struct {
@@ -12,6 +13,9 @@ typedef struct {
     size_t issuer_len;
     const char *not_before;
     const char *not_after;
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    const lh_clock_source_t *lab_time;
+#endif
 } lh_hub_grant_t;
 
 typedef struct {

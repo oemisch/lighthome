@@ -118,6 +118,7 @@ bool lh_claim_authorized(const uint8_t *peer, size_t len)
 
 #ifdef ESP_PLATFORM
 #include "esp_https_server.h"
+#include "hub_boot.h"
 #include "esp_tls.h"
 #include "mbedtls/ssl.h"
 #include "dcl.h"
@@ -139,6 +140,9 @@ static int peer_fd = -1;
 static const mbedtls_x509_crt *peer_cert;
 static lh_claim_window_t window;
 static const lh_hub_grant_t *active;
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+static lh_owner_profile_t *install;
+#endif
 
 static void session_changed(esp_https_server_user_cb_arg_t *event)
 {
@@ -151,13 +155,21 @@ static void session_changed(esp_https_server_user_cb_arg_t *event)
     peer_cert = mbedtls_ssl_get_peer_cert(tls);
 }
 
+static bool trusted_now(void)
+{
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    if (!active) return lh_boot_time_ok();
+#endif
+    uint64_t utc;
+    return lh_dcl_trusted_time(&utc);
+}
+
 static esp_err_t authenticated(httpd_req_t *r)
 {
     httpd_resp_set_hdr(r, "Connection", "close");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    uint64_t utc;
     if (peer_cert && peer_fd >= 0 && httpd_req_to_sockfd(r) == peer_fd &&
-        !r->content_len && lh_wifi_ready() && lh_dcl_trusted_time(&utc) &&
+        !r->content_len && lh_wifi_ready() && trusted_now() &&
         !atomic_flag_test_and_set(&transaction)) {
         const mbedtls_x509_buf *peer = &peer_cert->raw;
         bool confirm = r->method == HTTP_POST && !strcmp(r->uri, "/setup/confirm");
@@ -165,6 +177,9 @@ static esp_err_t authenticated(httpd_req_t *r)
             lh_claim_confirm(peer->p, peer->len, esp_timer_get_time(), window.deadline_us) :
             r->method == HTTP_GET && !strcmp(r->uri, "/v1/config") &&
             lh_claim_authorized(peer->p, peer->len);
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+        if (valid && confirm && active) valid = lh_boot_install(install);
+#endif
         atomic_flag_clear(&transaction);
         if (valid) {
             if (confirm) {
@@ -214,17 +229,32 @@ static esp_err_t redeem(httpd_req_t *r)
     return ESP_FAIL;
 }
 
-bool lh_claim_lab_run(const lh_hub_grant_t *grant, const uint8_t *cert, size_t cert_len,
-                      const uint8_t *key, size_t key_len, uint16_t port)
+static bool serve(const lh_hub_grant_t *grant, const uint8_t *cert, size_t cert_len,
+                  const uint8_t *key, size_t key_len, uint16_t port, bool boot)
 {
     uint64_t utc;
     if (!grant || !grant->issuer_certificate || !grant->issuer_len ||
-        !grant->issuer_key || !grant->key_len || !grant->not_before || !grant->not_after ||
-        !lh_dcl_trusted_time(&utc) || !cert || !key || !cert_len || !key_len || port < 49152 ||
+        (!boot && (!grant->issuer_key || !grant->key_len || !grant->not_before || !grant->not_after ||
+                   !lh_dcl_trusted_time(&utc))) || !cert || !key || !cert_len || !key_len || port < 49152 ||
         !lh_wifi_ready() || atomic_flag_test_and_set(&busy)) return false;
     bool started = false;
     bool owned = lh_claim_committed();
-    if (!owned && !lh_claim_unused()) goto done;
+    if (!owned && (boot || !lh_claim_unused())) goto done;
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    if (!boot) {
+        if (!grant->lab_time || cert_len > LH_BOOT_DER_MAX || key_len > LH_BOOT_DER_MAX ||
+            grant->issuer_len > LH_BOOT_DER_MAX) goto done;
+        install = calloc(1, sizeof *install);
+        if (!install) goto done;
+        install->server.size = cert_len;
+        install->key.size = key_len;
+        install->clients.size = grant->issuer_len;
+        memcpy(install->server.bytes, cert, cert_len);
+        memcpy(install->key.bytes, key, key_len);
+        memcpy(install->clients.bytes, grant->issuer_certificate, grant->issuer_len);
+        install->clock = *grant->lab_time;
+    }
+#endif
     httpd_ssl_config_t s = HTTPD_SSL_CONFIG_DEFAULT();
     s.port_secure = port;
     s.session_tickets = false;
@@ -243,7 +273,7 @@ bool lh_claim_lab_run(const lh_hub_grant_t *grant, const uint8_t *cert, size_t c
     esp_log_level_set("httpd_txrx", ESP_LOG_NONE);
     httpd_handle_t setup = NULL, admin = NULL;
     window = (lh_claim_window_t){esp_timer_get_time() + 120000000, 5};
-    active = grant;
+    active = boot ? NULL : grant;
     const httpd_uri_t claim = {.uri="/setup/claim", .method=HTTP_POST, .handler=redeem};
     const httpd_uri_t confirm = {.uri="/setup/confirm", .method=HTTP_POST, .handler=authenticated};
     const httpd_uri_t config = {.uri="/v1/config", .method=HTTP_GET, .handler=authenticated};
@@ -261,15 +291,43 @@ bool lh_claim_lab_run(const lh_hub_grant_t *grant, const uint8_t *cert, size_t c
         if (httpd_register_uri_handler(setup, &claim) != ESP_OK) goto stopped;
     }
     started = true;
-    while (esp_timer_get_time() < window.deadline_us)
-        vTaskDelay(pdMS_TO_TICKS(100));
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    if (boot) {
+        while (lh_boot_refresh()) vTaskDelay(pdMS_TO_TICKS(10000));
+    } else
+#endif
+    {
+        while (esp_timer_get_time() < window.deadline_us)
+            vTaskDelay(pdMS_TO_TICKS(100));
+    }
 stopped:
     // The fixture owns all buffers until both workers have stopped.
     if (setup) while (httpd_ssl_stop(setup) != ESP_OK) vTaskDelay(pdMS_TO_TICKS(100));
     if (admin) while (httpd_ssl_stop(admin) != ESP_OK) vTaskDelay(pdMS_TO_TICKS(100));
     active = NULL;
 done:
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    if (install) {
+        mbedtls_platform_zeroize(install,sizeof *install);
+        free(install);
+        install = NULL;
+    }
+#endif
     atomic_flag_clear(&busy);
     return started;
 }
+
+bool lh_claim_lab_run(const lh_hub_grant_t *grant, const uint8_t *cert, size_t cert_len,
+                      const uint8_t *key, size_t key_len, uint16_t port)
+{
+    return serve(grant,cert,cert_len,key,key_len,port,false);
+}
+
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+bool lh_boot_serve(const lh_owner_profile_t *p)
+{
+    lh_hub_grant_t ca = {.issuer_certificate=p->clients.bytes,.issuer_len=p->clients.size};
+    return lh_boot_time_ok() && serve(&ca,p->server.bytes,p->server.size,p->key.bytes,p->key.size,49152,true);
+}
+#endif
 #endif

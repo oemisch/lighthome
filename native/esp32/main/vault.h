@@ -45,3 +45,10 @@ bool lh_claim_mark_used(void);
 int lh_claim_load(uint8_t *out, size_t cap);
 bool lh_claim_stage(const uint8_t *data, size_t len);
 bool lh_claim_committed(void);
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+bool lh_owner_create(const uint8_t *profile,size_t size,uint64_t utc);
+int lh_owner_load(uint8_t *profile,size_t cap);
+bool lh_owner_floor(uint64_t *utc);
+bool lh_owner_advance(uint64_t utc);
+bool lh_owner_revoke(void);
+#endif

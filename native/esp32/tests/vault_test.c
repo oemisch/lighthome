@@ -6,6 +6,7 @@
 #define lh_config_passive_valid mock_config_passive_valid
 #define lh_config_boot_valid mock_config_boot_valid
 #define lh_config_owned_peers_valid mock_config_owned_peers_valid
+#define LIGHTHOME_HUB_BOOT_LAB 1
 #include "../main/vault.c"
 #include "../main/homekit_store.c"
 static bool key_protected=true, second_key=false, wifi=true, radio_busy=false, valid_identity=true;
@@ -38,6 +39,14 @@ static size_t claim_size,claim_pending_size;
 
 static uint8_t enroll[BRIDGE_MAX+32],enroll_pending[BRIDGE_MAX+32];
 static size_t enroll_size,enroll_pending_size;
+typedef struct { uint8_t data[BRIDGE_MAX+32]; size_t size; } test_slot_t;
+static test_slot_t extra[3],writes[3];
+static int owner_index(const char *k){
+    if(!strcmp(k,owner_slot.key))return 0;
+    if(!strcmp(k,floor_slot.key))return 1;
+    if(!strcmp(k,revoke_slot.key))return 2;
+    return -1;
+}
 static bool valid_admin;
 bool lh_hidden_input(const char *prompt,char *out,size_t cap){
     if(!strcmp(prompt,"Admin PSK")){
@@ -136,6 +145,7 @@ bool lh_config_owned_peers_valid(const uint8_t *data,size_t len,uint64_t local,c
 esp_err_t nvs_flash_init_partition(const char *p){assert(!strcmp(p,PART));return ESP_OK;}
 esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handle_t *h){
     assert(!strcmp(p,PART)&&!strcmp(n,NS));*h=mode;
+    memcpy(writes,extra,sizeof extra);
     memcpy(hap_pending,hap,hap_size);hap_pending_size=hap_size;
     memcpy(claim_pending,claim,claim_size);claim_pending_size=claim_size;
     memcpy(enroll_pending,enroll,enroll_size);enroll_pending_size=enroll_size;
@@ -148,6 +158,14 @@ esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handl
     pending=persisted;pending_present=present;pending_size=persisted_size;owned_pending=owned_persisted;owned_pending_present=owned_present;owned_pending_size=owned_size;return ESP_OK;
 }
 esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
+    int i=owner_index(k);
+    if(i>=0){
+        if(!extra[i].size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out && *size<extra[i].size)return ESP_FAIL;
+        if(out)memcpy(out,extra[i].data,extra[i].size);
+        *size=extra[i].size;
+        return ESP_OK;
+    }
     if(!strcmp(k,HOMEKIT_KEY)){
         if(!hap_size)return ESP_ERR_NVS_NOT_FOUND;
         if(out && *size<hap_size)return ESP_FAIL;
@@ -210,6 +228,13 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
     assert(*size>=persisted_size);*size=persisted_size;memcpy(out,&persisted,*size);return ESP_OK;
 }
 esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
+    int i=owner_index(k);
+    if(i>=0){
+        assert(size<=sizeof writes[i].data);
+        memcpy(writes[i].data,in,size);
+        writes[i].size=size;
+        return ESP_OK;
+    }
     assert(h==NVS_READWRITE);
     if(!strcmp(k,HOMEKIT_KEY)){
         assert(size<=sizeof(hap_pending));
@@ -266,6 +291,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){
     assert(!strcmp(k,KEY));pending_present=false;return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)return ESP_FAIL;
+    memcpy(extra,writes,sizeof extra);
     memcpy(hap,hap_pending,hap_pending_size);hap_size=hap_pending_size;
     memcpy(claim,claim_pending,claim_pending_size);claim_size=claim_pending_size;
     memcpy(enroll,enroll_pending,enroll_pending_size);enroll_size=enroll_pending_size;
@@ -550,6 +576,23 @@ int main(void){
     assert(!lh_claim_unused() && !lh_claim_mark_used());
     claim[0]^=1;
     assert(lh_claim_committed());
+    uint64_t floor=0;
+    assert(lh_owner_create(record,sizeof record,123));
+    assert(!lh_owner_create(record,sizeof record,124));
+    assert(lh_owner_load(restored,sizeof restored)==sizeof record && !memcmp(record,restored,sizeof record));
+    assert(lh_owner_floor(&floor) && floor==123 && !lh_owner_advance(122));
+    fail_commit=true;
+    assert(!lh_owner_advance(124) && !lh_owner_revoke());
+    fail_commit=false;
+    assert(lh_owner_floor(&floor) && floor==123 && lh_owner_advance(124));
+    extra[0].data[0]^=1;
+    assert(lh_owner_load(restored,sizeof restored)<0);
+    extra[0].data[0]^=1;
+    assert(lh_owner_revoke() && !lh_claim_committed());
+    assert(lh_owner_load(restored,sizeof restored)<0 && !lh_claim_unused());
+    extra[2].data[0]^=1;
+    assert(!lh_claim_committed());
+    memset(extra,0,sizeof extra);
     enroll_size=0;
     claim_size=0; // independent legacy fixture with no tombstone
     test_admin();

@@ -25,6 +25,9 @@ static unsigned radio_boot;
 #include "lab_observer.h"
 #include "dcl.h"
 #include "mobile_https.h"
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+#include "hub_boot.h"
+#endif
 
 #include "rules.h"
 
@@ -145,6 +148,9 @@ void app_main(void)
     lh_mobile_https_register_console();
     lh_lab_observer_register_console();
     lh_vault_autostart();
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    lh_boot_start();
+#endif
     lh_lab_observer_autostart();
     lh_admin_start();
 #ifdef LIGHTHOME_HAP

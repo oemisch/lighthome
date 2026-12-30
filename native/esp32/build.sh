@@ -11,6 +11,12 @@ if [[ "${1:-}" == --dev ]]; then
     shift
 fi
 export LIGHTHOME_HAP=0
+lab=OFF
+if [[ "${1:-}" == --hub-lab ]]; then
+    [[ $# -eq 1 ]] || exit 2
+    lab=ON
+    set -- --homekit-ota
+fi
 if [[ "${1:-}" == --homekit-ota ]]; then
     [[ $# -eq 1 ]] || exit 2
     ./prepare-homekit.sh
@@ -28,6 +34,7 @@ case "${1:-}" in
     --ota)
         [[ $# -eq 1 ]] || exit 2
         build=build/firmware
+        if [[ "$lab" == ON ]]; then build=build/hub-lab; fi
         verify=--ota
         profile=ota
         extra=
@@ -35,7 +42,7 @@ case "${1:-}" in
             profile=homekit-v1
             extra=";$PWD/sdkconfig.homekit.defaults"
         fi
-        idf.py -B "$build" -D IDF_TARGET=esp32c5 \
+        idf.py -B "$build" -D IDF_TARGET=esp32c5 -D "LIGHTHOME_HUB_BOOT_LAB=$lab" \
             -D "SDKCONFIG=$PWD/$build/sdkconfig.$profile" \
             -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.ota.defaults$extra" build ;;
     --ble)
@@ -44,7 +51,7 @@ case "${1:-}" in
         idf.py -B "$build" -D IDF_TARGET=esp32c5 \
             -D "SDKCONFIG=$PWD/$build/sdkconfig" \
             -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.matter-ble.defaults" build ;;
-    *) echo "Usage: $0 [--dev] [--ble|--ota|--homekit-ota]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--dev] [--ble|--ota|--homekit-ota|--hub-lab]" >&2; exit 2 ;;
 esac
 if (( report_size )); then
     idf.py -B "$build" size

@@ -158,6 +158,11 @@ typedef struct {
     const char *domain;
 } bridge_slot_t;
 static const bridge_slot_t bridge_slot={BRIDGE_KEY,{'L','H','B','V'},"LightHome/Matter/bridge/v1"};
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+static const bridge_slot_t owner_slot={"hub_server",{'L','H','S','2'},"LightHome/hub/server/v2"};
+static const bridge_slot_t floor_slot={"hub_floor",{'L','H','T','2'},"LightHome/hub/time/v2"};
+static const bridge_slot_t revoke_slot={"hub_revoke",{'L','H','R','2'},"LightHome/hub/revoke/v2"};
+#endif
 static const bridge_slot_t homekit_slot={HOMEKIT_KEY,{'L','H','K','1'},"LightHome/HomeKit/snapshot/v1"};
 static const bridge_slot_t accessory_slot={ACCESSORY_KEY,{'L','H','I','1'},"LightHome/Matter/accessory-identity/v1"};
 static atomic_flag accessory_busy=ATOMIC_FLAG_INIT;
@@ -198,7 +203,11 @@ static bool bridge_save(const bridge_slot_t *slot,const uint8_t *data,size_t len
     if(crypt_record(sealed,sealed+32,(void*)data,len,slot->magic,slot->domain,true) &&
        nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK){
         size_t size=0;
-        if(slot==&bridge_slot || slot==&homekit_slot || nvs_get_blob(h,slot->key,NULL,&size)==ESP_ERR_NVS_NOT_FOUND)
+        if(slot==&bridge_slot || slot==&homekit_slot ||
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+           slot==&floor_slot ||
+#endif
+           nvs_get_blob(h,slot->key,NULL,&size)==ESP_ERR_NVS_NOT_FOUND)
             ok=nvs_set_blob(h,slot->key,sealed,len+32)==ESP_OK && nvs_commit(h)==ESP_OK;
         nvs_close(h);
     }
@@ -1197,6 +1206,9 @@ bool lh_claim_unused(void){
     // A legacy controller has no claim marker. Never infer first ownership
     // from that absence alone, even if a legacy record is unreadable.
     const char *keys[]={claim_slot.key,admin_slot.key,KEY,NEXT_KEY,OWNED_KEY,
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+                        owner_slot.key,floor_slot.key,revoke_slot.key,
+#endif
                         BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY};
     bool empty=true;
     for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
@@ -1220,6 +1232,10 @@ static bool claim_id(uint8_t id[32]){
     return true;
 }
 bool lh_claim_committed(void){
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+    uint8_t revoked;
+    if(bridge_load(&revoke_slot,&revoked,1)!=0)return false;
+#endif
     uint8_t id[32],marker[32];
     return bridge_load(&claim_slot,marker,sizeof marker)==sizeof marker &&
            claim_id(id) && !memcmp(id,marker,sizeof id);
@@ -1228,3 +1244,33 @@ bool lh_claim_mark_used(void){
     uint8_t id[32];
     return lh_claim_unused() && claim_id(id) && bridge_save(&claim_slot,id,sizeof id);
 }
+
+#ifdef LIGHTHOME_HUB_BOOT_LAB
+// No remote writer. Only the lab provisioning task may create a record.
+bool lh_owner_create(const uint8_t *profile,size_t size,uint64_t utc){
+    uint64_t previous;
+    if(!lh_claim_committed() || !utc || !profile || !size || size>BRIDGE_MAX)return false;
+    int floor=bridge_load(&floor_slot,(uint8_t*)&previous,sizeof previous);
+    // A power cut between records leaves only a time floor. A retry can
+    // finish creating the profile, but can never replace an existing one.
+    if(!floor){
+        if(!bridge_save(&floor_slot,(const uint8_t*)&utc,sizeof utc))return false;
+    }else if(floor!=sizeof previous || utc<previous)return false;
+    return bridge_save(&owner_slot,profile,size);
+}
+int lh_owner_load(uint8_t *profile,size_t cap){
+    return lh_claim_committed()?bridge_load(&owner_slot,profile,cap):-1;
+}
+bool lh_owner_floor(uint64_t *utc){
+    return bridge_load(&floor_slot,(uint8_t*)utc,sizeof *utc)==sizeof *utc && *utc!=0;
+}
+bool lh_owner_advance(uint64_t utc){
+    uint64_t previous;
+    return lh_claim_committed() && lh_owner_floor(&previous) && utc>=previous &&
+        (utc==previous || bridge_save(&floor_slot,(const uint8_t*)&utc,sizeof utc));
+}
+bool lh_owner_revoke(void){
+    const uint8_t revoked=1;
+    return lh_claim_committed() && bridge_save(&revoke_slot,&revoked,sizeof revoked);
+}
+#endif

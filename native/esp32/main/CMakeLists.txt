@@ -1,5 +1,8 @@
 set(lighthome_sources main.c admin.c zigbee_api.c gateway_dtls.c gateway_probe.c gateway_worker.c lab_observer.c radio_log.c zigbee.c zigbee_watch.c wifi.c thread_route.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c mobile_https.c mobile_api.c hub_claim.c)
 set(lighthome_rust_features matter-firmware)
+if(LIGHTHOME_HUB_BOOT_LAB)
+    list(APPEND lighthome_sources hub_boot.c hub_clock.c)
+endif()
 if(CONFIG_LIGHTHOME_EXPERIMENTAL_MATTER_BLE)
     list(APPEND lighthome_sources matter_ble.c)
     set(lighthome_rust_features matter-ble)
@@ -14,6 +17,9 @@ idf_component_register(SRCS ${lighthome_sources}
                        REQUIRES nvs_flash console esp_psram esp_timer esp_wifi esp_netif esp_event lwip efuse mbedtls esp_http_client esp_https_server bootloader_support espressif__esp-zigbee-lib
                        PRIV_REQUIRES ${hap_requires} app_update bt esp_coex)
 
+if(LIGHTHOME_HUB_BOOT_LAB)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE LIGHTHOME_HUB_BOOT_LAB=1)
+endif()
 if(hap_requires)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE LIGHTHOME_HAP=1)
 endif()

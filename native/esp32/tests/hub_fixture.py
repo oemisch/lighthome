@@ -11,6 +11,11 @@ import os
 import subprocess
 import tempfile
 import threading
+import select
+import signal
+import sys
+import socket
+from cryptography.fernet import Fernet
 import time
 
 from cryptography import x509
@@ -20,12 +25,12 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ipaddress import ip_address
 from datetime import datetime,timedelta,timezone
-def create(address):
+def create(address, expired=False):
 
     def issue(name,issuer=None,server=False):
         k=ec.generate_private_key(ec.SECP256R1())
         subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'LightHome '+name)])
-        now=datetime.now(timezone.utc)
+        now=datetime.now(timezone.utc) - timedelta(days=60 if expired else 0)
         ca=issuer is None
         signer,parent=(k,subject) if ca else (issuer[0],issuer[1].subject)
         c=(x509.CertificateBuilder().subject_name(subject).issuer_name(parent).public_key(k.public_key())
@@ -35,7 +40,7 @@ def create(address):
            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.public_key()),False)
            .add_extension(x509.KeyUsage(not ca,False,False,False,False,ca,ca,False,False),True))
         if not ca:c=c.add_extension(x509.ExtendedKeyUsage([EKU.SERVER_AUTH if server else EKU.CLIENT_AUTH]),False)
-        if server:c=c.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address(address))]),False)
+        if server:c=c.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address(address)), x509.DNSName("lighthome-123456.local")]),False)
         return k,c.sign(signer,hashes.SHA256())
     roots=issue('ESP CA')
     clients=issue('Clients CA')
@@ -45,7 +50,7 @@ def create(address):
     board=(der(server),der(clients[1]),key.private_bytes(ser.Encoding.DER,ser.PrivateFormat.TraditionalOpenSSL,ser.NoEncryption()))
     assert all(0<len(x)<=1536 for x in board)
     issuer = clients[0].private_bytes(ser.Encoding.DER, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption())
-    return board, issuer
+    return board, issuer, der(roots[1])
 
 
 class Window(ct.Structure):
@@ -63,10 +68,22 @@ class Pending(ct.Structure):
                 ('size', ct.c_uint32), ('leaf', ct.c_ubyte * 768)]
 
 
+class Clock(ct.Structure):
+    _fields_ = [('key', ct.c_ubyte * 32), ('ip', ct.c_char * 16), ('port', ct.c_uint16)]
+
+
+class Der(ct.Structure):
+    _fields_ = [('data', ct.c_ubyte * 1536), ('size', ct.c_uint32)]
+
+
+class Profile(ct.Structure):
+    _fields_ = [('server', Der), ('key', Der), ('clients', Der), ('clock', Clock)]
+
+
 host = '127.0.0.1'
 token = secrets.token_hex(32)
-board, issuer = create(host)
-other, _ = create(host)
+board, issuer, server_root = create(host)
+other, _, _ = create(host)
 grant = Grant()
 grant.digest[:] = hashlib.sha256(token.encode()).digest()
 grant.ca = board[1]
@@ -85,7 +102,7 @@ def now():
 
 
 def window():
-    return Window(now() + 120_000_000, 5)
+    return Window(min(now() + 120_000_000, deadline), 5)
 
 
 def issue(csr, proof, state):
@@ -118,6 +135,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+        if self.server is not control:
+            done.set()
 
     def do_GET(self):
         if self.server is control and self.path == '/fixture':
@@ -126,11 +145,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             wrong = fields.copy()
             wrong[3] = base64.b64encode(other[0]).decode()
             self.send(200, json.dumps(dict(label=':'.join(fields), wrong=':'.join(wrong),
-                                          admin=admin.server_port)).encode())
+                                          admin=admin.server_port, root=b64(server_root))).encode())
         elif self.server is admin and self.path == '/v1/config':
             peer = self.connection.getpeercert(binary_form=True)
             assert lib.lh_claim_authorized(peer, len(peer))
-            done.set()
+            assert not lib.lh_claim_authorized(other[0], len(other[0]))
             self.send(200, b'{"revision":"8","topology":{"lamps":[{"id":"desk","peer":{"type":"matter"},"profile":"rgb","endpoint":1}],"wheels":[]}}')
         else:
             self.send(404, b'')
@@ -145,6 +164,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 check_failures(csr, proof)
             leaf = issue(csr, proof, state)
             assert leaf
+            assert x509.load_der_x509_certificate(leaf).extensions.get_extension_for_class(x509.ExtendedKeyUsage).value == x509.ExtendedKeyUsage([EKU.CLIENT_AUTH])
             if first is None:
                 first = leaf
                 # Simulate lost response and fresh volatile firmware state.
@@ -155,6 +175,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert not issue(rival, proof, state)
                 assert not lib.lh_claim_authorized(first, len(first))
                 print('pending persisted, rival denied, first reply lost', flush=True)
+                persist()
                 self.send(503, b'')
                 return
             assert leaf == first
@@ -169,11 +190,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert not lib.lh_claim_confirm(peer, len(peer), now(), state.deadline)
                 assert not lib.lh_claim_authorized(peer, len(peer))
                 lib.lh_test_fault(0)
-            assert lib.lh_claim_confirm(peer, len(peer), now(), state.deadline)
+            assert lib.lh_claim_confirm(peer, len(peer), now(), state.deadline if not confirmed else 0)
             if not confirmed:
                 confirmed = True
                 state = window()
                 print('mTLS confirmed, final reply lost', flush=True)
+                persist()
                 self.send(503, b'')
                 return
             print('same phone resumed, confirmation idempotent', flush=True)
@@ -182,7 +204,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(403, b'')
 
 
-def server(folder, mutual=False):
+def persist():
+    record = Pending()
+    lib.lh_test_snapshot(record)
+    save(dict(board=[b64(x) for x in board], issuer=b64(issuer) if not confirmed else '',
+              digest=b64(bytes(grant.digest)), owner=confirmed, pending=b64(bytes(record)),
+              clock=b64(clock_key), floor=sample, deadline=deadline))
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def save(data):
+    tmp = folder/'staging'
+    with tmp.open('wb') as f:
+        f.write(vault.encrypt(json.dumps(data).encode()))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(folder/'nvs')
+
+
+def read_clock(boot, wrong=False):
+    key = secrets.token_bytes(32) if wrong else base64.b64decode(boot['clock'])
+    source = Clock()
+    source.key[:] = key
+    source.ip = host.encode()
+    source.port = clock_port
+    value = ct.c_uint64()
+    assert not lib.lh_clock_read(source, 4102444799, ct.byref(value))
+    if not lib.lh_clock_read(source, boot['floor'], ct.byref(value)):
+        return None
+    assert lib.lh_clock_current(value.value, 0, value.value)
+    assert not lib.lh_clock_current(value.value, 1200000000, value.value+1200)
+    assert not lib.lh_clock_current(value.value, 1000000, value.value-30)
+    return value.value
+
+
+def bind(fd, mutual):
+    service = http.server.HTTPServer((host, 0), Handler, bind_and_activate=False)
+    service.socket.close()
+    service.socket = socket.socket(fileno=fd)
+    service.server_port = service.socket.getsockname()[1]
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     cert, key = folder/'cert', folder/'key'
     cert.write_bytes(x509.load_der_x509_certificate(board[0]).public_bytes(ser.Encoding.PEM))
@@ -194,25 +257,29 @@ def server(folder, mutual=False):
     if mutual:
         context.load_verify_locations(cadata=board[1])
         context.verify_mode = ssl.CERT_REQUIRED
-    while True:
-        service = http.server.HTTPServer((host, 0), Handler)
-        if service.server_port >= 49152:
-            break
-        service.server_close()
     service.socket = context.wrap_socket(service.socket, server_side=True)
     return service
 
 
-with tempfile.TemporaryDirectory() as path:
-    folder = pathlib.Path(path)
-    source = pathlib.Path(__file__).resolve().parents[1]/'main'/'hub_claim.c'
-    mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
-    libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
-    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
-                    '-I'+str(pathlib.Path(__file__).parent), str(source),
-                    str(libs/'libmbedx509.a'), str(libs/'libmbedcrypto.a'),
-                    '-o', str(folder/'claim.so')], check=True)
+def listener():
+    while True:
+        service = http.server.HTTPServer((host, 0), Handler)
+        if service.server_port >= 49152:
+            return service
+        service.server_close()
+
+
+def load_library():
+    global lib
     lib = ct.CDLL(str(folder/'claim.so'))
+    lib.lh_clock_read.argtypes = [ct.POINTER(Clock), ct.c_uint64, ct.POINTER(ct.c_uint64)]
+    lib.lh_clock_read.restype = ct.c_bool
+    lib.lh_clock_current.argtypes = [ct.c_uint64, ct.c_int64, ct.c_uint64]
+    lib.lh_clock_current.restype = ct.c_bool
+    lib.lh_boot_valid.argtypes = [ct.POINTER(Profile), ct.c_char_p, ct.c_size_t]
+    lib.lh_boot_valid.restype = ct.c_bool
+    lib.lh_test_reload.argtypes = [ct.POINTER(Pending), ct.c_bool]
+    lib.lh_test_snapshot.argtypes = [ct.POINTER(Pending)]
     lib.lh_claim_issue.argtypes = [ct.POINTER(Window), ct.POINTER(Grant), ct.c_char_p, ct.c_int64,
                                    ct.c_char_p, ct.c_size_t, ct.POINTER(Pending)]
     lib.lh_claim_issue.restype = ct.c_bool
@@ -220,12 +287,124 @@ with tempfile.TemporaryDirectory() as path:
     lib.lh_claim_authorized.restype = ct.c_bool
     lib.lh_claim_confirm.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int64, ct.c_int64]
     lib.lh_claim_confirm.restype = ct.c_bool
+
+
+def worker():
+    global board, issuer, confirmed, state, first, control, admin, setup, sample, clock_key, deadline
+    load_library()
+    boot = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
+    assert read_clock(boot, wrong=True) is None
+    sample = read_clock(boot)
+    assert sample is not None and abs(sample-time.time()) < 6
+    boot['floor'] = sample
+    save(boot)
+    board = [base64.b64decode(x) for x in boot['board']]
+    issuer = base64.b64decode(boot['issuer'])
+    grant.key, grant.size = issuer, len(issuer)
+    grant.ca, grant.ca_size = board[1], len(board[1])
+    grant.digest[:] = base64.b64decode(boot['digest'])
+    clock_key = base64.b64decode(boot['clock'])
+    deadline = boot['deadline']
     state = window()
-    admin = server(folder, True)
-    setup = server(folder)
-    control = http.server.HTTPServer((host, 0), Handler)
-    for service in [setup, admin, control]:
-        threading.Thread(target=service.serve_forever, daemon=True).start()
-    print(control.server_port, flush=True)
-    assert done.wait(480)
-    time.sleep(5)
+    confirmed = boot['owner']
+    control = None
+    if boot['pending']:
+        record = Pending.from_buffer_copy(base64.b64decode(boot['pending']))
+        first = bytes(record.leaf[:record.size])
+        lib.lh_test_reload(record, confirmed)
+        assert lib.lh_claim_authorized(first, len(first)) == confirmed
+        profile = Profile()
+        for der, value in zip([profile.server, profile.clients, profile.key], board):
+            der.data[:len(value)] = value
+            der.size = len(value)
+        assert lib.lh_boot_valid(profile, first, len(first))
+        profile.key.data[0] ^= 1
+        assert not lib.lh_boot_valid(profile, first, len(first))
+        expired, _, _ = create(host, expired=True)
+        for der, value in [(profile.server, expired[0]), (profile.key, expired[2])]:
+            der.data[:len(value)] = value
+            der.size = len(value)
+        assert not lib.lh_boot_valid(profile, first, len(first))
+        if boot.get('revoked'):
+            lib.lh_test_revoke()
+            assert not lib.lh_claim_authorized(first, len(first))
+            assert not lib.lh_claim_confirm(first, len(first), now(), state.deadline)
+            print('revoked owner denied on fresh boot', flush=True)
+            return
+    print('fresh process', os.getpid(), 'committed', confirmed, flush=True)
+    admin = bind(int(sys.argv[3]), True)
+    services = [admin]
+    setup = None
+    if not confirmed:
+        setup = bind(int(sys.argv[4]), False)
+        services.append(setup)
+    else:
+        assert not issuer
+    for service in services:
+        service.handle_error = lambda *_: sys.exit(2)
+    while not done.is_set():
+        ready, _, _ = select.select(services, [], [], 120)
+        if not ready:
+            raise RuntimeError('No completed simulator request')
+        ready[0].handle_request()
+    for service in services:
+        service.server_close()
+
+
+if __name__ == '__main__' and len(sys.argv) > 1:
+    folder = pathlib.Path(sys.argv[1])
+    clock_port = int(sys.argv[2])
+    vault = Fernet(sys.stdin.buffer.read())
+    worker()
+elif __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    with tempfile.TemporaryDirectory() as path:
+        folder = pathlib.Path(path)
+        source = pathlib.Path(__file__).resolve().parents[1]/'main'/'hub_claim.c'
+        mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
+        libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
+        subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
+                        '-I'+str(pathlib.Path(__file__).parent), str(source),
+                        str(source.with_name('hub_boot.c')), str(source.with_name('hub_clock.c')),
+                        str(libs/'libmbedtls.a'), str(libs/'libmbedx509.a'), str(libs/'libmbedcrypto.a'),
+                        '-o', str(folder/'claim.so')], check=True)
+        secret = Fernet.generate_key()
+        vault = Fernet(secret)
+        clock_key = secrets.token_bytes(32)
+        clock = subprocess.Popen(['node', str(pathlib.Path(__file__).with_name('hub_time.mjs'))],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            clock.stdin.write(clock_key)
+            clock.stdin.close()
+            clock_port = int(clock.stdout.readline())
+            admin, setup, control = listener(), listener(), listener()
+            print(control.server_port, flush=True)
+            control.timeout = 480
+            control.handle_request()
+            control.server_close()
+            save(dict(board=[b64(x) for x in board], issuer=b64(issuer),
+                      digest=b64(bytes(grant.digest)), owner=False, pending='',
+                      clock=b64(clock_key), floor=int(time.time())-10, deadline=now()+120000000))
+            for step in range(6):
+                if step == 5 and os.getenv('LH_TEST_ROAM') == '1':
+                    class IPv6Server(http.server.HTTPServer):
+                        address_family = socket.AF_INET6
+                    address = ('::1', admin.server_port)
+                    admin.server_close()
+                    admin = IPv6Server(address, Handler)
+                fds = (admin.fileno(), setup.fileno()) if step < 3 else (admin.fileno(),)
+                args = [sys.executable, __file__, str(folder), str(clock_port), *map(str, fds)]
+                subprocess.run(args, input=secret, pass_fds=fds, check=True, timeout=145)
+                if step == 2:
+                    setup.server_close()
+            admin.server_close()
+            final = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
+            assert final['owner'] and not final['issuer']
+            final['revoked'] = True
+            save(final)
+            subprocess.run([sys.executable, __file__, str(folder), str(clock_port)],
+                           input=secret, check=True, timeout=30)
+            print('PASS: seven workers, two lost responses, two authenticated reads and revocation', flush=True)
+        finally:
+            clock.terminate()
+            assert clock.wait(timeout=5) == 0
