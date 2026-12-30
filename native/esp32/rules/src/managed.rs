@@ -80,7 +80,7 @@ async fn lane_idle(lane:&RefCell<Lane>,millis:u64) {
     idle_until(|| lane.borrow().pending.is_some() || now_ms()>=deadline).await;
 }
 #[derive(Clone,Copy)]
-struct Input{source:usize,epoch:u64,permit:Option<Permit>,event:crate::wheel::WheelEvent,stamp:u64}
+struct Input{remaining:u16,source:usize,epoch:u64,permit:Option<Permit>,event:crate::wheel::WheelEvent,stamp:u64}
 #[derive(Default)]
 struct WheelState{sub:Option<crate::wheel::WheelSubscription>,last_seen:u64,last_number:Option<u64>,epoch:u64}
 impl WheelState{
@@ -467,7 +467,7 @@ async fn receive(matter:&Matter<'_>,index:NonZeroU8,destination:Destination<'_>,
                         Destination::Observer(_,rev,_)=>Permit::for_event(node,event.endpoint,
                             |position|unsafe{lh_wheel_trial(*rev,node,position)}),
                     };
-                    batch.push(Input{source:i,epoch:state.epoch,event,stamp:now_ms(),permit});
+                    batch.push(Input{remaining:u16::MAX,source:i,epoch:state.epoch,event,stamp:now_ms(),permit});
                 }
             },||{
                 let Destination::Rules(_,queue)=&destination else{return;};
@@ -554,73 +554,49 @@ async fn dispatch_loop(config:&Config,states:&[RefCell<WheelState>;MAX_WHEELS],l
         let lamp_mask=(0..config.lamps.len()).fold(0u16,|mask,i|if seen[i].is_some(){mask|(1<<i)}else{mask});
         let wheel_mask=(0..config.wheels.len()).fold(0u8,|mask,i|if states[i].borrow().live(now){mask|(1<<i)}else{mask});
         unsafe{lh_matter_managed_health(lamp_mask,wheel_mask)};
-        let input={
-            let mut q=queue.borrow_mut();
-            let next=crate::hub_policy::next_input(q.iter().map(|e|{
-                let mask=engine.targets(e.source,e.event.endpoint);
-                let ready=e.permit.is_some() || now.saturating_sub(e.stamp)>3000 ||
-                    (0..config.lamps.len()).all(|i|mask&(1<<i)==0 || {
-                        let lane=lanes[i].borrow();
-                        lane.sample.is_none_or(|s|now.saturating_sub(s.stamp)>FRESH) || lane.wheel_ready(now,e.event.endpoint)
-                    });
-                (mask,ready)
-            }));
-            if let Some(i)=next.filter(|&i|i!=0) {
-                if let Some(event)=q.remove(i){q.push_front(event);}
-            }
-            q.front().copied()
-        };
-        if let Some(input)=input {
-            let state=states[input.source].borrow();
-            if let Some(permit)=input.permit {
-                if !trial_active(revision,permit,input.stamp) || input.epoch!=state.epoch {
-                    queue.borrow_mut().pop_front();
-                    continue;
-                }
-                if last_trial!=Some((permit,input.epoch)) {
-                    engine.configure_wheel(0,permit.positions());
-                    last_trial=Some((permit,input.epoch));
-                }
-            }
-            let mask=engine.targets(input.source,input.event.endpoint);
-            let old_epoch=input.epoch!=state.epoch;
-            let stale=now.saturating_sub(input.stamp)>3000 || !state.live(now);
-            drop(state);
-            #[cfg(feature = "homekit")]
-            if !old_epoch && !stale {
-                crate::homekit::prioritize_wheel(mask,now);
-            }
-            let offline=(0..config.lamps.len()).any(|i|mask&(1<<i)!=0 &&
-                lanes[i].borrow().sample.is_none_or(|s|now.saturating_sub(s.stamp)>FRESH));
-            if old_epoch||mask==0 {
-                queue.borrow_mut().pop_front();
-            } else if stale||offline {
-                queue.borrow_mut().pop_front();
-                // A missing lamp does not invalidate a healthy subscription.
-                // Discard the affected burst without dropping independent targets.
-                engine.wheel_disconnected(input.source);
-                queue.borrow_mut().retain(|e|e.source!=input.source ||
-                    engine.targets(e.source,e.event.endpoint)&mask==0);
-            } else if (0..config.lamps.len()).all(|i|mask&(1<<i)==0||lanes[i].borrow().wheel_ready(now,input.event.endpoint)){
-                let mut commands=[None;MAX_LAMPS];
-                let mut q=queue.borrow_mut();
-                while let Some(e)=q.front().copied(){
-                    if e.permit!=input.permit||e.source!=input.source||e.epoch!=input.epoch||!crate::managed_policy::same_gesture(input.event.endpoint,e.event.endpoint)||
-                        now.saturating_sub(e.stamp)>3000{break;}
-                    q.pop_front();
-                    engine.event_at(crate::WheelEvent{source:e.source,endpoint:e.event.endpoint,kind:e.event.kind,
-                        number:e.event.number,count:e.event.count,now_ms:e.stamp},now,|i,c|commands[i]=Some(c));
-                    if e.event.endpoint%3==0{break;}
-                }
-                drop(q);
-                for (i,cmd) in commands.into_iter().enumerate(){if let Some(cmd)=cmd{
-                    let mut lane=lanes[i].borrow_mut();
-                    lane.pending=Some(cmd);
-                    lane.scroll=matches!(cmd,Command::Level(_)).then_some(input.stamp);
-                    lane.trial=input.permit.map(|permit|(permit,input.stamp));
-                }}
-            }
+        let mut dim_ready = 0u16;
+        let mut power_ready = 0u16;
+        for i in 0..config.lamps.len() {
+            let lane = lanes[i].borrow();
+            if lane.wheel_ready(now, 1) { dim_ready |= 1 << i; }
+            if lane.wheel_ready(now, 3) { power_ready |= 1 << i; }
         }
+        let mut pass = crate::managed_policy::Fanout::default();
+        let mut q = queue.borrow_mut();
+        q.retain_mut(|input| {
+            let state = states[input.source].borrow();
+            let age = now.saturating_sub(input.stamp);
+            if input.epoch != state.epoch || !state.live(now) || age > 3000 {
+                return false;
+            }
+            if let Some(permit) = input.permit {
+                if !trial_active(revision, permit, input.stamp) { return false; }
+                if last_trial != Some((permit, input.epoch)) {
+                    engine.configure_wheel(0, permit.positions());
+                    last_trial = Some((permit, input.epoch));
+                }
+            }
+            let e = input.event;
+            let event = crate::WheelEvent { source:input.source, endpoint:e.endpoint,
+                kind:e.kind, number:e.number, count:e.count, now_ms:input.stamp };
+            let mask = engine.targets(input.source, e.endpoint);
+            let ready = if e.endpoint % 3 == 0 { power_ready } else { dim_ready };
+            let send = pass.select(event, &mut input.remaining, mask, lamp_mask, ready, age);
+            if send != 0 {
+                #[cfg(feature = "homekit")]
+                crate::homekit::prioritize_wheel(send, now);
+                // No await during this pass. Each lane sees only its
+                // final absolute command before its transport can run.
+                engine.event_for(event, now, send, |i,cmd| {
+                    let mut lane = lanes[i].borrow_mut();
+                    lane.pending = Some(cmd);
+                    lane.scroll = matches!(cmd, Command::Level(_)).then_some(input.stamp);
+                    lane.trial = input.permit.map(|permit| (permit, input.stamp));
+                });
+            }
+            input.remaining != 0
+        });
+        drop(q);
         let deadline=now_ms().saturating_add(25);
         idle_until(|| !queue.borrow().is_empty() || now_ms()>=deadline).await;
     }

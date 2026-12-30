@@ -80,35 +80,9 @@ pub fn confirmed(device: Device, cmd: Command) -> bool {
     }
 }
 
-// Bypass a busy lane only if no earlier event affects any of the same
-// targets. In particular a pending group cannot be split or overtaken.
-pub fn next_input(events: impl Iterator<Item = (u16, bool)>) -> Option<usize> {
-    let mut blocked = 0u16;
-    for (i, (mask, ready)) in events.enumerate() {
-        if ready && mask & blocked == 0 {
-            return Some(i);
-        }
-        blocked |= mask;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn delayed_hub_does_not_block_independent_matter_lamp() {
-        assert_eq!(next_input([(2, false), (1, true)].into_iter()), Some(1));
-        assert_eq!(
-            next_input([(2, false), (3, false), (1, true)].into_iter()),
-            None
-        );
-        assert_eq!(
-            next_input([(3, false), (2, true), (4, true)].into_iter()),
-            Some(2)
-        );
-        assert_eq!(next_input([(3, true), (1, true)].into_iter()), Some(0));
-    }
     #[test]
     fn verify_profile_and_physical_state() {
         let light = Device::Light {

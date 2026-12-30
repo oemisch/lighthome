@@ -975,8 +975,13 @@ Zigbee IEEE IDs are 16 hex digits in human-readable MSB-first order. Matter
 node IDs are decimal strings. The IPv6 `address` is optional (a fallback
 if DNS-SD fails); optional `port` (default 5540) applies to that hint. Each wheel has exactly three positions with independent
 `dim` and `power` target lists. Empty lists are ignored; outlets cannot dim.
-Group power is all-off if any enabled member is on, otherwise all-on, and
-requires fresh observations of every member. White lamps use the shared
+Each wheel turn reaches ready group members independently. A busy member
+can catch up for up to 500 ms without replaying steps on other lamps.
+Group power uses one decision across fresh, ready members. If any is on,
+turn those members off, otherwise turn them on. Allow up to 350 ms for
+pending reads before excluding busy members. Offline members receive no
+speculative writes and rejoin on fresh observations for new inputs.
+White lamps use the shared
 dim-to-warm curve; optional top-level `colorProfile` overrides the factory curve.
 
 1. Provision **only test devices** on the isolated lab fabric/network as

@@ -98,6 +98,66 @@ pub(crate) fn same_gesture(first:u16,next:u16)->bool {
     (first==next || (first%3!=0 && next%3!=0 && (first-1)/3==(next-1)/3))
 }
 
+/// One pass over queued wheel reports. Reserve each unfinished target
+/// in FIFO order, not the entire group. Completed targets never re-enter
+/// this report, even after the corresponding transport reconnects.
+#[derive(Default)]
+pub(crate) struct Fanout {
+    blocked: u16,
+    owners: [u8; crate::MAX_LAMPS],
+    waiting: usize,
+}
+
+impl Fanout {
+    pub fn select(&mut self, event: crate::WheelEvent, remaining: &mut u16,
+                  configured: u16, fresh: u16, ready: u16, age: u64) -> u16 {
+        if !(1..=9).contains(&event.endpoint) || event.source >= crate::MAX_WHEELS {
+            *remaining = 0;
+            return 0;
+        }
+        let group = configured.count_ones() > 1;
+        if age > 3000 || (group && age >= 500 && *remaining & configured != configured) {
+            *remaining = 0;
+        }
+        *remaining &= configured & fresh;
+        let power = event.endpoint % 3 == 0;
+        let mut available = *remaining & ready & !self.blocked;
+        // A single transport slot can coalesce a turn and its reversal.
+        // Never overwrite another wheel, a button, or a different position.
+        let owner = 1 + (event.source as u8) * 9 + (event.endpoint as u8 - 1);
+        for (i, &prior) in self.owners.iter().enumerate() {
+            if prior != 0 && (power || (prior-1)/9 != (owner-1)/9 ||
+                !same_gesture(u16::from((prior-1)%9)+1, event.endpoint)) {
+                available &= !(1 << i);
+            }
+        }
+        // A button makes one common decision. Allow a normal in-flight
+        // read to complete, but never wait out a failed transport's timeout.
+        let send = if power && available != *remaining && age < 350 {
+            0
+        } else {
+            available
+        };
+        if send != 0 {
+            for (i, prior) in self.owners.iter_mut().enumerate() {
+                if send & (1 << i) != 0 { *prior = owner; }
+            }
+            *remaining &= !send;
+            if power { *remaining = 0; }
+        }
+        // Do not deliver old steps after an ACK stall. A fresh input
+        // starts its own budget. Preserve order on every waiting lane.
+        if group && age >= 500 { *remaining = 0; }
+        if *remaining != 0 {
+            self.waiting += 1;
+            // Keep room for a full incoming Matter report (32 events).
+            if self.waiting > 32 { *remaining = 0; }
+        }
+        self.blocked |= *remaining;
+        send
+    }
+}
+
 // A battery wheel behind a Thread border router may answer the first
 // CASE request only after its prefix becomes routable. Avoid queuing the
 // handshake on the default route while router advertisements are arriving.
@@ -353,5 +413,138 @@ mod tests {
         assert_eq!(engine.observe(0,false,128,ct,9751), None);
         // Turning on counts as a change on the Pi, too.
         assert_eq!(engine.observe(0,true,128,ct,10001), Some(Command::Temperature(385)));
+    }
+}
+
+#[cfg(test)]
+mod fanout_tests {
+    use super::*;
+    use crate::{ColorProfile, Command, Engine, LampConfig, Position, WheelEvent};
+
+    fn event(source:usize, endpoint:u16, number:u64) -> WheelEvent {
+        WheelEvent { source, endpoint, number, now_ms:100 + number, kind:6, count:1 }
+    }
+
+    fn fixture() -> Engine {
+        let mut engine=Engine::new(5000);
+        for i in 0..4 {
+            assert!(engine.configure_lamp(i,LampConfig{enabled:true,on_off_only:false}));
+            engine.observe(i,true,100,ColorProfile::BrightnessOnly,10);
+        }
+        for source in 0..2 {
+            let targets = if source==0 {7} else {8};
+            assert!(engine.configure_wheel(source,[Position{dim:targets,power:targets};3]));
+        }
+        engine
+    }
+
+    #[test]
+    fn offline_first_middle_last_keep_both_wheels_and_rejoin_without_replay() {
+        use alloc::{collections::VecDeque,vec};
+        for missing in 0..3 {
+            let mut engine=fixture();
+            engine.disconnect(missing);
+            let fresh=15 & !(1<<missing);
+            let mut last=[None;2];
+            let mut queue=VecDeque::new();
+            for number in 1..=12 {
+                for source in 0..2 {
+                    let ep=if number%2==1 {1} else {2};
+                    let e=event(source,ep,number);
+                    assert!(accept_number(&mut last[source],number));
+                    assert!(!accept_number(&mut last[source],number));
+                    assert!(release_scroll(&mut vec![e],&mut queue,64,|e|Some(e.endpoint)));
+                }
+                while let Some(e)=queue.pop_front() {
+                    let mask=engine.targets(e.source,e.endpoint);
+                    let mut left=u16::MAX;
+                    let send=Fanout::default().select(e,&mut left,mask,fresh,fresh,0);
+                    assert_eq!(left,0);
+                    let mut delivered=0;
+                    engine.event_for(e,e.now_ms,send,|i,c|{
+                        assert_eq!(c,Command::Level(if e.endpoint==1 {113} else {100}));
+                        delivered|=1<<i;
+                    });
+                    assert_eq!(delivered,if e.source==0 {7 & fresh} else {8});
+                }
+            }
+            engine.observe(missing,true,50,ColorProfile::BrightnessOnly,114);
+            let mut levels=[None;4];
+            engine.event(event(0,1,15),|i,c|levels[i]=Some(c));
+            for i in 0..3 {
+                assert_eq!(levels[i],Some(Command::Level(if i==missing {63} else {113})));
+            }
+            assert_eq!(levels[3],None);
+        }
+    }
+
+    #[test]
+    fn slow_ack_only_defers_its_own_steps_and_never_replays_completed_targets() {
+        for slow in [1,2,4] {
+            let mut engine=fixture();
+            let mut waiting=[u16::MAX;4];
+            let mut levels=[None;4];
+            for (index,left) in waiting.iter_mut().enumerate() {
+                let mut e=event(0,1,index as u64+1);
+                e.kind=[1,5,5,6][index];
+                e.count=[0,2,3,3][index];
+                let send=Fanout::default().select(e,left,7,15,15 ^ slow,0);
+                assert_eq!((send,*left),(7 ^ slow,slow));
+                engine.event_for(e,e.now_ms,send,|i,c|levels[i]=Some(c));
+            }
+            let mut pass=Fanout::default();
+            for (index,left) in waiting.iter_mut().enumerate() {
+                let mut e=event(0,1,index as u64+1);
+                e.kind=[1,5,5,6][index];
+                e.count=[0,2,3,3][index];
+                let send=pass.select(e,left,7,15,15,150);
+                assert_eq!((send,*left),(slow,0));
+                engine.event_for(e,260,send,|i,c|levels[i]=Some(c));
+            }
+            assert_eq!(levels,[Some(Command::Level(138)),Some(Command::Level(138)),Some(Command::Level(138)),None]);
+        }
+    }
+
+    #[test]
+    fn group_power_ignores_stale_on_and_does_not_wait_for_a_failed_write() {
+        let mut engine=fixture();
+        for i in [0,2] {engine.observe(i,false,80,ColorProfile::BrightnessOnly,100);}
+        let mut left=u16::MAX;
+        let e=event(0,3,1);
+        assert_eq!(Fanout::default().select(e,&mut left,7,7,5,349),0);
+        let send=Fanout::default().select(e,&mut left,7,7,5,350);
+        assert_eq!((send,left),(5,0));
+        let mut commands=[None;4];
+        engine.event_for(e,451,send,|i,c|commands[i]=Some(c));
+        assert_eq!(commands,[Some(Command::Power(true)),None,Some(Command::Power(true)),None]);
+        engine.event(e,|_,_|panic!("duplicate"));
+        engine.event(event(0,3,5010),|_,_|panic!("all stale"));
+    }
+
+    #[test]
+    fn blocked_lane_reserves_order_but_not_other_wheel_or_entire_queue() {
+        let mut pass=Fanout::default();
+        let mut left=u16::MAX;
+        let e=event(0,1,1);
+        assert_eq!(pass.select(e,&mut left,7,15,13,0),5);
+        let mut behind = u16::MAX;
+        assert_eq!(pass.select(e,&mut behind,2,15,15,0),0);
+        let mut independent = u16::MAX;
+        assert_eq!(pass.select(event(1,1,1),&mut independent,8,15,15,0),8);
+        let mut overlapping = u16::MAX;
+        assert_eq!(pass.select(event(1,1,2),&mut overlapping,5,15,15,0),0);
+        assert_eq!(Fanout::default().select(e,&mut left,7,15,15,501),0);
+        assert_eq!(left,0);
+        let mut pass=Fanout::default();
+        let mut queued=0;
+        for n in 1..=64 {
+            let mut left=u16::MAX;
+            assert_eq!(pass.select(event(0,1,n),&mut left,7,15,0,10),0);
+            queued+=usize::from(left!=0);
+        }
+        assert_eq!(queued,32);
+        let mut other=u16::MAX;
+        assert_eq!(pass.select(event(1,1,1),&mut other,8,15,8,10),8);
+        assert_eq!(other,0);
     }
 }

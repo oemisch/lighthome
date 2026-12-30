@@ -249,7 +249,15 @@ impl Engine {
 
     /// Keep gesture timing distinct from dispatch timing for queued transport events.
     /// The caller must invalidate the lane on queue loss; old input never drives a lamp.
-    pub fn event_at(&mut self, event: WheelEvent, dispatch_ms: u64, mut emit: impl FnMut(usize, Command)) {
+    pub fn event_at(&mut self, event: WheelEvent, dispatch_ms: u64, emit: impl FnMut(usize, Command)) {
+        self.event_for(event, dispatch_ms, Targets::MAX, emit);
+    }
+
+    /// The dispatcher may split a turn across transport lanes. Only the
+    /// selected lanes advance gesture state. Never advance a blocked lamp
+    /// and then filter its output, since that would lose its pending steps.
+    fn event_for(&mut self, event: WheelEvent, dispatch_ms: u64, selected: Targets,
+                 mut emit: impl FnMut(usize, Command)) {
         if dispatch_ms < event.now_ms || dispatch_ms - event.now_ms > 3000 ||
             !(1..=9).contains(&event.endpoint) {
             return;
@@ -259,15 +267,18 @@ impl Engine {
         };
         let position = positions[usize::from((event.endpoint - 1) / 3)];
         let power = event.endpoint % 3 == 0;
-        let mask = if power { position.power } else { position.dim };
+        let mask = selected & if power { position.power } else { position.dim };
         let enabled=self.targets(event.source,event.endpoint);
         if power && enabled.count_ones()>1 {
             if event.kind!=6 || event.count!=1 ||
                 self.last_group_power[event.source].is_some_and(|n|event.number<=n) {return;}
             self.last_group_power[event.source]=Some(event.number);
             let fresh=|l:&Lamp|l.observed_at.is_some_and(|prior|dispatch_ms>=prior && dispatch_ms-prior<=self.max_age_ms);
-            if self.lamps.iter().enumerate().any(|(i,l)|enabled&(1<<i)!=0 && !l.as_ref().is_some_and(fresh)) {return;}
-            // Match the native service: any on means all off; all off means all on.
+            // One common decision from the participating lamps only. A
+            // missing member is neither an implicit off nor a veto.
+            let enabled = self.lamps.iter().enumerate().fold(enabled & selected, |bits,(i,l)| {
+                if l.as_ref().is_some_and(fresh) { bits } else { bits & !(1<<i) }
+            });
             let on=!self.lamps.iter().enumerate().any(|(i,l)|enabled&(1<<i)!=0 && l.as_ref().is_some_and(|l|l.observed_on));
             for (i,lamp) in self.lamps.iter_mut().enumerate() {
                 if enabled&(1<<i)!=0 {
@@ -522,12 +533,13 @@ mod tests {
     }
 
     #[test]
-    fn grouped_power_requires_all_fresh_and_uses_any_on_semantics() {
+    fn grouped_power_uses_any_on_among_fresh_members() {
         let mut engine=fixture();
         engine.observe(0,true,120,ColorProfile::BrightnessOnly,10);
         let mut commands=Vec::new();
         engine.event(event(3,10,11),|i,c|commands.push((i,c)));
-        assert!(commands.is_empty());
+        assert_eq!(commands,[(0,Command::Power(false))]);
+        commands.clear();
         engine.observe(1,false,0,ColorProfile::BrightnessOnly,12);
         engine.event(event(3,11,13),|i,c|commands.push((i,c)));
         assert_eq!(commands,[(0,Command::Power(false)),(1,Command::Power(false))]);
