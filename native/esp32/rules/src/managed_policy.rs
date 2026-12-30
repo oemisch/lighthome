@@ -479,6 +479,64 @@ mod fanout_tests {
     }
 
     #[test]
+    fn pending_write_cannot_delay_other_lamps_or_replay_after_rejoin() {
+        use core::{cell::Cell, future::{Future, poll_fn}, task::{Context, Poll, Waker}};
+        let mut engine = fixture();
+        let mut cx = Context::from_waker(Waker::noop());
+        let now = &Cell::new(101);
+        // All targets initially look fresh. The first write stays in flight
+        // across multiple executor ticks until the simulated transport timeout.
+        let mut stalled = None;
+        let mut dispatch = |engine: &mut Engine, e: WheelEvent, left: &mut u16, online: bool| {
+            let mut received = [None; 4];
+            let mask = engine.targets(e.source, e.endpoint);
+            let ready = if stalled.is_some() { mask & !1 } else { mask };
+            let send = Fanout::default().select(e, left, mask, mask, ready, now.get() - e.now_ms);
+            engine.event_for(e, now.get(), send, |slot, cmd| {
+                if slot == 0 && !online {
+                    let mut write = poll_fn(move |_| {
+                        if now.get() < 1101 { Poll::Pending } else { Poll::Ready(Err::<(), _>(cmd)) }
+                    });
+                    assert!(core::pin::Pin::new(&mut write).poll(&mut cx).is_pending());
+                    assert!(stalled.replace(write).is_none());
+                } else {
+                    assert!(received[slot].replace(cmd).is_none());
+                }
+            });
+            let result = stalled.as_mut().map(|w| core::pin::Pin::new(w).poll(&mut cx));
+            if matches!(result, Some(Poll::Ready(_))) { stalled = None; }
+            (received, result)
+        };
+        let mut first = u16::MAX;
+        let up = Some(Command::Level(113));
+        let down = Some(Command::Level(100));
+        let pending = Some(Poll::Pending);
+        assert_eq!(dispatch(&mut engine, event(0, 1, 1), &mut first, false),
+                   ([None, up, up, None], pending));
+        assert_eq!(first, 0);
+        let reverse = event(0, 2, 2);
+        let mut left = u16::MAX;
+        now.set(102);
+        assert_eq!(dispatch(&mut engine, reverse, &mut left, false),
+                   ([None, down, down, None], pending));
+        assert_eq!(left, 1);
+        now.set(602);
+        assert_eq!(dispatch(&mut engine, reverse, &mut left, false), ([None; 4], pending));
+        assert_eq!(left, 0);
+        now.set(1101);
+        assert_eq!(dispatch(&mut engine, reverse, &mut left, false),
+                   ([None; 4], Some(Poll::Ready(Err(Command::Level(113))))));
+        engine.disconnect(0);
+        now.set(1102);
+        engine.observe(0, true, 50, ColorProfile::BrightnessOnly, now.get());
+        assert_eq!(dispatch(&mut engine, reverse, &mut left, true), ([None; 4], None));
+        let next = WheelEvent { now_ms: now.get(), ..event(0, 1, 3) };
+        let mut fresh = u16::MAX;
+        assert_eq!(dispatch(&mut engine, next, &mut fresh, true),
+                   ([Some(Command::Level(63)), up, up, None], None));
+    }
+
+    #[test]
     fn slow_ack_only_defers_its_own_steps_and_never_replays_completed_targets() {
         for slow in [1,2,4] {
             let mut engine=fixture();
