@@ -58,3 +58,6 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I tests/mock_vault_sdk -I main \
     tests/binding_admin_test.c "$target_dir/release/liblighthome_embedded.a" -lm -o "$target_dir/binding-admin-test"
 "$target_dir/binding-admin-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/motion_sink_test.c -o "$target_dir/motion-sink-test"
+"$target_dir/motion-sink-test"

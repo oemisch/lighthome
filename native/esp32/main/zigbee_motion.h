@@ -9,7 +9,8 @@ typedef struct {
 } motion_result_t;
 static struct {
     uint8_t source[8],target[8],src_ep,dst_ep,index,total;
-    bool complete_page;
+    bool complete_page,sink;
+    uint8_t local[8];
     lh_inventory_query_t query;
     motion_result_t result;
 } motion_table;
@@ -82,6 +83,8 @@ static void motion_page(const esp_zb_zdo_binding_table_info_t *page,void *contex
             }else if(entry->dst_addr_mode==ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED){
                 if(entry->dst_endp==motion_table.dst_ep && !memcmp(entry->dst_address.addr_long,motion_table.target,8))
                     r->direct=true;
+                if(entry->dst_endp==LH_MOTION_SINK_EP && !memcmp(entry->dst_address.addr_long,motion_table.local,8))
+                    motion_table.sink=true;
             }else return;
         }
         entry=entry->next;
@@ -171,6 +174,8 @@ static bool motion_read_table(const uint8_t wire[35],bool *locked){
     // Keep the monotonically increasing callback token even across failed reads.
     motion_table.result=(motion_result_t){0};
     motion_table.index=0;
+    motion_table.sink=false;
+    esp_zb_get_long_address(motion_table.local);
     motion_table.src_ep=wire[24];
     motion_table.dst_ep=wire[33];
     for(unsigned i=0;i<8;i++){
@@ -207,13 +212,54 @@ static bool motion_read_table(const uint8_t wire[35],bool *locked){
         child_matches(address,motion_table.source);
 }
 
-bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
+static lh_sink_plan_t sink_plan;
+static lh_inventory_query_t sink_query;
+static bool sink_ack;
+
+static void sink_response(esp_zb_zdp_status_t status,void *context){
+    if(lh_inventory_finish(&sink_query,esp_timer_get_time(),(uintptr_t)context))
+        sink_ack=status==ESP_ZB_ZDP_STATUS_SUCCESS;
+}
+
+static bool sink_apply(const uint8_t wire[35],uint64_t revision,bool *locked){
+    int64_t deadline=sink_plan.until;
+    if(esp_timer_get_time()>=deadline || !router_neighbors(wire,locked,NULL,deadline) ||
+       !lh_sink_take(&sink_plan,wire,revision,router_view.child,esp_timer_get_time()) ||
+       !child_matches(router_view.child,router_view.source) || remote_probe ||
+       lh_join_remaining(&join_window,esp_timer_get_time()) || !motion_network(wire))return false;
+    esp_zb_zdo_bind_req_param_t req={.req_dst_addr=router_view.child,.src_endp=wire[24],
+        .cluster_id=ESP_ZB_ZCL_CLUSTER_ID_ON_OFF,
+        .dst_addr_mode=ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED,.dst_endp=LH_MOTION_SINK_EP};
+    memcpy(req.src_address,router_view.source,8);
+    esp_zb_get_long_address(req.dst_address_u.addr_long);
+    uintptr_t token=lh_inventory_begin(&sink_query,esp_timer_get_time());
+    if(!token || esp_timer_get_time()>=deadline)return false;
+    sink_ack=false;
+    esp_zb_zdo_device_bind_req(&req,sink_response,(void *)token);
+    while(lh_inventory_busy(&sink_query,esp_timer_get_time())){
+        esp_zb_lock_release();
+        vTaskDelay(pdMS_TO_TICKS(40));
+        *locked=lock_ready();
+        if(!*locked)return false;
+    }
+    return sink_ack && sink_query.token==token && motion_network(wire);
+}
+
+bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],char out[200]){
     if(!wire || !out || wire[34]>6 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
     const motion_result_t *r=&motion.result;
     if(!motion_network(wire) || remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()))goto done;
+    if(op!=30 && (wire[34]!=4 || (op!=34 && op!=35)))goto done;
+    if(op==35){
+        if(!sink_apply(wire,revision,&locked))goto done;
+        strcpy(out,"\"acknowledged\":true");
+        ok=true;
+        goto done;
+    }
+    if(op==34)sink_plan.until=0;
     if(wire[34]==3){
         ok=router_neighbors(wire,&locked,out,esp_timer_get_time()+15000000LL);
         goto done;
@@ -221,6 +267,8 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
     if(wire[34]==2 || wire[34]==4){
         if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
         r=&motion_table.result;
+        if(op==34 && !lh_sink_prepare(&sink_plan,wire,revision,router_view.child,esp_timer_get_time(),
+            r->count,r->direct,motion_table.sink))goto done;
     }else if(wire[34]==1 || wire[34]==5){
         uint16_t child=0;
         if(wire[34]==5){
@@ -247,6 +295,11 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
     }else if(!wire[34] && motion.child)goto done;
     int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");
+    if(n>0 && n<200 && wire[34]==4){
+        int extra=snprintf(out+n,200-n,",\"sink\":%s",motion_table.sink?"true":"false");
+        if(extra<=0 || extra>=200-n)goto done;
+        n+=extra;
+    }
     if(n>0 && n<200 && wire[34]>=5){
         int extra=snprintf(out+n,200-n,",\"received\":%u,\"onoff\":%u,\"control\":%u,\"hints\":%u,\"flagged\":%u",
             motion.received,motion.onoff,motion.control,motion.hints,motion.flagged);

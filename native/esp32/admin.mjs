@@ -17,6 +17,7 @@ const commands = [
     ["zigbee-source","rev"], ["binding-plan","rev","binding"],
     ["binding-apply","rev","binding"], ["binding-support","rev"], ["zigbee-power","rev","power"],
     ["zigbee-motion","rev","motion"], ["homekit-status","rev"], ["homekit-setup","rev"], ["homekit-open","rev"],
+    ["motion-sink-plan","rev","motion"], ["motion-sink-apply","rev","motion"],
 ];
 
 class AdminError extends Error {}
@@ -90,7 +91,7 @@ export function request([command, ...args]) {
                 break;
             case "motion": {
                 const mode=["read","observe","table","router","child-table","child-observe","child-read"].indexOf(value?.mode);
-                check(mode>=0);
+                check(mode>=0 && (command==="zigbee-motion" || mode===4));
                 body=bindingFrame({...value,kind:"motion",mask:1,cluster:6,group:0}).subarray(0,35);
                 body[34]=mode;
                 break;
@@ -148,7 +149,12 @@ function response(line, {command,header,body,keepSource}) {
         }
         return result;
     }
-    if (command==="zigbee-motion") {
+    if (command==="motion-sink-apply") {
+        check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
+            reply.acknowledged===true);
+        return {revision,digest,acknowledged:true};
+    }
+    if (command==="zigbee-motion" || command==="motion-sink-plan") {
         const {count,group,direct,ctrl,ontime,ambiguous}=reply;
         const uint=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
         if(body[34]===3){
@@ -165,6 +171,14 @@ function response(line, {command,header,body,keepSource}) {
             typeof direct==="boolean" && typeof ambiguous==="boolean" &&
             (body[34]===2 || body[34]===4 || !direct) && (count>0 || (!group && !direct)) && !(ambiguous && group));
         const result={revision,count,group,direct,ctrl,ontime,ambiguous};
+        if(body[34]===4 && reply.sink!==undefined){
+            check(typeof reply.sink==="boolean" && count>=Number(direct)+Number(reply.sink));
+            result.sink=reply.sink;
+        }
+        if(command==="motion-sink-plan"){
+            check(count===1 && direct && result.sink===false && !group && !ambiguous);
+            return {...result,digest};
+        }
         if(body[34]>=5){
             const {received,onoff,control}=reply;
             check(uint(received,65535) && uint(onoff,received) && uint(control,65535) && count<=onoff);
@@ -424,7 +438,7 @@ async function exchange(host, port, psk, message) {
             const lost = () => reject(new AdminError(message.command === "bridge-import"
                 ? "No verified reply. Check bridge-identity before retrying"
                 : "No verified reply. Check status and config before retrying"));
-            deadline = setTimeout(lost, ["zigbee-motion","stage","bridge-import","zigbee-probe","zigbee-source","binding-plan","binding-apply"].includes(message.command) ? 180000 : 20000);
+            deadline = setTimeout(lost, ["motion-sink-plan","motion-sink-apply","zigbee-motion","stage","bridge-import","zigbee-probe","zigbee-source","binding-plan","binding-apply"].includes(message.command) ? 180000 : 20000);
             socket.once("error",lost).once("close",lost);
             socket.once("secureConnect",() => {
                 if (socket.getProtocol() !== "TLSv1.2" || socket.getCipher().name !== cipher ||

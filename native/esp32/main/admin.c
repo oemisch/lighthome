@@ -175,7 +175,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30 && hdr[0]!=32)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30 && hdr[0]!=32 && hdr[0]!=34 && hdr[0]!=35)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -219,6 +219,8 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 34: // short-lived motion receiver plan
+    case 35: // consume one matching plan
     case 30:{
         uint8_t wire[35];
         int topology_len;
@@ -227,6 +229,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
            !transfer(c,wire,len,false) || mbedtls_sha256(wire,len,hash,0) ||
            memcmp(hash,digest,32) || wire[34]>6 ||
            (topology_len=lh_config_load(buf,LH_CONFIG_MAX,&saved))<=0 || saved!=rev)break;
+        if(hdr[0]!=30 && (wire[34]!=4 || lh_admin_pending()))break;
         if(wire[34]>=3){
             // Reuse the Rust target validator for the selected On/Off endpoint.
             uint8_t target[40]={[37]=6,[38]=1,[39]=2};
@@ -234,7 +237,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
             if(!lh_binding_valid(buf,topology_len,target,1))break;
         }
         c->until=esp_timer_get_time()+35000000;
-        if(!lh_zigbee_motion_check(wire,fields))break;
+        if(!lh_zigbee_motion_check(hdr[0],rev,wire,fields))break;
         for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
         int n=snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"digest\":\"%s\",%s}\n",
             rev,hex,fields);

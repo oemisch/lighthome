@@ -24,6 +24,7 @@
 #include "platform/esp_zigbee_platform.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zigbee_watch.h"
+#include "motion_sink.h"
 #include "zigbee_inventory.h"
 #include "zigbee_binding.h"
 #include "zigbee_start_policy.h"
@@ -215,6 +216,15 @@ static void zigbee_task(void *arg)
     esp_zb_endpoint_config_t endpoint={.endpoint=EP,.app_profile_id=ESP_ZB_AF_HA_PROFILE_ID,
         .app_device_id=ESP_ZB_HA_COLOR_DIMMER_SWITCH_DEVICE_ID};
     if(esp_zb_ep_list_add_ep(endpoints,clusters,endpoint)!=ESP_OK)goto failed;
+    // Dedicated local On/Off receiver. No lamp writes or application
+    // callbacks are attached. Motion inspection remains opt-in.
+    esp_zb_on_off_cluster_cfg_t receiver={0};
+    esp_zb_cluster_list_t *sink=esp_zb_zcl_cluster_list_create();
+    esp_zb_attribute_list_t *onoff=esp_zb_on_off_cluster_create(&receiver);
+    esp_zb_endpoint_config_t gateway={.endpoint=LH_MOTION_SINK_EP,.app_profile_id=ESP_ZB_AF_HA_PROFILE_ID,
+        .app_device_id=ESP_ZB_HA_HOME_GATEWAY_DEVICE_ID};
+    if(!sink || !onoff || esp_zb_cluster_list_add_on_off_cluster(sink,onoff,ESP_ZB_ZCL_CLUSTER_SERVER_ROLE)!=ESP_OK ||
+       esp_zb_ep_list_add_ep(endpoints,sink,gateway)!=ESP_OK)goto failed;
     failure=ZB_FAIL_REGISTER;
     if(esp_zb_device_register(endpoints)!=ESP_OK)goto failed;
     esp_zb_core_action_handler_register(action);

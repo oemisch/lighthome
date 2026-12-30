@@ -496,3 +496,27 @@ test("remote Zigbee neighbor report distinguishes absent peers and invalid evide
     sample.lqi=-1;
     assert.deepEqual(await run(),{revision:"4",...sample});
 });
+
+test("motion sink plan requires a single existing lamp binding and a matching board digest",async t=>{
+    const {key,psk}=fixture(t);
+    const step={network:["0000000000000001","0000000000000002"],mode:"child-table",
+        source:{ieee:"0000000000000003",endpoint:1},target:{ieee:"0000000000000004",endpoint:1}};
+    let count=1, sink=false, wrong=false;
+    const port=await mock(t,psk,data=>{
+        assert.equal(data[79],4);
+        const digest=wrong?"":createHash("sha256").update(data.subarray(45)).digest("hex");
+        return JSON.stringify({ok:true,revision:"4",digest,...(data[0]===35?{acknowledged:true}:
+            {count,group:0,direct:true,sink,ctrl:0,ontime:0,ambiguous:false})})+"\n";
+    });
+    const run=op=>administer(loopback,key,[op,"4",step],port);
+    assert.throws(()=>request(["motion-sink-apply","4",{...step,mode:"read"}]));
+    const plan=await run("motion-sink-plan");
+    assert.equal((await run("motion-sink-apply")).digest,plan.digest);
+    count=2;
+    await assert.rejects(run("motion-sink-plan"));
+    sink=true;
+    assert.equal((await run("zigbee-motion")).sink,true);
+    await assert.rejects(run("motion-sink-plan"));
+    wrong=true;
+    await assert.rejects(run("motion-sink-apply"));
+});

@@ -405,3 +405,22 @@ a change. No binding, admission or group changes are made.
    Only repeated timed commands with consistent destinations support
    a routing decision. Zero deliveries cannot distinguish an idle sender
    from traffic delivered exclusively to another recipient.
+
+### Additional motion receiver on the coordinator
+
+Gateway endpoint 2 has a local On/Off server. It has no forwarding rule,
+so registering the receiver cannot duplicate an existing lamp command.
+Keep routing active and joining closed. Use the same reviewed revision,
+network, source, lamp and `mode: "child-table"` for both programmatic calls.
+
+1. `motion-sink-plan` (34) queries the awake sender through its parent.
+   Inspect the digest and require exactly one On/Off entry for the source
+   endpoint, directed to the selected enabled lamp and no gateway entry.
+2. `motion-sink-apply` (35) rechecks the parent and consumes the matching
+   RAM plan within 12 seconds. It sends one additive Bind_req to the
+   sender for cluster 6, using the local IEEE and endpoint 2. Compare the
+   returned digest to the plan. Never automatically repeat a write.
+3. Even after an acknowledgement or timeout, verify both `direct` and
+   `sink` with a separate `zigbee-motion` child-table read. Use the passive
+   observation procedure above. No unbind or group change is performed.
+   A routing decision still requires confirmed, attributable motion traffic.
