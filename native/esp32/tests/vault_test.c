@@ -35,6 +35,9 @@ static size_t hap_size,hap_pending_size;
 
 static uint8_t claim[BRIDGE_MAX+32],claim_pending[BRIDGE_MAX+32];
 static size_t claim_size,claim_pending_size;
+
+static uint8_t enroll[BRIDGE_MAX+32],enroll_pending[BRIDGE_MAX+32];
+static size_t enroll_size,enroll_pending_size;
 static bool valid_admin;
 bool lh_hidden_input(const char *prompt,char *out,size_t cap){
     if(!strcmp(prompt,"Admin PSK")){
@@ -135,6 +138,7 @@ esp_err_t nvs_open_from_partition(const char *p,const char *n,int mode,nvs_handl
     assert(!strcmp(p,PART)&&!strcmp(n,NS));*h=mode;
     memcpy(hap_pending,hap,hap_size);hap_pending_size=hap_size;
     memcpy(claim_pending,claim,claim_size);claim_pending_size=claim_size;
+    memcpy(enroll_pending,enroll,enroll_size);enroll_pending_size=enroll_size;
     successor_pending=successor;successor_pending_size=successor_size;
     memcpy(admin_pending,admin,admin_size);admin_pending_size=admin_size;
     gateway_pending=gateway;gateway_pending_size=gateway_size;
@@ -155,6 +159,12 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
         if(out && *size<claim_size)return ESP_FAIL;
         if(out)memcpy(out,claim,claim_size);
         *size=claim_size;return ESP_OK;
+    }
+    if(!strcmp(k,pending_slot.key)){
+        if(!enroll_size)return ESP_ERR_NVS_NOT_FOUND;
+        if(out && *size<enroll_size)return ESP_FAIL;
+        if(out)memcpy(out,enroll,enroll_size);
+        *size=enroll_size;return ESP_OK;
     }
     if(!strcmp(k,admin_slot.key)){
         if(!admin_size)return ESP_ERR_NVS_NOT_FOUND;
@@ -209,6 +219,10 @@ esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
         assert(size<=sizeof(claim_pending));
         memcpy(claim_pending,in,size);claim_pending_size=size;return ESP_OK;
     }
+    if(!strcmp(k,pending_slot.key)){
+        assert(size<=sizeof(enroll_pending));
+        memcpy(enroll_pending,in,size);enroll_pending_size=size;return ESP_OK;
+    }
     if(!strcmp(k,admin_slot.key)){
         assert(!admin_size && size==sizeof(admin_pending));
         memcpy(admin_pending,in,size);admin_pending_size=size;return ESP_OK;
@@ -254,6 +268,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){
 esp_err_t nvs_commit(nvs_handle_t h){assert(h==NVS_READWRITE);if(fail_commit)return ESP_FAIL;
     memcpy(hap,hap_pending,hap_pending_size);hap_size=hap_pending_size;
     memcpy(claim,claim_pending,claim_pending_size);claim_size=claim_pending_size;
+    memcpy(enroll,enroll_pending,enroll_pending_size);enroll_size=enroll_pending_size;
     memcpy(admin,admin_pending,admin_pending_size);admin_size=admin_pending_size;
     successor=successor_pending;successor_size=successor_pending_size;
     memcpy(probe,probe_pending,probe_pending_size);probe_size=probe_pending_size;
@@ -513,13 +528,29 @@ int main(void){
     lh_vault_register_console();
     assert(lh_claim_unused());
     fail_commit=true;
-    assert(!lh_claim_mark_used());
+    lh_pending_t example={.id={1},.size=1,.leaf={1}};
+    uint8_t record[sizeof example],restored[sizeof example];
+    memcpy(record,&example,sizeof example);
+    assert(!lh_claim_stage(record,sizeof record));
+    assert(!lh_claim_load(restored,sizeof restored));
+    fail_commit=false;
+    assert(lh_claim_stage(record,sizeof record));
+    assert(!lh_claim_stage(record,sizeof record));
+    assert(lh_claim_load(restored,sizeof restored)==sizeof record);
+    assert(!memcmp(record,restored,sizeof record));
+    enroll[36]^=1;
+    assert(lh_claim_load(restored,sizeof restored)<0);
+    enroll[36]^=1;
+    fail_commit=true;
+    assert(!lh_claim_mark_used() && !lh_claim_committed());
     fail_commit=false;
     assert(lh_claim_unused() && lh_claim_mark_used());
     assert(!lh_claim_unused() && !lh_claim_mark_used());
     claim[0]^=1;
     assert(!lh_claim_unused() && !lh_claim_mark_used());
     claim[0]^=1;
+    assert(lh_claim_committed());
+    enroll_size=0;
     claim_size=0; // independent legacy fixture with no tombstone
     test_admin();
     assert(!lh_claim_unused() && !lh_claim_mark_used() && !claim_size);

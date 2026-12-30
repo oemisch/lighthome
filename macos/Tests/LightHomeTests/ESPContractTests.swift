@@ -248,6 +248,14 @@ extension ESPContractTests {
         let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
         let label = try HubLabel(scan: fixture.label)
+        defer {
+            for qr in [fixture.label, fixture.wrong] {
+                let fields = qr.components(separatedBy: ":")
+                if fields.count == 5, let der = Data(base64Encoded: fields[3]) {
+                    HubEnrollment.removePendingFixture(der)
+                }
+            }
+        }
         let setup = try ESPConnection(host: "127.0.0.1", port: label.port)
         let target = try ESPConnection(host: setup.host, port: fixture.admin)
         guard !ESPCredentials.contains(for: target) else { throw ESPClientError.invalidInput }
@@ -256,7 +264,15 @@ extension ESPContractTests {
             XCTFail("Untrusted leaf accepted")
         } catch { }
         XCTAssertFalse(ESPCredentials.contains(for: target))
-        try await label.redeem(at: setup, for: target)
+        // The lab loses the first certificate response and the first confirmation.
+        for _ in 0..<2 {
+            do {
+                try await HubLabel(scan: fixture.label).redeem(at: setup, for: target)
+                XCTFail("Unexpected success before acknowledgement")
+            } catch ESPClientError.invalidResponse { }
+            XCTAssertFalse(ESPCredentials.contains(for: target))
+        }
+        try await HubLabel(scan: fixture.label).redeem(at: setup, for: target)
         defer { try? ESPCredentials.remove(for: target) }
         do {
             try await label.redeem(at: setup, for: target)

@@ -18,9 +18,11 @@
 		DC69ACD8F0D7430686365D0B /* LightHomeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */; };
 		ECB241558E97EB99141D2DA5 /* Configuration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DB911738FC4EA7045CADBF3 /* Configuration.swift */; };
 		FFC83D4EA0B56F173ADF862A /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 6E82C15E39FDB63E9AB28956 /* Citadel */; };
+		BB368123A0B56F173ADF862A /* SwiftASN1 in Frameworks */ = {isa = PBXBuildFile; productRef = A523C73B39FDB63E9AB28956 /* SwiftASN1 */; };
 		2FDC55CE0000000000000000 /* ESPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000100 /* ESPClient.swift */; };
 		2FDC55CE0000000000000001 /* ESPPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000101 /* ESPPairing.swift */; };
 		9A8B7C6D0000000000000005 /* ESPOverview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A8B7C6D0000000000000105 /* ESPOverview.swift */; };
+		B365CA820000000000000005 /* HubEnrollment.swift in Sources */ = {isa = PBXBuildFile; fileRef = B365CA820000000000000105 /* HubEnrollment.swift */; };
 		2FDC55CE0000000000000002 /* ESPConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000102 /* ESPConnectionView.swift */; };
 		2FDC55CE0000000000000003 /* ESPContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000103 /* ESPContract.swift */; };
 		2FDC55CE0000000000000004 /* ESPContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000104 /* ESPContractTests.swift */; };
@@ -51,6 +53,7 @@
 		2FDC55CE0000000000000100 /* ESPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPClient.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000101 /* ESPPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPPairing.swift; sourceTree = "<group>"; };
 		9A8B7C6D0000000000000105 /* ESPOverview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPOverview.swift; sourceTree = "<group>"; };
+		B365CA820000000000000105 /* HubEnrollment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubEnrollment.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000102 /* ESPConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPConnectionView.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000103 /* ESPContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPContract.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000104 /* ESPContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPContractTests.swift; sourceTree = "<group>"; };
@@ -63,6 +66,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				FFC83D4EA0B56F173ADF862A /* Citadel in Frameworks */,
+				BB368123A0B56F173ADF862A /* SwiftASN1 in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -110,6 +114,7 @@
 				83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */,
 				2FDC55CE0000000000000101 /* ESPPairing.swift */,
 				9A8B7C6D0000000000000105 /* ESPOverview.swift */,
+				B365CA820000000000000105 /* HubEnrollment.swift */,
 				2FDC55CE0000000000000102 /* ESPConnectionView.swift */,
 				3E209E89DF70171C705C8F0B /* MobileSession.swift */,
 			);
@@ -152,6 +157,7 @@
 			name = LightHome;
 			packageProductDependencies = (
 				6E82C15E39FDB63E9AB28956 /* Citadel */,
+				A523C73B39FDB63E9AB28956 /* SwiftASN1 */,
 			);
 			productName = LightHome;
 			productReference = BFF5616A39506820D3D82CB2 /* LightHome.app */;
@@ -199,6 +205,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				1871D7275ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "Citadel" */,
+				B189CFAD5ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "swift-asn1" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = AB2BF80C167592DD334E464A /* Products */;
@@ -239,6 +246,7 @@
 				2FDC55CE0000000000000000 /* ESPClient.swift in Sources */,
 				2FDC55CE0000000000000001 /* ESPPairing.swift in Sources */,
 				9A8B7C6D0000000000000005 /* ESPOverview.swift in Sources */,
+				B365CA820000000000000005 /* HubEnrollment.swift in Sources */,
 				2FDC55CE0000000000000002 /* ESPConnectionView.swift in Sources */,
 				76DD8CE9F982777A4F8B12F0 /* MobileSession.swift in Sources */,
 			);
@@ -489,6 +497,14 @@
 				version = 0.12.1;
 			};
 		};
+		B189CFAD5ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "swift-asn1" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-asn1.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.8.1;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -496,6 +512,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 1871D7275ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "Citadel" */;
 			productName = Citadel;
+		};
+		A523C73B39FDB63E9AB28956 /* SwiftASN1 */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B189CFAD5ADD4D83CE6F061F /* XCRemoteSwiftPackageReference "swift-asn1" */;
+			productName = SwiftASN1;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

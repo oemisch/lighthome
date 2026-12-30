@@ -54,7 +54,7 @@ struct ESPConnection: Hashable, Codable {
         }
     }
 
-    fileprivate func url(path: String, operationID: String? = nil) throws -> URL {
+    func url(path: String, operationID: String? = nil) throws -> URL {
         guard var parts = URLComponents(string: "https://\(authority)") else {
             throw ESPClientError.invalidEndpoint
         }
@@ -68,13 +68,16 @@ struct ESPConnection: Hashable, Codable {
 }
 
 enum ESPCredentials {
+    #if os(iOS)
     private struct Stored: Codable {
         var certificate: Data
         var pkcs12: Data
         var passphrase: String
+        var phone: HubEnrollment? = nil
     }
 
-    fileprivate struct TLSMaterial {
+    #endif
+    struct TLSMaterial {
         let anchor: SecCertificate
         let identity: SecIdentity
         let chain: [SecCertificate]
@@ -114,14 +117,25 @@ enum ESPCredentials {
         }
     }
 
+    static func activate(_ phone: HubEnrollment, for connection: ESPConnection) throws {
+        let stored = Stored(certificate: phone.anchor, pkcs12: Data(), passphrase: "", phone: phone)
+        var item = query(connection)
+        item[kSecValueData as String] = try JSONEncoder().encode(stored)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess else { throw ESPClientError.keychain(status) }
+    }
+
     static func remove(for connection: ESPConnection) throws {
+        let phone = try? stored(for: connection).phone
         let result = SecItemDelete(query(connection) as CFDictionary)
+        if result == errSecSuccess { phone?.discard() }
         guard result == errSecSuccess || result == errSecItemNotFound else {
             throw ESPClientError.keychain(result)
         }
     }
 
-    fileprivate static func load(for connection: ESPConnection) throws -> TLSMaterial {
+    private static func stored(for connection: ESPConnection) throws -> Stored {
         var item = query(connection)
         item[kSecReturnData as String] = true
         var value: CFTypeRef?
@@ -132,6 +146,12 @@ enum ESPCredentials {
               let stored = try? JSONDecoder().decode(Stored.self, from: data) else {
             throw ESPClientError.invalidIdentity
         }
+        return stored
+    }
+
+    fileprivate static func load(for connection: ESPConnection) throws -> TLSMaterial {
+        let stored = try stored(for: connection)
+        if let phone = stored.phone { return try phone.material() }
         let anchor = try certificate(from: stored.certificate)
         let (identity, chain) = try importIdentity(stored.pkcs12, passphrase: stored.passphrase)
         return TLSMaterial(anchor: anchor, identity: identity, chain: chain)
@@ -458,7 +478,7 @@ final class ESPClient {
 // One delegate and one request per ephemeral session. The session's serial
 // delegate queue owns authentication state and the credential never becomes a
 // URLCredentialStorage entry or follows an HTTP redirect.
-private final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let connection: ESPConnection
     private let material: ESPCredentials.TLSMaterial?
     private let anchor: SecCertificate
@@ -540,26 +560,23 @@ struct HubLabel {
     let port: Int
     private let leaf: SecCertificate
     private let bearer: String
-    private let password: String
 
     init(scan: String) throws {
         guard scan.utf8.count <= 2300 else { throw ESPClientError.invalidInput }
         let fields = scan.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard fields.count == 6, fields[0] == "LH1",
+        guard fields.count == 5, fields[0] == "LH2",
               let host = ESPAddressHint.host(fields[1]), host == fields[1],
               let port = Int(fields[2]), String(port) == fields[2], (49152...65535).contains(port),
               let der = Data(base64Encoded: fields[3]), der.count <= 1536,
               let leaf = SecCertificateCreateWithData(nil, der as CFData),
               SecCertificateCopyData(leaf) as Data == der,
-              fields[4] != fields[5],
-              fields.suffix(2).allSatisfy({ field in
+              fields.suffix(1).allSatisfy({ field in
                   field.utf8.count == 64 && field.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
               }) else { throw ESPClientError.invalidInput }
         self.host = host
         self.port = port
         self.leaf = leaf
         bearer = fields[4]
-        password = fields[5]
     }
 
     func claim() async throws -> ESPConnection {
@@ -579,31 +596,7 @@ struct HubLabel {
               !ESPCredentials.contains(for: target) else {
             throw ESPClientError.invalidInput
         }
-        let url = try setup.url(path: "/setup/claim")
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = "POST"
-        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.urlCredentialStorage = nil
-        config.httpCookieStorage = nil
-        config.tlsMinimumSupportedProtocolVersion = .TLSv12
-        config.timeoutIntervalForResource = 15
-        let session = URLSession(configuration: config, delegate: TLSDelegate(setup: setup, leaf: leaf),
-                                 delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, result) = try await session.bytes(for: request)
-        guard let response = result as? HTTPURLResponse, response.url == url,
-              response.statusCode == 200, response.mimeType == "application/x-pkcs12",
-              (1...4096).contains(response.expectedContentLength) else { throw ESPClientError.invalidResponse }
-        var archive = Data()
-        for try await byte in bytes {
-            guard archive.count < 4096 else { throw ESPClientError.invalidResponse }
-            archive.append(byte)
-        }
-        guard archive.count == response.expectedContentLength else { throw ESPClientError.invalidResponse }
-        try ESPCredentials.save(for: target, serverCertificate: SecCertificateCopyData(leaf) as Data,
-                                clientPKCS12: archive, passphrase: password, createOnly: true)
+        try await HubEnrollment.run(setup: setup, target: target, anchor: leaf, bearer: bearer)
     }
 }
 #endif

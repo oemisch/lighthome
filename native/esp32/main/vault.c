@@ -1,6 +1,7 @@
 // Device-bound authenticated credentials. No hardware-key generation or eFuse writes.
 // A separately provisioned read/write-protected HMAC_UP key is required.
 #include "vault.h"
+#include "hub_claim.h"
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #include "lwip/inet.h"
@@ -1184,6 +1185,7 @@ bool lh_remote_resume(uint64_t revision){
     return revision && !boot_start(2,args);
 }
 
+static const bridge_slot_t pending_slot={"hub_pending",{'L','H','P','2'},"LightHome/hub/pending/v2"};
 static const bridge_slot_t claim_slot={"hub_claim",{'L','H','C','1'},"LightHome/hub/claimed/v1"};
 bool lh_claim_unused(void){
     hmac_key_id_t id;
@@ -1204,7 +1206,25 @@ bool lh_claim_unused(void){
     nvs_close(h);
     return empty;
 }
+int lh_claim_load(uint8_t *out,size_t cap){
+    return bridge_load(&pending_slot,out,cap);
+}
+bool lh_claim_stage(const uint8_t *data,size_t len){
+    return len==sizeof(lh_pending_t) && lh_claim_unused() && bridge_save(&pending_slot,data,len);
+}
+static bool claim_id(uint8_t id[32]){
+    lh_pending_t pending;
+    if(lh_claim_load((uint8_t*)&pending,sizeof pending)!=sizeof pending ||
+       !pending.size || pending.size>sizeof pending.leaf)return false;
+    memcpy(id,pending.id,sizeof pending.id);
+    return true;
+}
+bool lh_claim_committed(void){
+    uint8_t id[32],marker[32];
+    return bridge_load(&claim_slot,marker,sizeof marker)==sizeof marker &&
+           claim_id(id) && !memcmp(id,marker,sizeof id);
+}
 bool lh_claim_mark_used(void){
-    const uint8_t marker=1;
-    return lh_claim_unused() && bridge_save(&claim_slot,&marker,1);
+    uint8_t id[32];
+    return lh_claim_unused() && claim_id(id) && bridge_save(&claim_slot,id,sizeof id);
 }

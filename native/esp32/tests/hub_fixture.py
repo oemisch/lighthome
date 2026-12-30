@@ -7,7 +7,7 @@ import json
 import pathlib
 import secrets
 import ssl
-import shutil
+import os
 import subprocess
 import tempfile
 import threading
@@ -17,11 +17,11 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID,ExtendedKeyUsageOID as EKU
 from cryptography.hazmat.primitives import hashes,serialization as ser
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import pkcs12
+
 from ipaddress import ip_address
 from datetime import datetime,timedelta,timezone
-def create(address,password):
-    if not password or len(password)<12: raise ValueError('A protected client archive is required')
+def create(address):
+
     def issue(name,issuer=None,server=False):
         k=ec.generate_private_key(ec.SECP256R1())
         subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'LightHome '+name)])
@@ -40,13 +40,12 @@ def create(address,password):
     roots=issue('ESP CA')
     clients=issue('Clients CA')
     key,server=issue('ESP',roots,True)
-    phone,cert=issue('iPhone',clients)
+
     def der(c):return c.public_bytes(ser.Encoding.DER)
     board=(der(server),der(clients[1]),key.private_bytes(ser.Encoding.DER,ser.PrivateFormat.TraditionalOpenSSL,ser.NoEncryption()))
     assert all(0<len(x)<=1536 for x in board)
-    archive=pkcs12.serialize_key_and_certificates(b'LightHome iPhone',phone,cert,[clients[1]],ser.BestAvailableEncryption(password))
-    assert pkcs12.load_key_and_certificates(archive,password)[1]==cert
-    return board,archive
+    issuer = clients[0].private_bytes(ser.Encoding.DER, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption())
+    return board, issuer
 
 
 class Window(ct.Structure):
@@ -54,30 +53,32 @@ class Window(ct.Structure):
 
 
 class Grant(ct.Structure):
-    _fields_ = [('digest', ct.c_ubyte * 32), ('data', ct.c_ubyte * 4096), ('size', ct.c_size_t)]
+    _fields_ = [('digest', ct.c_ubyte * 32), ('key', ct.c_char_p), ('size', ct.c_size_t),
+                ('ca', ct.c_char_p), ('ca_size', ct.c_size_t),
+                ('start', ct.c_char_p), ('end', ct.c_char_p)]
 
 
-Commit = ct.CFUNCTYPE(ct.c_bool)
+class Pending(ct.Structure):
+    _fields_ = [('id', ct.c_ubyte * 32), ('digest', ct.c_ubyte * 32),
+                ('size', ct.c_uint32), ('leaf', ct.c_ubyte * 768)]
+
+
 host = '127.0.0.1'
-password = secrets.token_hex(32)
 token = secrets.token_hex(32)
-board, archive = create(host, password.encode())
-other, _ = create(host, password.encode())
+board, issuer = create(host)
+other, _ = create(host)
 grant = Grant()
 grant.digest[:] = hashlib.sha256(token.encode()).digest()
-grant.data[:len(archive)] = archive
-grant.size = len(archive)
-used = False
-
-
-@Commit
-def mark():
-    global used
-    if used:
-        return False
-    used = True
-    return True
-
+grant.ca = board[1]
+grant.ca_size = len(board[1])
+grant.key = issuer
+grant.size = len(issuer)
+utc = datetime.now(timezone.utc)
+grant.start = (utc - timedelta(minutes=5)).strftime('%Y%m%d%H%M%S').encode()
+grant.end = (utc + timedelta(days=1)).strftime('%Y%m%d%H%M%S').encode()
+done = threading.Event()
+first = None
+confirmed = False
 
 def now():
     return time.monotonic_ns() // 1000
@@ -85,6 +86,26 @@ def now():
 
 def window():
     return Window(now() + 120_000_000, 5)
+
+
+def issue(csr, proof, state):
+    record = Pending()
+    if not lib.lh_claim_issue(state, grant, proof, now(), csr, len(csr), record):
+        return None
+    assert bytes(record.id) == hashlib.sha256(csr).digest()
+    return bytes(record.leaf[:record.size])
+
+
+def check_failures(csr, proof):
+    assert not issue(csr, proof, Window(now(), 5))
+    blocked = window()
+    for _ in range(5):
+        assert not issue(csr, ('Bearer ' + secrets.token_hex(32)).encode(), blocked)
+    assert not issue(csr, proof, blocked)
+    assert not issue(csr[:-1] + bytes([csr[-1] ^ 1]), proof, window())
+    lib.lh_test_fault(1)
+    assert not issue(csr, proof, window())
+    lib.lh_test_fault(0)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -100,21 +121,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.server is control and self.path == '/fixture':
-            fields = ['LH1', 'lighthome-123456.local', str(setup.server_port),
-                      base64.b64encode(board[0]).decode(), token, password]
+            fields = ['LH2', 'lighthome-123456.local', str(setup.server_port),
+                      base64.b64encode(board[0]).decode(), token]
             wrong = fields.copy()
             wrong[3] = base64.b64encode(other[0]).decode()
             self.send(200, json.dumps(dict(label=':'.join(fields), wrong=':'.join(wrong),
                                           admin=admin.server_port)).encode())
-        elif self.server is admin and self.connection.getpeercert() and self.path == '/v1/config':
+        elif self.server is admin and self.path == '/v1/config':
+            peer = self.connection.getpeercert(binary_form=True)
+            assert lib.lh_claim_authorized(peer, len(peer))
+            done.set()
             self.send(200, b'{"revision":"8","topology":{"lamps":[{"id":"desk","peer":{"type":"matter"},"profile":"rgb","endpoint":1}],"wheels":[]}}')
         else:
             self.send(404, b'')
 
     def do_POST(self):
-        if self.server is setup and self.path == '/setup/claim' and consume(
-                state, grant, self.headers.get('Authorization', '').encode(), now(), mark):
-            self.send(200, archive, 'application/x-pkcs12')
+        global first, confirmed, state
+        if self.server is setup and self.path == '/setup/claim':
+            csr = self.rfile.read(int(self.headers['Content-Length']))
+            proof = self.headers.get('Authorization', '').encode()
+            if first is None:
+                state = window()
+                check_failures(csr, proof)
+            leaf = issue(csr, proof, state)
+            assert leaf
+            if first is None:
+                first = leaf
+                # Simulate lost response and fresh volatile firmware state.
+                state = window()
+                rival = x509.CertificateSigningRequestBuilder().subject_name(
+                    x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Rival')])).sign(
+                        ec.generate_private_key(ec.SECP256R1()), hashes.SHA256()).public_bytes(ser.Encoding.DER)
+                assert not issue(rival, proof, state)
+                assert not lib.lh_claim_authorized(first, len(first))
+                print('pending persisted, rival denied, first reply lost', flush=True)
+                self.send(503, b'')
+                return
+            assert leaf == first
+            self.send(200, leaf, 'application/pkix-cert')
+        elif self.server is admin and self.path == '/setup/confirm':
+            peer = self.connection.getpeercert(binary_form=True)
+            assert peer == first
+            if not confirmed:
+                assert not lib.lh_claim_confirm(other[0], len(other[0]), now(), state.deadline)
+                assert not lib.lh_claim_confirm(peer, len(peer), now(), 0)
+                lib.lh_test_fault(1)
+                assert not lib.lh_claim_confirm(peer, len(peer), now(), state.deadline)
+                assert not lib.lh_claim_authorized(peer, len(peer))
+                lib.lh_test_fault(0)
+            assert lib.lh_claim_confirm(peer, len(peer), now(), state.deadline)
+            if not confirmed:
+                confirmed = True
+                state = window()
+                print('mTLS confirmed, final reply lost', flush=True)
+                self.send(503, b'')
+                return
+            print('same phone resumed, confirmation idempotent', flush=True)
+            self.send(204, b'')
         else:
             self.send(403, b'')
 
@@ -143,24 +206,20 @@ def server(folder, mutual=False):
 with tempfile.TemporaryDirectory() as path:
     folder = pathlib.Path(path)
     source = pathlib.Path(__file__).resolve().parents[1]/'main'/'hub_claim.c'
-    if shutil.which('pkg-config'):
-        flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True).split()
-    else:
-        prefix = subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip()
-        flags = ['-I'+prefix+'/include', '-L'+prefix+'/lib', '-lcrypto']
-    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', str(source), '-o',
-                    str(folder/'claim.so'), *flags], check=True)
-    consume = ct.CDLL(str(folder/'claim.so')).lh_claim_consume
-    consume.argtypes = [ct.POINTER(Window), ct.POINTER(Grant), ct.c_char_p, ct.c_int64, Commit]
-    consume.restype = ct.c_bool
-    proof = ('Bearer ' + token).encode()
-    assert not consume(Window(10, 5), grant, proof, 10, mark)
-    blocked = window()
-    for _ in range(5):
-        assert not consume(blocked, grant, ('Bearer ' + secrets.token_hex(32)).encode(), now(), mark)
-    assert not consume(blocked, grant, proof, now(), mark)
-    assert not consume(window(), grant, proof, now(), Commit(lambda: False))
-    assert not used
+    mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
+    libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
+    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
+                    '-I'+str(pathlib.Path(__file__).parent), str(source),
+                    str(libs/'libmbedx509.a'), str(libs/'libmbedcrypto.a'),
+                    '-o', str(folder/'claim.so')], check=True)
+    lib = ct.CDLL(str(folder/'claim.so'))
+    lib.lh_claim_issue.argtypes = [ct.POINTER(Window), ct.POINTER(Grant), ct.c_char_p, ct.c_int64,
+                                   ct.c_char_p, ct.c_size_t, ct.POINTER(Pending)]
+    lib.lh_claim_issue.restype = ct.c_bool
+    lib.lh_claim_authorized.argtypes = [ct.c_char_p, ct.c_size_t]
+    lib.lh_claim_authorized.restype = ct.c_bool
+    lib.lh_claim_confirm.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int64, ct.c_int64]
+    lib.lh_claim_confirm.restype = ct.c_bool
     state = window()
     admin = server(folder, True)
     setup = server(folder)
@@ -168,12 +227,5 @@ with tempfile.TemporaryDirectory() as path:
     for service in [setup, admin, control]:
         threading.Thread(target=service.serve_forever, daemon=True).start()
     print(control.server_port, flush=True)
-    for _ in range(240):
-        if used:
-            assert not consume(state, grant, proof, now(), mark)
-            assert not consume(window(), grant, proof, now(), mark)
-            print('Claim accepted once. Replay denied after session reset.', flush=True)
-            time.sleep(20)
-            break
-        time.sleep(0.5)
-    assert used
+    assert done.wait(480)
+    time.sleep(5)
