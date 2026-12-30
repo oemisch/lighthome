@@ -133,3 +133,31 @@ flow before discovery using a short discriminator. No QR conversion.
 Long codes, mixed fields, Wi-Fi and Thread provisioning are excluded from
 this extension. An accepted operation still requires status confirmation.
 After a lost response check the existing operation ID before any new attempt.
+
+## USB-authorized phone invitation for an existing controller (internal build 4)
+
+On the provisioning Mac, use **iPhone verbinden.command** with the trusted
+C5 on USB, its console idle, an active saved route and the existing private
+admin key and IPv4 record. The local toolchain needs pyserial, cryptography,
+Swift and Node. Keep the Mac, phone and ESP on the same trusted private LAN.
+Allow the temporary incoming connection on the Mac. Scan only from the
+trusted Mac screen in **Settings → ESP Connection → Scan Hub QR Code**.
+Keep the QR private. Closing the window stops issuance.
+
+The Mac provisions a separate read-only CA and a pinned TLS server identity
+via hidden USB prompts. It stores keys under the user-only phone-readonly
+directory beside the existing admin key. This development tool relies on
+the security of that local account and USB connection. No private client
+key leaves the phone. One 120-second window admits one distinct signed
+request, up to five attempts. A new window authorizes another phone.
+An issued certificate remains usable in later listener windows. Closing
+the QR does not revoke a certificate. There is no per-phone revocation yet.
+
+The ESP authenticates the phone on TCP 8445 and accepts only empty
+POST /setup/confirm and GET /v1/config for the current route snapshot.
+It does not expose accessory commissioning or change saved ownership.
+The full admin listener on 8443 and this USB listener are mutually exclusive.
+TCP 8444 stays reserved for existing authenticated maintenance. USB time
+initializes a separate 20-minute authorization window. After expiry or
+reboot, run the launcher again and use the saved connection without scanning.
+An IP change requires reprovisioning. Do not delete the previous credentials.

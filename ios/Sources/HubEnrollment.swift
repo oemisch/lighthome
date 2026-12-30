@@ -142,7 +142,7 @@ struct HubEnrollment: Codable {
             for identity in identities {
                 var cert: SecCertificate?
                 if SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, cert == leaf {
-                    return .init(anchor: root, identity: identity, chain: [])
+                    return .init(anchor: root, identity: identity, chain: [], requiresPinnedLeaf: true)
                 }
             }
         }

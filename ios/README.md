@@ -19,6 +19,21 @@ Device status and configuration load on demand over SSH. Saving validates and pr
 
 The Pi pairs accessories it can discover on the local IP network. If a factory-new accessory needs Bluetooth to join Wi-Fi or Thread, get it onto the network first and use a fresh sharing code. Pairing adds the accessory to the Pi’s Matter fabric. Native Pi releases still need a separately prepared snapshot to use the new pairing.
 
+## Add a hub with a QR code
+
+In **Settings → ESP Connection → Scan Hub QR Code**, scan the LightHome
+setup code shown on your trusted Mac, or the hub’s original setup label.
+This option is also available with an existing connection. Keep the code
+private. Use **Pair with ESP** separately for Matter accessories.
+
+Build 4 supports LH3 setup from a Mac on the same private network. The
+temporary Mac address is used only for enrollment. Both addresses must
+match the same pinned certificate. Confirmation and configuration use
+the ESP address on port 8445 with mutual TLS. Original LH2 labels still
+use the hub’s local name and port 8443. A successful scan selects the
+new connection and keeps existing Keychain entries. Nearby suggestions
+only fill the address and never change the port.
+
 ## Pair directly with an ESP controller
 
 1. Follow the [ESP mobile pairing guide](../native/esp32/MOBILE_PAIRING.md)

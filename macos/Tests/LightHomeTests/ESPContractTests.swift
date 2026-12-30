@@ -240,6 +240,50 @@ extension ESPContractTests {
         }
     }
 
+    func testHubLabelRoutes() throws {
+        // Endpoint validation is independent of certificate and bearer material.
+        let original = ["LH2", "lighthome-01abcd.local", "49152", "", ""]
+        let legacy = try HubLabel.endpoints(original)
+        XCTAssertEqual(legacy.setup, try ESPConnection(host: original[1], port: 49152))
+        XCTAssertEqual(legacy.target, try ESPConnection(host: original[1], port: 8443))
+        let fields = ["LH3", "192.168.10.2", "65535", "", "", "192.168.10.3"]
+        let route = try HubLabel.endpoints(fields)
+        XCTAssertEqual(route.setup, try ESPConnection(host: fields[1], port: 65535))
+        XCTAssertEqual(route.target, try ESPConnection(host: fields[5], port: 8445))
+        for invalid in [original + [fields[5]], Array(fields.dropLast()), fields + [""], []] {
+            XCTAssertThrowsError(try HubLabel.endpoints(invalid))
+        }
+        for address in ["10.0.0.2", "172.16.0.2", "172.31.0.2", "192.168.0.2"] {
+            var candidate = fields
+            candidate[1] = address
+            XCTAssertEqual(try HubLabel.endpoints(candidate).setup.host, address)
+        }
+        for address in ["", "127.0.0.1", "192.168.0.256", "192.168.01.2", "10.0.1",
+                        "10.0.0.+1", "192.168.0.2 ", "172.15.0.1", "172.32.0.1", "169.254.1.1",
+                        "203.0.113.1", "224.0.0.1", "::1", original[1], "user@10.0.0.2"] {
+            for index in [1, 5] {
+                var candidate = fields
+                candidate[index] = address
+                XCTAssertThrowsError(try HubLabel.endpoints(candidate))
+            }
+        }
+        for port in ["", "049152", "+49152", "49151", "8444", "65536", "50000 "] {
+            for var candidate in [original, fields] {
+                candidate[2] = port
+                XCTAssertThrowsError(try HubLabel.endpoints(candidate))
+            }
+        }
+        for host in [fields[1], "LIGHTHOME-01ABCD.local", original[1] + "."] {
+            var candidate = original
+            candidate[1] = host
+            XCTAssertThrowsError(try HubLabel.endpoints(candidate))
+        }
+        var same = fields
+        same[5] = same[1]
+        XCTAssertThrowsError(try HubLabel.endpoints(same))
+        XCTAssertThrowsError(try HubLabel(scan: fields.joined(separator: ":")))
+    }
+
     func testHubLoopback() async throws {
         guard let port = ProcessInfo.processInfo.environment["LH_HUB_TEST_PORT"].flatMap(Int.init),
               (1024...65535).contains(port) else { throw XCTSkip("Requires hub_fixture.py") }

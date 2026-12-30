@@ -17,13 +17,13 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>NSCameraUsageDescription</key>
 	<string>LightHome uses the camera to scan LightHome hub and Matter accessory QR codes.</string>
 	<key>NSBonjourServices</key>
 	<array><string>_hap._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>LightHome looks for nearby LightHome bridges when you ask and connects to your ESP or Raspberry Pi to manage accessories.</string>
+	<string>LightHome looks for nearby LightHome bridges when you ask and connects to your Mac during setup and to your ESP or Raspberry Pi to manage accessories.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

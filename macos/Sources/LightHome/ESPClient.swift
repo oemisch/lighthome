@@ -81,6 +81,7 @@ enum ESPCredentials {
         let anchor: SecCertificate
         let identity: SecIdentity
         let chain: [SecCertificate]
+        var requiresPinnedLeaf = false
     }
 
     #if os(iOS)
@@ -532,7 +533,7 @@ final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
                   SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
                   SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
                   SecTrustEvaluateWithError(trust, nil),
-                  material != nil || (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first == anchor else {
+                  material?.requiresPinnedLeaf == false || (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first == anchor else {
                 done(.cancelAuthenticationChallenge, nil)
                 return
             }
@@ -556,45 +557,85 @@ final class TLSDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 #if os(iOS)
 /// The label is a physical trust anchor. Never accept this data from Bonjour or a URL.
 struct HubLabel {
-    let host: String
-    let port: Int
+    let setup: ESPConnection
+    let target: ESPConnection
+    var port: Int { setup.port }
     private let leaf: SecCertificate
     private let bearer: String
+
+    private static func privateIPv4(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let bytes = parts.compactMap { UInt8($0) }
+        guard bytes.count == 4, bytes.map({ String($0) }).joined(separator: ".") == text else { return false }
+        return bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1])) ||
+            (bytes[0] == 192 && bytes[1] == 168)
+    }
+
+    static func endpoints(_ fields: [String]) throws -> (setup: ESPConnection, target: ESPConnection) {
+        guard fields.count == 5 || fields.count == 6,
+              let port = Int(fields[2]), String(port) == fields[2], (49152...65535).contains(port)
+        else { throw ESPClientError.invalidInput }
+        let host = fields[1]
+        switch (fields[0], fields.count) {
+        case ("LH2", 5):
+            guard ESPAddressHint.host(host) == host else { throw ESPClientError.invalidInput }
+            return try (ESPConnection(host: host, port: port), ESPConnection(host: host))
+        case ("LH3", 6):
+            guard privateIPv4(host), privateIPv4(fields[5]), host != fields[5] else {
+                throw ESPClientError.invalidInput
+            }
+            return try (ESPConnection(host: host, port: port), ESPConnection(host: fields[5], port: 8445))
+        default: throw ESPClientError.invalidInput
+        }
+    }
 
     init(scan: String) throws {
         guard scan.utf8.count <= 2300 else { throw ESPClientError.invalidInput }
         let fields = scan.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard fields.count == 5, fields[0] == "LH2",
-              let host = ESPAddressHint.host(fields[1]), host == fields[1],
-              let port = Int(fields[2]), String(port) == fields[2], (49152...65535).contains(port),
-              let der = Data(base64Encoded: fields[3]), der.count <= 1536,
+        let route = try Self.endpoints(fields)
+        guard let der = Data(base64Encoded: fields[3]), der.count <= 1536,
+              der.base64EncodedString() == fields[3],
               let leaf = SecCertificateCreateWithData(nil, der as CFData),
               SecCertificateCopyData(leaf) as Data == der,
-              fields.suffix(1).allSatisfy({ field in
-                  field.utf8.count == 64 && field.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-              }) else { throw ESPClientError.invalidInput }
-        self.host = host
-        self.port = port
+              fields[4].utf8.count == 64,
+              fields[4].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw ESPClientError.invalidInput }
+        setup = route.setup
+        target = route.target
         self.leaf = leaf
         bearer = fields[4]
     }
 
     func claim() async throws -> ESPConnection {
-        let target = try ESPConnection(host: host)
-        try await redeem(at: ESPConnection(host: host, port: port), for: target)
+        try await redeem(at: setup, for: target)
         return target
     }
 
-    // Separate addresses permit isolated loopback integration tests.
+    // Only the original simulator fixture substitutes loopback endpoints.
     func redeem(at setup: ESPConnection, for target: ESPConnection) async throws {
         #if targetEnvironment(simulator)
-        let loopback = setup.host == "127.0.0.1"
+        let loopback = self.setup.host == self.target.host && setup.host == "127.0.0.1" &&
+            target.host == setup.host && setup.port == port
         #else
         let loopback = false
         #endif
-        guard setup.host == target.host, setup.port == port, (loopback || (setup.host == host && target.port == 8443)),
+        guard loopback || (setup == self.setup && target == self.target),
               !ESPCredentials.contains(for: target) else {
             throw ESPClientError.invalidInput
+        }
+        // Check the two SANs before disclosing a bearer or generating a phone key.
+        // Each live TLS handshake also checks its host, port and exact leaf.
+        if setup.host != target.host {
+            for host in [setup.host, target.host] {
+                var trust: SecTrust?
+                guard SecTrustCreateWithCertificates(leaf, SecPolicyCreateSSL(true, host as CFString), &trust) == errSecSuccess,
+                      let trust,
+                      SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess,
+                      SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+                      SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+                      SecTrustEvaluateWithError(trust, nil) else { throw ESPClientError.invalidCertificate }
+            }
         }
         try await HubEnrollment.run(setup: setup, target: target, anchor: leaf, bearer: bearer)
     }

@@ -57,6 +57,7 @@ private struct ESPConnectionForm: View {
     @State private var confirmRemoval = false
     @State private var scanHub = false
     @State private var claiming = false
+    @State private var verifyAfterScan: ESPConnection?
     @State private var advanced = false
     @State private var hasCredentials = false
     @StateObject private var discovery = BridgeSearch()
@@ -83,22 +84,18 @@ private struct ESPConnectionForm: View {
         Form {
             if hasCredentials {
                 Section("Your hub") {
-                    Label(host, systemImage: "house.fill")
+                    Label("\(host):\(port)", systemImage: "house.fill")
                     Text("This iPhone has saved credentials for this hub.")
                 }
             }
-            #if DEBUG || LIGHTHOME_INTERNAL_TEST
-            if !hasCredentials || advanced {
-                Section {
-                    Button("Scan Hub Label", systemImage: "qrcode.viewfinder") {
-                        Task { await openHubScanner() }
-                    }
-                    if claiming { ProgressView("Connecting to hub…") }
-                } footer: {
-                    Text("For new hubs with a LightHome setup label. For an existing hub, use its saved connection.")
+            Section {
+                Button("Scan Hub QR Code", systemImage: "qrcode.viewfinder") {
+                    Task { await openHubScanner() }
                 }
+                if claiming { ProgressView("Connecting to hub…") }
+            } footer: {
+                Text("Scan the setup code on your Mac or the LightHome label on your hub. Your saved connections will be kept.")
             }
-            #endif
             if !hasCredentials || advanced {
                 Section {
                     Button(action: discovery.search) {
@@ -123,7 +120,7 @@ private struct ESPConnectionForm: View {
                 } header: {
                     Text("ESP Controller")
                 } footer: {
-                    Text("Nearby hubs are suggestions. Use the address on your hub’s certificate. This firmware needs a 20-minute access window opened over USB.")
+                    Text("Nearby hubs are suggestions. Use the address and HTTPS port that match your hub’s mobile setup.")
                 }
 
                 Section {
@@ -146,7 +143,7 @@ private struct ESPConnectionForm: View {
                 }
 
                 Button("Save and Connect") { save() }
-                    .disabled(connection == nil || serverCertificate == nil || clientIdentity == nil || status == .checking)
+                    .disabled(hasCredentials || connection == nil || serverCertificate == nil || clientIdentity == nil || status == .checking)
             }
 
             Section("Connection") {
@@ -176,7 +173,11 @@ private struct ESPConnectionForm: View {
                 MatterCameraScanner(onCode: { value in
                     scanHub = false
                     guard let label = try? HubLabel(scan: value) else {
-                        error = "Scan the LightHome hub label. Accessory codes belong in Pair an accessory."
+                        error = "Scan the LightHome setup QR code. Accessory codes belong in Pair an accessory."
+                        return
+                    }
+                    guard !ESPCredentials.contains(for: label.target) else {
+                        error = "This hub already has a saved connection. Use Check Saved Connection instead."
                         return
                     }
                     claiming = true
@@ -184,10 +185,18 @@ private struct ESPConnectionForm: View {
                         defer { claiming = false }
                         do {
                             let savedHub = try await label.claim()
+                            let changed = connection != savedHub
+                            advanced = false
+                            clearImports()
                             host = savedHub.host
                             port = String(savedHub.port)
                             onSave(savedHub)
-                            refreshCredentials()
+                            if changed {
+                                verifyAfterScan = savedHub
+                            } else {
+                                refreshCredentials()
+                                verify(selectHub: false)
+                            }
                         } catch {
                             self.error = "Couldn’t add this hub. Check the setup window and label. Existing credentials were kept."
                         }
@@ -196,7 +205,7 @@ private struct ESPConnectionForm: View {
                     scanHub = false
                     error = "Camera interrupted. Try again."
                 }, rejectUnrecognized: true)
-                .navigationTitle("Scan Hub Label")
+                .navigationTitle("Scan Hub QR Code")
                 .toolbar { Button("Cancel") { scanHub = false } }
             }
         }
@@ -207,9 +216,13 @@ private struct ESPConnectionForm: View {
             if host.isEmpty { discovery.search() }
             else if hasCredentials { verify(selectHub: false) }
         }
-        .onChange(of: connection) { _, _ in
+        .onChange(of: connection) { _, selected in
             clearImports()
             refreshCredentials()
+            if let verifyAfterScan, selected == verifyAfterScan {
+                self.verifyAfterScan = nil
+                verify(selectHub: false)
+            }
         }
         .onDisappear {
             check?.cancel()
@@ -238,6 +251,8 @@ private struct ESPConnectionForm: View {
             error = "Check camera access in Settings or try again on a supported iPhone."
             return
         }
+        discovery.stop()
+        refreshCredentials()
         scanHub = true
     }
 
@@ -273,7 +288,7 @@ private struct ESPConnectionForm: View {
         defer { passphrase = "" }
         do {
             try ESPCredentials.save(for: connection, serverCertificate: serverCertificate,
-                                    clientPKCS12: clientIdentity, passphrase: passphrase)
+                                    clientPKCS12: clientIdentity, passphrase: passphrase, createOnly: true)
             clearImports()
             refreshCredentials()
             advanced = false
