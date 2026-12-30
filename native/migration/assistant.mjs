@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline/promises';
 import { approve,allowOutput,checkInventory,mappings,prepareControl,bind,verified } from './bindings.mjs';
 import { interview } from './interview.mjs';
 import { reviewTemplate } from './readiness.mjs';
-import { diagnose } from './diagnose.mjs';
+import { diagnose,observeMotion } from './diagnose.mjs';
 import { wireless } from './wifi.mjs';
 import { administer } from '../esp32/admin.mjs';
 import { check,MigrationError,snapshotGateway } from './inventory.mjs';
@@ -17,6 +17,7 @@ const root=fileURLToPath(new URL('../../.local/',import.meta.url));
 const usb=fileURLToPath(new URL('./esp-usb.py',import.meta.url));
 const usage=`Usage (from repository root):
   node native/migration/assistant.mjs diagnose ESP_IP ADMIN_KEYFILE
+  node native/migration/assistant.mjs observe-motion ESP_IP ADMIN_KEYFILE PRIVATE_SELECTION_JSON
   node native/migration/assistant.mjs begin SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
   node native/migration/assistant.mjs review SESSION
   node native/migration/assistant.mjs approve SESSION ESP_IP ADMIN_KEYFILE TRADFRI_CREDENTIALS_FILE
@@ -87,6 +88,12 @@ function show(session) {
     console.log('Gateway groups are archived for review; existing LightHome routing stays intact. Hub retirement is not authorized by this report.');
 }
 async function main([command,name,...args]) {
+    if(command==='observe-motion') {
+        check(name && args.length===2,usage);
+        await observeMotion(request=>administer(name,args[0],request),readPrivate(args[1]),
+            sample=>console.log(JSON.stringify(sample)));
+        return;
+    }
     if(command==='diagnose') {
         check(name && args.length===1,usage);
         const result=await diagnose(request=>administer(name,args[0],request));
@@ -226,7 +233,8 @@ async function main([command,name,...args]) {
 try {await main(process.argv.slice(2));} catch(error) {
     // SDK, filesystem and parse errors can contain private payloads. Only emit
     // our own fixed messages, not external errors.
-    console.error('Migration assistant stopped. Pairings or binding writes may already have changed. Inspect the private session before retrying.');
+    if(process.argv[2]==='observe-motion') console.error('Read-only observation stopped. Check the selection, receiver window and controller before requesting movement.');
+    else console.error('Migration assistant stopped. Pairings or binding writes may already have changed. Inspect the private session before retrying.');
     console.error(error instanceof MigrationError ? error.message : 'Check private paths, controller and admission status before retrying. Do not reset another device.');
     process.exitCode=1;
 }

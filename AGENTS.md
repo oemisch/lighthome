@@ -6,3 +6,9 @@
 - Run Rust tests and the Node integration tests before activating a release. Keep automated and physical test results separate.
 - Use synthetic examples. Device profiles, Matter fabric state, local credentials, runtime logs, and household-specific instructions stay outside Git.
 - For white or RGB tuning, use the optional top-level `colorProfile`. Start from `agent config` and preserve unrelated settings. Check the effective values and `diff.colorProfile` in the plan. Removing the field restores the current factory curve.
+
+## Device onboarding and field tests
+
+- Before asking for physical actions, read [the device investigation guide](native/migration/DEVICE_TESTS.md). Coordinate one live test owner. Reuse earlier evidence and check model, firmware, network, power, parent, cooldown and measurement readiness first.
+- State what one action will distinguish. Capture sender traffic, command decoding and target state together when possible. After an inconclusive trial, fix the missing observation or change one justified variable before asking for another. Never use a reset as a diagnostic shortcut.
+- Record verified behavior, unresolved assumptions and the next discriminating check privately for handoff. Keep reusable synthetic regression cases and protocol findings in the repository.

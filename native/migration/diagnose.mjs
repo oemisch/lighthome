@@ -37,3 +37,47 @@ export async function diagnose(send, wait=delay) {
     }
     return {revision,outputs:[...outputs.values()]};
 }
+
+// Observe an already armed receiver. Never reset a window, write power,
+// infer a binding or claim that a particular packet caused a power change.
+export async function observeMotion(send, {revision,network,source,target}, emit, wait=delay) {
+    const start=await send(['status']);
+    check(start.running && !start.pending && start.revision===revision,'Require confirmed running revision');
+    const config=await send(['config']);
+    check(config.revision===revision,'ESP revision changed');
+    const slot=config.topology.lamps.findIndex(l=>l.enabled===true && l.peer?.type==='zigbee' &&
+        l.peer.ieee===target.ieee && l.endpoint===target.endpoint);
+    check(slot>=0,'Check the selected direct lamp before testing');
+    const motion=mode=>send(['zigbee-motion',revision,{network,source,target,mode}]);
+    const keys=['verified','frames','valid','count','dropped'];
+    let last=await motion('air-read');
+    let uptime=start.uptime_ms;
+    for(let i=0;i<60;i++) {
+        await wait(5000);
+        const {on}=await send(['zigbee-power',revision,{slot,ieee:target.ieee,endpoint:target.endpoint,operation:'read'}]);
+        const now=await motion('air-read');
+        const delta=Object.fromEntries(keys.map(k=>[k,now[k]-last[k]]));
+        const header=delta.valid>0 ? await motion('air-header') : null;
+        const status=await send(['status']);
+        check(status.running && !status.pending && status.revision===revision &&
+            status.slot===start.slot && status.uptime_ms>uptime,'Controller changed during observation');
+        check(keys.every(k=>delta[k]>=0 && now[k]<65535) && !delta.dropped &&
+            !now.ambiguous,'Window reset, saturated, dropped frames or mixed destinations. Inspect before repeating');
+        const sample={uptimeMs:status.uptime_ms,on,delta};
+        // The header can be sticky or race a second frame. Report it separately.
+        if(header) {
+            const {aps,destination,group,cluster,profile,source:endpoint,flags,command,valid}=header;
+            sample.lastHeader={aps,destination,cluster,profile,endpoint,flags,command,
+                group:(aps&15)===12 ? group : null,sameCount:valid===now.valid};
+        }
+        if(delta.count) sample.lastTimed={ctrl:now.ctrl,ontime:now.ontime};
+        if(!i) {
+            sample.baseline=delta.verified>0 && !on && !delta.frames ? 'ready' : 'inconclusive';
+            emit(sample);
+            if(sample.baseline!=='ready')return;
+        } else emit(sample);
+        last=now;
+        uptime=status.uptime_ms;
+        if(uptime-start.uptime_ms>=300000)break;
+    }
+}

@@ -81,7 +81,8 @@ identity fields. The following evidence is required.
 - `targets` lists gateway device IDs. Check each original assignment and
   `mappingConfirmed`. Only enabled supported outputs can be targets.
   Preserve disabled roles. Resolve conflicts separately before inventory.
-- `direct` uses group zero. The sender must support a binding per destination
+- `direct` uses zero as a placeholder for a unicast destination. This is
+  distinct from APS group delivery to address zero. The sender must support a binding per destination
   and cluster. For multiple destinations record measured free entries as
   `directCapacity`. Mask bits 1, 2 and 4 select power, level and color.
   Power is mandatory. Motion requires mask 1 and a sender issuing compatible
@@ -263,7 +264,8 @@ Neither replaces spare-device testing.
 
 ### Investigate a failed motion test without opening admission
 
-With the controller running, use the following read-only check.
+Start with the [device investigation guide](DEVICE_TESTS.md). The following
+read-only check covers **lamp reachability only** while the controller runs.
 
 ```sh
 node native/migration/assistant.mjs diagnose 192.0.2.10 ~/.private/board.key
@@ -277,3 +279,40 @@ is discarded because it may predate the check. Missing telemetry, including
 on older firmware, yields `insufficient`. The current freshness flag is
 separate. Neither successful reads nor a binding acknowledgement prove
 that a motion event reached a lamp. Keep physical acceptance separate.
+
+### Observe an existing motion receiver
+
+Use a private, owner-only JSON selection (0600, outside Git) from the
+reviewed network and binding step. Synthetic example below. The revision
+is the current decimal string returned by the controller.
+
+```json
+{
+  "revision":"5",
+  "network":["0000000000000001","0000000000000002"],
+  "source":{"ieee":"0000000000000003","endpoint":1},
+  "target":{"ieee":"0000000000000004","endpoint":1}
+}
+```
+
+For an active `motionGroupZero` rule use the existing receiver. Otherwise
+first verify the selected lamp is the parent and arm `air-observe` once
+through the [authenticated admin interface](../esp32/ADMIN.md#inspect-group-traffic-before-endpoint-delivery).
+The command below never arms, resets, pairs, configures or switches anything.
+
+```sh
+node native/migration/assistant.mjs observe-motion 192.0.2.10 ~/.private/board.key ~/.private/selection.json
+```
+
+It samples for about five minutes (up to 60 intervals, allowing for request
+latency). Each JSON line reports ESP uptime, observed power and counter
+changes since the last read. A `ready` baseline means the lamp is off,
+verified lamp traffic increased and the sender was quiet for this sample.
+Check cooldown independently. An inconclusive baseline ends the run.
+For a new authenticated sender frame, `lastHeader` reports the SDK-independent
+header retained by the firmware. It favors On/Off and can be stale.
+`sameCount:false` means the frame count changed between reads.
+`group:null` means no group addressing in that header. `lastTimed` is the
+last accepted command metadata when the command counter increases.
+These are separate observations. Never infer causality, an exact packet
+match or migration acceptance from a sample. Stop with Ctrl-C when done.
