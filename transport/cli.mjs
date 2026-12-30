@@ -19,12 +19,20 @@ const fabricLabel = espLab ? "LightHome ESP" : process.platform === "linux" ? "B
 process.umask(0o077);
 
 const [mode, role, ...extra] = process.argv.slice(2);
-if (extra.length || (mode === "koppeln" ? typeof role !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(role) :
+const appPairing = mode === "koppeln-app";
+const pairing = appPairing || mode === "koppeln";
+if (extra.length || (pairing ? typeof role !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(role) :
     role !== undefined || !["status", "beobachten", "starten", "dienst"].includes(mode))) {
     console.error("Aufruf: Badlicht.command [status | koppeln lampe | koppeln rad | beobachten | starten | dienst]");
     process.exitCode = 2;
 } else {
-    await main();
+    try {
+        await main();
+    } catch (error) {
+        if (!pairing) throw error;
+        console.error("Die Kopplung konnte nicht sicher abgeschlossen werden.");
+        process.exitCode = 1;
+    }
 }
 
 async function main() {
@@ -45,9 +53,14 @@ async function main() {
     let health;
     let bus;
     let groups;
+    let pairingResult;
     let failure = "Der Matter-Controller konnte nicht gestartet werden.";
     const stopped = Promise.withResolvers();
-    const stop = () => stopped.resolve();
+    const pairingInput = new AbortController();
+    const stop = () => {
+        pairingInput.abort();
+        stopped.resolve();
+    };
     const fatal = () => {
         process.exitCode = 1;
         console.error("Der Badlicht-Dienst wurde wegen eines internen Fehlers gestoppt.");
@@ -61,7 +74,7 @@ async function main() {
 
         failure = "Die Gerätekonfiguration konnte nicht gelesen werden.";
         const { lamps, wheels, roles, configRevision, colorProfile } = await loadConfiguration(work);
-        if (mode === "koppeln" && !roles.has(role)) {
+        if (pairing && !roles.has(role)) {
             console.error("Die Geräte-ID ist nicht für Matter-Kopplung konfiguriert.");
             process.exitCode = 2;
             return;
@@ -83,7 +96,7 @@ async function main() {
         Logger.logPayloads = false;
         Logger.redactSecrets = true;
         Logger.level = "error";
-        if (mode === "koppeln") {
+        if (pairing) {
             // Onboarding failures can quote their input. Our own diagnostics never print it.
             Logger.destinations.default.add = () => {};
         }
@@ -109,49 +122,65 @@ async function main() {
             return;
         }
 
-        if (mode === "koppeln") {
+        if (pairing) {
             if (espLab) await clearDiscoveryPlaceholder(controller.peers, role);
-            if (peerFor(role)) {
-                console.log(`${roles.get(role).name} ist bereits mit ${fabricLabel} gekoppelt.`);
+            const definition = roles.get(role);
+            const matchesRole = peer => definition.kind === "wheel" ? wheelEndpoints(peer).length === 9 :
+                definition.lamps.every(lamp => Boolean(lampEndpoint(peer, lamp.endpoint, lamp.onOffOnly)));
+            const savedPeer = peerFor(role);
+            if (savedPeer) {
+                if (!appPairing) {
+                    console.log(`${definition.name} ist bereits mit ${fabricLabel} gekoppelt.`);
+                }
+                // A stored pairing can be present without a cached endpoint structure.
+                // Only report a mismatch when we have a local structure to compare.
+                pairingResult = [...savedPeer.endpoints].length > 0 && !matchesRole(savedPeer)
+                    ? "LIGHTHOME_PAIR_MISMATCH" : "LIGHTHOME_PAIR_OK";
                 return;
             }
             failure = "Kopplung fehlgeschlagen. Prüfe lokales Netzwerk, den geöffneten Kopplungsmodus und das richtige Gerät.";
-            console.log(`In Apple Home die Einstellungen für ${roles.get(role).name} öffnen, dann „Kopplungsmodus aktivieren“ und „Code kopieren“.`);
-            let code = await prompt("Frischen Matter-Code hier im Terminal einfügen und Enter drücken. Die Eingabe bleibt unsichtbar. ", true);
-            code = code.replace(/[\s-]/g, "");
-            if (!/^\d{11}(?:\d{10})?$/.test(code)) {
-                console.error("Ein Matter-Code für die manuelle Kopplung hat 11 oder 21 Ziffern.");
+            if (!appPairing) {
+                console.log("Den Matter-QR-Inhalt (MT:) oder einen neuen Code aus Apple Home verwenden.");
+            }
+            let code = (await prompt(
+                appPairing ? "" : "Matter-Code hier eingeben und Enter drücken. Die Eingabe bleibt unsichtbar. ",
+                true,
+                {
+                    signal: pairingInput.signal,
+                    onReady: appPairing ? () => console.log("LIGHTHOME_PAIR_READY") : undefined,
+                },
+            )).trim();
+            let options = await pairingOptions(code);
+            code = undefined;
+            if (!options) {
+                console.error("Erwartet wird ein einzelner Matter-QR-Inhalt (MT:) oder ein Code mit 11 oder 21 Ziffern.");
                 process.exitCode = 2;
                 return;
             }
-            // Manual codes carry only the short discriminator. Matter.js
-            // 0.18.2 auto-selects a long discriminator for QR discovery only.
-            const { ManualPairingCodeCodec } = await import("@matter/main/types");
-            const { shortDiscriminator } = ManualPairingCodeCodec.decode(code);
             const discovery = controller.peers.commission({
-                shortDiscriminator,
                 id: role,
-                pairingCode: code,
+                ...options,
                 discoveryCapabilities: { onIpNetwork: true, ble: false },
                 regulatoryLocation: GeneralCommissioning.RegulatoryLocationType.Indoor,
                 regulatoryCountryCode: process.env.BADLICHT_MATTER_COUNTRY || "DE",
                 autoSubscribe: false,
                 timeout: Seconds(60),
             });
-            code = undefined;
-            console.log("Suche das freigegebene Gerät im lokalen Netz.");
+            options = undefined;
+            if (!appPairing) console.log("Suche das freigegebene Gerät im lokalen Netz.");
             const peer = await Promise.race([discovery, stopped.promise.then(() => undefined)]);
             if (!peer) {
                 discovery.stop();
                 await discovery.catch(() => {});
                 return;
             }
-            const definition = roles.get(role);
-            const matched = definition.kind === "wheel" ? wheelEndpoints(peer).length === 9 :
-                definition.lamps.every(lamp => Boolean(lampEndpoint(peer, lamp.endpoint, lamp.onOffOnly)));
-            console.log(`Gekoppelt: ${hardwareName(peer)}.`);
-            console.log(matched ? "Die erwarteten Matter-Endpunkte wurden gefunden." :
-                "Die erwarteten Matter-Endpunkte fehlen. Bitte die Gerätezuordnung prüfen, bevor du die Steuerung startest.");
+            const matched = matchesRole(peer);
+            pairingResult = matched ? "LIGHTHOME_PAIR_OK" : "LIGHTHOME_PAIR_MISMATCH";
+            if (!appPairing) {
+                console.log(`Gekoppelt: ${hardwareName(peer)}.`);
+                console.log(matched ? "Die erwarteten Matter-Endpunkte wurden gefunden." :
+                    "Die erwarteten Matter-Endpunkte fehlen. Bitte die Gerätezuordnung prüfen, bevor du die Steuerung startest.");
+            }
             return;
         }
 
@@ -363,5 +392,36 @@ async function main() {
             process.off("SIGINT", stop);
             process.off("SIGTERM", stop);
         }
+        if (appPairing && pairingResult) console.log(pairingResult);
+    }
+}
+
+async function pairingOptions(code) {
+    if (!code.startsWith("MT:")) {
+        const pairingCode = code.replace(/[\s-]/g, "");
+        if (!/^\d{11}(?:\d{10})?$/.test(pairingCode)) return;
+        // Matter.js needs the short discriminator for manual discovery only.
+        const { ManualPairingCodeCodec } = await import("@matter/main/types");
+        try {
+            const { shortDiscriminator } = ManualPairingCodeCodec.decode(pairingCode);
+            return { pairingCode, shortDiscriminator };
+        } catch {
+            return undefined;
+        }
+    }
+
+    const { QrPairingCodeCodec, MATTER_QR_CODE_SINGLE_PAYLOAD_MAX_LENGTH } = await import("@matter/main/types");
+    if (code.length > MATTER_QR_CODE_SINGLE_PAYLOAD_MAX_LENGTH || !/^MT:[0-9A-Z.-]+$/.test(code)) return;
+    try {
+        const [{ passcode, discriminator, vendorId, productId }] = QrPairingCodeCodec.decode(code);
+        return {
+            passcode,
+            discriminator,
+            ...(vendorId !== undefined ? { vendorId } : {}),
+            ...(productId !== undefined ? { productId } : {}),
+        };
+    } catch {
+        // Codec errors can quote the setup payload. Keep only the generic error.
+        return undefined;
     }
 }

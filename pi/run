@@ -14,7 +14,8 @@ mkdir -p -- "$BADLICHT_STATE_DIR"
 case "${1:-menu}" in
     menu) exec node "$release/transport/menu.mjs" ;;
     agent) shift; exec node "$release/transport/admin.mjs" "$@" ;;
-    paaren)
+    paaren|paaren-app)
+        pairing_command=$1
         shift
         if [[ $# != 1 || ! "$1" =~ ^[a-z][a-z0-9-]{0,39}$ ]]; then
             echo "Aufruf: badlicht paaren GERÄTE-ID" >&2
@@ -24,17 +25,32 @@ case "${1:-menu}" in
             echo "Die Kopplung braucht ein lokales Terminal mit verdeckter Eingabe." >&2
             exit 2
         fi
+        # Serialize the pause, pairing and resume, including when two clients connect at once.
+        exec 8>"$BADLICHT_STATE_DIR/pairing.lock"
+        flock -n 8 || { echo "Eine Kopplung läuft bereits." >&2; exit 1; }
         active=0
-        resume() { if (( active )); then systemctl --user start badlicht.service; fi; }
-        trap resume EXIT
+        terminal_settings=
+        finish_pairing() {
+            local result=$?
+            if [[ -n "$terminal_settings" ]]; then stty "$terminal_settings" || true; fi
+            if (( active )); then systemctl --user start badlicht.service || result=1; fi
+            return "$result"
+        }
+        trap 'finish_pairing; exit $?' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
         trap 'exit 129' HUP
-        if systemctl --user is-active --quiet badlicht.service; then
-            systemctl --user stop badlicht.service
-            active=1
+        mode=koppeln
+        if [[ "$pairing_command" == paaren-app ]]; then
+            terminal_settings=$(stty -g)
+            stty -echo
+            mode=koppeln-app
         fi
-        timeout --foreground --signal=TERM --kill-after=10s 240s "$launcher" koppeln "$1"
+        if systemctl --user is-active --quiet badlicht.service; then
+            active=1
+            systemctl --user stop badlicht.service
+        fi
+        timeout --foreground --signal=TERM --kill-after=10s 240s "$launcher" "$mode" "$1"
         exit
         ;;
 esac

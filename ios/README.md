@@ -1,0 +1,46 @@
+# LightHome for iPhone and iPad
+
+LightHome runs on iOS and iPadOS 17 or later. Open `ios/LightHome.xcodeproj` in Xcode. Select the LightHome scheme. An iPhone or iPad requires a development signing team in Xcode. Use **Try Demo** for an offline preview, or launch with `--demo` and optionally `--color`.
+
+## Connect to a Pi
+
+1. Create a dedicated, unencrypted OpenSSH Ed25519 identity for the app. Authorize its **public** key for the Pi account that already runs LightHome. Use your existing SSH setup and a trusted transfer method to make the private key temporarily available in Files.
+2. Open **Settings → SSH Connection**. Enter the Pi address, SSH port and username.
+3. Paste the trusted Ed25519 **server host key** or its working `known_hosts` line from your established SSH connection. This is the Pi’s public host key. It is separate from the public key for the phone’s SSH identity.
+4. Choose **Import SSH Identity** and select the private key file. The app stores it in the device’s Keychain without syncing it. Remove the temporary transfer copy after import. Choose **Save and Connect** and allow local network access if iOS prompts for it.
+
+Device status and configuration load on demand over SSH. Saving validates and previews the full candidate, then uses the reviewed revision. Activate saved configuration separately using the workflow for your running service.
+
+## Pair a Matter accessory
+
+1. Choose **Add Device**, name the accessory, then review and save it. To retry a saved entry, use **Settings → Pair a Matter Accessory**.
+2. Choose **Scan Matter QR Code** to use the camera. For a device already in Apple Home, turn on pairing mode in the accessory’s settings, copy the fresh Matter code, and paste it into the secure setup-code field.
+3. Choose **Pair Accessory**. The app supplies the code only after the Pi opens its hidden terminal prompt over SSH. The Pi needs a LightHome release that includes the `paaren-app` helper.
+
+The Pi pairs accessories it can discover on the local IP network. If a factory-new accessory needs Bluetooth to join Wi-Fi or Thread, get it onto the network first and use a fresh sharing code. Pairing adds the accessory to the Pi’s Matter fabric. Native Pi releases still need a separately prepared snapshot to use the new pairing.
+
+## Pair directly with an ESP controller
+
+1. Follow the [ESP mobile pairing guide](../native/esp32/MOBILE_PAIRING.md)
+   to enable the HTTPS listener and prepare a trusted server CA
+   certificate (or pinned server certificate) and a dedicated clientAuth
+   PKCS#12 identity. Match the requested hostname or IP address to the ESP
+   certificate’s Subject Alternative Name.
+2. On the iPhone or iPad, open **Settings → ESP Connection**. Enter the ESP
+   address and HTTPS port (8443 by default), import the two credential files
+   from Files, and enter the PKCS#12 passphrase. Allow local network access
+   when iOS asks. Remove any temporary credential transfer copies after
+   import. LightHome stores the credentials in this device’s Keychain.
+3. Choose **Pair with ESP**, scan the accessory’s Matter QR, choose its
+   commissioning mode, and follow the live progress. Wi-Fi mode needs the
+   accessory network’s SSID and password. Thread mode needs its full
+   Active Operational Dataset and a reachable Thread border router. Both
+   modes require an ESP firmware build with BLE.
+4. After the ESP confirms the peer, inspect its endpoints. Choose a verified
+   lamp or outlet endpoint, enter a role ID, review the registration plan,
+   and save. This applies the reviewed topology revision and digest. Start
+   routing and authorize boot separately on the ESP.
+
+The ESP requires trusted time and a board-owned fabric. Matter routing must
+be stopped while pairing or inspecting. Keep the scanned payload and
+network credentials out of support messages, logs, and saved configuration.

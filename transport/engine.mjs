@@ -48,22 +48,30 @@ export class Engine {
     }
 }
 
-export async function prompt(message, hidden = false) {
+export async function prompt(message, hidden = false, { onReady, signal } = {}) {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
         throw new Error("Bitte im Terminal starten.");
     }
     const output = hidden ? undefined : process.stdout;
     const input = createInterface({ input: process.stdin, output, terminal: true });
     const abort = new AbortController();
-    input.once("SIGINT", () => abort.abort());
-    input.once("close", () => abort.abort());
-    if (hidden) process.stdout.write(message);
+    const cancel = () => abort.abort();
+    input.once("SIGINT", cancel);
+    input.once("close", cancel);
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
+        if (signal?.aborted) throw new Error("Eingabe abgebrochen.");
+        if (hidden && !process.stdin.isRaw) {
+            throw new Error("Die verdeckte Eingabe konnte nicht aktiviert werden.");
+        }
+        if (hidden) process.stdout.write(message);
         return await new Promise((resolve, reject) => {
             abort.signal.addEventListener("abort", () => reject(new Error("Eingabe abgebrochen.")), { once: true });
             input.question(hidden ? "" : message, { signal: abort.signal }, resolve);
+            onReady?.();
         });
     } finally {
+        signal?.removeEventListener("abort", cancel);
         input.close();
         if (hidden) process.stdout.write("\n");
     }

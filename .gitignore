@@ -25,3 +25,7 @@ known_hosts*
 /native/esp32/matter-probe/target/
 /native/esp32/bridge-probe/target/
 admin.key
+/macos/.build/
+/macos/dist/
+/ios/.build/
+/ios/LightHome.xcodeproj/**/xcuserdata/
