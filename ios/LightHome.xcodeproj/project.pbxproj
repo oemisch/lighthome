@@ -21,7 +21,19 @@
 		2FDC55CE0000000000000000 /* ESPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000100 /* ESPClient.swift */; };
 		2FDC55CE0000000000000001 /* ESPPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000101 /* ESPPairing.swift */; };
 		2FDC55CE0000000000000002 /* ESPConnectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000102 /* ESPConnectionView.swift */; };
+		2FDC55CE0000000000000003 /* ESPContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000103 /* ESPContract.swift */; };
+		2FDC55CE0000000000000004 /* ESPContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FDC55CE0000000000000104 /* ESPContractTests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		2FDC55CE0000000000000201 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A8842A43E39E79588D0BBCA2 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0DE9A8DA466A9786B9710179;
+			remoteInfo = LightHome;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		CF429206B1814C88A50A3433 /* MatterPairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MatterPairingView.swift; sourceTree = "<group>"; };
@@ -38,6 +50,9 @@
 		2FDC55CE0000000000000100 /* ESPClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPClient.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000101 /* ESPPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPPairing.swift; sourceTree = "<group>"; };
 		2FDC55CE0000000000000102 /* ESPConnectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPConnectionView.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000103 /* ESPContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPContract.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000104 /* ESPContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESPContractTests.swift; sourceTree = "<group>"; };
+		2FDC55CE0000000000000105 /* LightHomeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LightHomeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -49,6 +64,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2FDC55CE0000000000000202 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -56,6 +78,7 @@
 			isa = PBXGroup;
 			children = (
 				8DB911738FC4EA7045CADBF3 /* Configuration.swift */,
+				2FDC55CE0000000000000103 /* ESPContract.swift */,
 				CF429206B1814C88A50A3433 /* MatterPairingView.swift */,
 				CF429206B1814C88A50A3431 /* AddDeviceView.swift */,
 				2A54B779500008BC14522FD1 /* DeviceAndColorViews.swift */,
@@ -70,6 +93,7 @@
 				84309171AA3DABAB5EF54145 /* Assets.xcassets */,
 				09B3B156932D2F8BFDB8CCBC /* LightHome */,
 				53DA514B20AD5288326007AC /* Sources */,
+				2FDC55CE0000000000000203 /* LightHomeTests */,
 				AB2BF80C167592DD334E464A /* Products */,
 			);
 			sourceTree = "<group>";
@@ -93,8 +117,18 @@
 			isa = PBXGroup;
 			children = (
 				BFF5616A39506820D3D82CB2 /* LightHome.app */,
+				2FDC55CE0000000000000105 /* LightHomeTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		2FDC55CE0000000000000203 /* LightHomeTests */ = {
+			isa = PBXGroup;
+			children = (
+				2FDC55CE0000000000000104 /* ESPContractTests.swift */,
+			);
+			name = LightHomeTests;
+			path = ../macos/Tests/LightHomeTests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -120,6 +154,23 @@
 			productReference = BFF5616A39506820D3D82CB2 /* LightHome.app */;
 			productType = "com.apple.product-type.application";
 		};
+		2FDC55CE0000000000000204 /* LightHomeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2FDC55CE0000000000000205 /* Build configuration list for PBXNativeTarget "LightHomeTests" */;
+			buildPhases = (
+				2FDC55CE0000000000000206 /* Sources */,
+				2FDC55CE0000000000000202 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				2FDC55CE0000000000000207 /* PBXTargetDependency */,
+			);
+			name = LightHomeTests;
+			productName = LightHomeTests;
+			productReference = 2FDC55CE0000000000000105 /* LightHomeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -129,6 +180,9 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
+					2FDC55CE0000000000000204 = {
+						TestTargetID = 0DE9A8DA466A9786B9710179;
+					};
 				};
 			};
 			buildConfigurationList = C04FA915AAD80B8269F7D827 /* Build configuration list for PBXProject "LightHome" */;
@@ -149,6 +203,7 @@
 			projectRoot = "";
 			targets = (
 				0DE9A8DA466A9786B9710179 /* LightHome */,
+				2FDC55CE0000000000000204 /* LightHomeTests */,
 			);
 		};
 /* End PBXProject section */
@@ -170,6 +225,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				ECB241558E97EB99141D2DA5 /* Configuration.swift in Sources */,
+				2FDC55CE0000000000000003 /* ESPContract.swift in Sources */,
 				8C1E4E4F4AF27E51A1A08408 /* Connection.swift in Sources */,
 				CF429206B1814C88A50A3432 /* MatterPairingView.swift in Sources */,
 				CF429206B1814C88A50A3430 /* AddDeviceView.swift in Sources */,
@@ -184,7 +240,23 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2FDC55CE0000000000000206 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2FDC55CE0000000000000004 /* ESPContractTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2FDC55CE0000000000000207 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0DE9A8DA466A9786B9710179 /* LightHome */;
+			targetProxy = 2FDC55CE0000000000000201 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		1ACC46C3F4E2A62AEBF02DE8 /* Release */ = {
@@ -340,6 +412,38 @@
 			};
 			name = Debug;
 		};
+		2FDC55CE0000000000000208 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.lighthome.ios.tests;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/LightHome.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LightHome";
+			};
+			name = Debug;
+		};
+		2FDC55CE0000000000000209 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.lighthome.ios.tests;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/LightHome.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LightHome";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -357,6 +461,15 @@
 			buildConfigurations = (
 				4D96011F9C02B9B8E529D198 /* Debug */,
 				2738AB3E6A4C9EDD92723AED /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		2FDC55CE0000000000000205 /* Build configuration list for PBXNativeTarget "LightHomeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2FDC55CE0000000000000208 /* Debug */,
+				2FDC55CE0000000000000209 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

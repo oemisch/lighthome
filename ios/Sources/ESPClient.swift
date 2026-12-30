@@ -67,44 +67,6 @@ struct ESPConnection: Equatable, Codable {
     }
 }
 
-enum ESPClientError: LocalizedError {
-    case invalidEndpoint, invalidCertificate, invalidIdentity, missingCredentials
-    case invalidInput, invalidResponse, keychain(OSStatus), transport(URLError.Code)
-    case http(status: Int, code: String?)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidEndpoint: "Enter the ESP’s hostname or IP address and a valid port."
-        case .invalidCertificate: "Choose the ESP’s trusted server CA or server certificate."
-        case .invalidIdentity: "The PKCS#12 file or its passphrase could not be used."
-        case .missingCredentials: "Import the ESP trust certificate and a client identity in Settings."
-        case .invalidInput: "Check the pairing details and try again."
-        case .invalidResponse: "The ESP returned an unexpected response."
-        case .keychain: "The ESP credentials could not be accessed in Keychain."
-        case .transport(let code):
-            switch code {
-            case .serverCertificateUntrusted, .serverCertificateHasBadDate,
-                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
-                 .clientCertificateRejected, .clientCertificateRequired, .secureConnectionFailed,
-                 .cancelled:
-                "The secure connection failed. Check the ESP address, server certificate and client identity."
-            default: "The ESP could not be reached. Check the local network and whether mobile access is enabled."
-            }
-        case .http(_, let code):
-            switch code {
-            case "ble_unavailable": "This firmware does not support Bluetooth pairing."
-            case "operation_not_found": "The ESP no longer has this operation. Check the paired devices before retrying."
-            case "operation_unavailable": "The ESP could not start this operation. Check that the Matter controller is stopped and the ESP is ready."
-            case "inspection_required": "Inspect the device again before registering it."
-            case "stale_revision", "stale_plan": "The saved configuration or registration plan changed. Create a new plan."
-            case "invalid_registration": "The requested device registration could not be used."
-            case "controller_unavailable": "The controller is unavailable. Check mobile access and the ESP’s trusted clock."
-            default: "The ESP rejected the request. Review the pairing or registration details."
-            }
-        }
-    }
-}
-
 enum ESPCredentials {
     private struct Stored: Codable {
         var certificate: Data
@@ -222,62 +184,6 @@ enum ESPPairingNetwork {
     case thread(dataset: String)
 }
 
-enum ESPOperationState: String, Decodable {
-    case running, succeeded, failed, cancelled
-}
-
-enum ESPPeerState: String, Decodable {
-    case reserved, confirmed
-    case completionPending = "completion_pending"
-}
-
-enum ESPProfile: String, Codable {
-    case none, white, level, outlet
-}
-
-struct ESPEndpoint: Decodable, Identifiable {
-    let endpoint: Int
-    let flags: Int
-    let profile: ESPProfile
-
-    var id: Int { endpoint }
-}
-
-struct ESPOperation: Decodable {
-    let id: String
-    let state: ESPOperationState
-    let mode: String
-    let stage: Int
-    let trustStep: Int
-    let cancelRequested: Bool
-    let node: String?
-    let endpoints: [ESPEndpoint]?
-
-    enum CodingKeys: String, CodingKey {
-        case id, state, mode, stage, node, endpoints
-        case trustStep = "trust_step"
-        case cancelRequested = "cancel_requested"
-    }
-}
-
-struct ESPPeer: Decodable, Identifiable {
-    let node: String
-    let vendor: Int
-    let product: Int
-    let state: ESPPeerState
-
-    var id: String { node }
-}
-
-struct ESPRegistrationPlan: Decodable {
-    let revision: String
-    let node: String
-    let endpoint: Int
-    let profile: ESPProfile
-    let name: String
-    let digest: String
-}
-
 final class ESPClient {
     private let connection: ESPConnection
     private let material: ESPCredentials.TLSMaterial
@@ -345,7 +251,7 @@ final class ESPClient {
     }
 
     func revision() async throws -> String {
-        let result: RevisionResponse = try await request(connection.url(path: "/v1/config"))
+        let result: ESPRevisionResponse = try await request(connection.url(path: "/v1/config"))
         return result.revision
     }
 
@@ -354,7 +260,7 @@ final class ESPClient {
                           inspection: String) async throws -> ESPRegistrationPlan {
         try validateID(inspection)
         guard Self.decimal(revision) != nil, let peer = Self.decimal(node), peer > 0,
-              (1...65_534).contains(endpoint), profile != .none, Self.validRole(name) else {
+              (1...65_534).contains(endpoint), profile.canRegister, Self.validRole(name) else {
             throw ESPClientError.invalidInput
         }
         let result: ESPRegistrationPlan = try await post("/v1/register/plan", body: PlanPayload(
@@ -369,28 +275,18 @@ final class ESPClient {
     }
 
     func applyRegistration(_ plan: ESPRegistrationPlan) async throws -> String {
-        guard let revision = Self.decimal(plan.revision), revision < UInt64.max,
-              Self.lowerHex(plan.digest, count: 64) else {
-            throw ESPClientError.invalidInput
-        }
-        let result: RevisionResponse = try await post("/v1/register/apply",
+        let expected = try plan.nextRevision()
+        let result: ESPRevisionResponse = try await post("/v1/register/apply",
             body: ApplyPayload(revision: plan.revision, digest: plan.digest))
-        guard result.revision == String(revision + 1) else {
+        guard result.revision == String(expected) else {
             throw ESPClientError.invalidResponse
         }
         return result.revision
     }
 
     func registeredRevision(for plan: ESPRegistrationPlan) async throws -> String? {
-        guard let base = Self.decimal(plan.revision) else { throw ESPClientError.invalidInput }
-        let result: RevisionResponse = try await request(connection.url(path: "/v1/config"))
-        guard let current = Self.decimal(result.revision) else { throw ESPClientError.invalidResponse }
-        guard current > base, let topology = result.topology else { return nil }
-        let registered = topology.lamps.contains {
-            $0.id == plan.name && $0.peer.type == "matter" && $0.peer.node == plan.node &&
-            $0.endpoint == plan.endpoint && $0.profile == plan.profile && $0.enabled != false
-        }
-        return registered ? result.revision : nil
+        let result: ESPRevisionResponse = try await request(connection.url(path: "/v1/config"))
+        return try plan.registeredRevision(in: result)
     }
 
     private func peerOperation(_ path: String, id: String, node: String) async throws -> ESPOperation {
@@ -521,28 +417,6 @@ final class ESPClient {
     }
 
     private struct PeersResponse: Decodable { let peers: [ESPPeer] }
-    private struct RevisionResponse: Decodable {
-        let revision: String
-        let topology: Topology?
-
-        struct Topology: Decodable {
-            let lamps: [Lamp]
-
-            struct Lamp: Decodable {
-                let id: String
-                let peer: Peer
-                let endpoint: Int
-                let profile: ESPProfile
-                let enabled: Bool?
-
-                struct Peer: Decodable {
-                    let type: String
-                    let node: String?
-                }
-            }
-        }
-    }
-
     private struct ErrorResponse: Decodable {
         let error: String
         static let recognized: Set<String> = [

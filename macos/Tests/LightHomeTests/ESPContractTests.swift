@@ -1,0 +1,72 @@
+import XCTest
+@testable import LightHome
+
+final class ESPContractTests: XCTestCase {
+    let decoder = JSONDecoder()
+
+    private func topology(_ revision: String = "12", profile: String = "rgb",
+                          enabled: Bool = true) throws -> ESPRevisionResponse {
+        let json = #"""
+        {"revision":"\#(revision)","topology":{"lamps":[
+          {"id":"desk","peer":{"type":"matter","node":"42"},"endpoint":1,"profile":"\#(profile)","enabled":\#(enabled)},
+          {"id":"future","peer":{"type":"zigbee"},"endpoint":2,"profile":"future-v2","appleHome":true},
+          {"id":"plug","peer":{"type":"tradfri"},"endpoint":1,"profile":"outlet"}
+        ],"wheels":[]}}
+        """#
+        return try decoder.decode(ESPRevisionResponse.self, from: Data(json.utf8))
+    }
+
+    private func plan(_ profile: String = "rgb", base: String = "11") throws -> ESPRegistrationPlan {
+        let json = #"{"revision":"\#(base)","node":"42","endpoint":1,"profile":"\#(profile)","name":"desk","digest":"\#(String(repeating:"a", count:64))"}"#
+        return try decoder.decode(ESPRegistrationPlan.self, from: Data(json.utf8))
+    }
+
+    func testMixedTopologyPreservesUnknownValues() throws {
+        let lamps = try XCTUnwrap(try topology().topology?.lamps)
+        XCTAssertEqual(lamps.map(\.profile.rawValue), ["rgb","future-v2","outlet"])
+        XCTAssertEqual(lamps.map(\.profile.canRegister), [true,false,true])
+        XCTAssertEqual(lamps.first?.profile.title, "Color lamp (RGB)")
+        XCTAssertEqual(try JSONEncoder().encode(lamps[1].profile), Data(#""future-v2""#.utf8))
+    }
+
+    func testInspectionAndProfileAllowlist() throws {
+        for name in ["rgb", "white", "level", "outlet", "none", "future-v2", "RGB", ""] {
+            let json = #"{"id":"op","state":"succeeded","mode":"inspect","stage":18,"trust_step":0,"cancel_requested":false,"node":"42","endpoints":[{"endpoint":1,"flags":87,"profile":"\#(name)"}]}"#
+            let op = try decoder.decode(ESPOperation.self, from: Data(json.utf8))
+            let profile = try XCTUnwrap(op.endpoints?.first?.profile)
+            XCTAssertEqual(profile.rawValue, name)
+            if ["rgb", "white", "level", "outlet"].contains(name) {
+                XCTAssertTrue(profile.canRegister)
+                XCTAssertEqual(try plan(name).nextRevision(), 12)
+            } else {
+                XCTAssertFalse(profile.canRegister)
+                XCTAssertThrowsError(try plan(name).nextRevision())
+            }
+        }
+        XCTAssertThrowsError(try decoder.decode(ESPProfile.self, from: Data("null".utf8)))
+    }
+
+    func testAmbiguousApplyRequiresExactReadback() throws {
+        let rgb = try plan()
+        XCTAssertNil(try rgb.registeredRevision(in: topology("11")))
+        XCTAssertNil(try rgb.registeredRevision(in: topology(profile: "level")))
+        XCTAssertNil(try rgb.registeredRevision(in: topology(enabled: false)))
+        XCTAssertEqual(try rgb.registeredRevision(in: topology()), "12")
+        XCTAssertThrowsError(try rgb.registeredRevision(in: topology("012")))
+        XCTAssertThrowsError(try plan(base: String(UInt64.max)).nextRevision())
+    }
+
+    func testConflictRequiresNewReview() {
+        for code in ["stale_plan", "stale_revision"] {
+            XCTAssertTrue(ESPClientError.http(status: 409, code: code).isRegistrationConflict)
+        }
+        XCTAssertFalse(ESPClientError.transport(.timedOut).isRegistrationConflict)
+    }
+
+    func testFailedOperationAndIndependentRetry() throws {
+        for state in ["running", "failed", "cancelled", "succeeded"] {
+            let json = #"{"id":"op","mode":"inspect","state":"\#(state)","stage":4,"trust_step":0,"cancel_requested":false}"#
+            XCTAssertEqual(try decoder.decode(ESPOperation.self, from: Data(json.utf8)).state.rawValue, state)
+        }
+    }
+}

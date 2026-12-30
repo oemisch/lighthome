@@ -177,15 +177,19 @@ struct ESPPairingView: View {
     private func registrationSection(_ operation: ESPOperation) -> some View {
         if operation.state == .succeeded, let node = operation.node {
             if operation.mode == "inspect" {
-                let endpoints = (operation.endpoints ?? []).filter { $0.profile != .none }
+                let endpoints = (operation.endpoints ?? []).filter { $0.profile.canRegister }
                 Section("Register endpoint") {
+                    ForEach((operation.endpoints ?? []).filter { !$0.profile.canRegister }) { item in
+                        LabeledContent("Endpoint \(item.endpoint)", value: item.profile.title)
+                            .foregroundStyle(.secondary)
+                    }
                     if endpoints.isEmpty {
                         Text("No supported lamp or outlet endpoint was verified.")
                     } else {
                         Picker("Endpoint", selection: $selectedEndpoint) {
                             Text("Select endpoint").tag(nil as Int?)
                             ForEach(endpoints) { endpoint in
-                                Text("\(endpoint.endpoint) · \(profileTitle(endpoint.profile))")
+                                Text("\(endpoint.endpoint) · \(endpoint.profile.title)")
                                     .tag(Optional(endpoint.endpoint))
                             }
                         }.disabled(busy || registrationNeedsCheck)
@@ -213,7 +217,7 @@ struct ESPPairingView: View {
                         LabeledContent("Device ID", value: plan.name)
                         LabeledContent("Matter node", value: plan.node)
                         LabeledContent("Endpoint", value: String(plan.endpoint))
-                        LabeledContent("Profile", value: profileTitle(plan.profile))
+                        LabeledContent("Profile", value: plan.profile.title)
                         LabeledContent("Base revision", value: plan.revision)
                         if registrationNeedsCheck {
                             Text("Check the saved configuration before submitting another registration.")
@@ -344,6 +348,11 @@ struct ESPPairingView: View {
         do {
             revision = try await client.applyRegistration(plan)
         } catch {
+            if let clientError = error as? ESPClientError, clientError.isRegistrationConflict {
+                registrationNeedsCheck = false
+                self.plan = nil
+                throw error
+            }
             // The write may have succeeded before the reply was interrupted.
             // Verify the exact entry with a read and leave resubmission manual.
             try Task.checkCancellation()
@@ -489,12 +498,5 @@ struct ESPPairingView: View {
         }
     }
 
-    private func profileTitle(_ profile: ESPProfile) -> String {
-        switch profile {
-        case .white: return "Tunable white lamp"
-        case .level: return "Dimmable lamp"
-        case .outlet: return "On/off device"
-        case .none: return "Unsupported profile"
-        }
-    }
+
 }

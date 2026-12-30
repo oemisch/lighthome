@@ -44,3 +44,21 @@ The Pi pairs accessories it can discover on the local IP network. If a factory-n
 The ESP requires trusted time and a board-owned fabric. Matter routing must
 be stopped while pairing or inspecting. Keep the scanned payload and
 network credentials out of support messages, logs, and saved configuration.
+
+## Run the client contract tests
+
+From the repository root, run `swift test --package-path macos` or use
+Product → Test in the shared LightHome scheme on an iPhone simulator.
+Both targets compile the same synthetic fixtures in
+`macos/Tests/LightHomeTests/ESPContractTests.swift`. The iOS test host
+launches in demo mode. No paired controller or identity is needed.
+
+For command-line simulator runs, set `SIMULATOR_ID` to an available iPhone
+UDID from `xcrun simctl list devices available` and run
+
+```sh
+xcodebuild -project ios/LightHome.xcodeproj -scheme LightHome \
+  -destination "id=$SIMULATOR_ID" -parallel-testing-enabled NO \
+  -derivedDataPath ios/.build/DerivedData \
+  -clonedSourcePackagesDirPath ios/.build/SourcePackages test
+```
