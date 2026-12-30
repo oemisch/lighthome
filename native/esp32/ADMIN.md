@@ -367,3 +367,11 @@ Periodic managed observations retry a missing attribute read once per
 cycle within the original freshness limit. Probes, commands and write
 confirmation are excluded. The `zb_cycles` reports count completed or
 failed cycles after any retry, not individual radio attempts.
+
+For a sender listed as a child of the target, `child-table` (4) requests
+the sender's binding table through the router-resolved short address.
+The router must confirm the same child identity before and after the
+request. Local address conflicts, incomplete pages and changed networks
+invalidate the evidence. The entire operation shares a 15-second deadline.
+A timeout can also mean the sender is asleep. This read path cannot grant
+permission to add a binding or change a group.

@@ -115,44 +115,13 @@ static void motion_page(const esp_zb_zdo_binding_table_info_t *page,void *contex
     motion_table.complete_page=true;
 }
 
-static bool motion_read_table(const uint8_t wire[35],bool *locked){
-    // Keep the monotonically increasing callback token even across failed reads.
-    motion_table.result=(motion_result_t){0};
-    motion_table.index=0;
-    motion_table.src_ep=wire[24];
-    motion_table.dst_ep=wire[33];
-    for(unsigned i=0;i<8;i++){
-        motion_table.source[i]=wire[23-i];
-        motion_table.target[i]=wire[32-i];
-    }
-    uint16_t address=esp_zb_address_short_by_ieee(motion_table.source);
-    int64_t deadline=esp_timer_get_time()+15000000LL;
-    do{
-        if(!same_target(address,motion_table.source) || esp_timer_get_time()>=deadline)return false;
-        uintptr_t token=lh_inventory_begin(&motion_table.query,esp_timer_get_time());
-        if(!token)return false;
-        motion_table.query.until_us=deadline;
-        motion_table.complete_page=false;
-        esp_zb_zdo_mgmt_bind_param_t req={.start_index=motion_table.index,.dst_addr=address};
-        esp_zb_zdo_binding_table_req(&req,motion_page,(void *)token);
-        while(lh_inventory_busy(&motion_table.query,esp_timer_get_time())){
-            esp_zb_lock_release();
-            vTaskDelay(pdMS_TO_TICKS(40));
-            *locked=lock_ready();
-            if(!*locked)return false;
-        }
-        if(!motion_table.complete_page || !motion_network(wire) ||
-           !same_target(address,motion_table.source))return false;
-    }while(motion_table.index<motion_table.total);
-    return true;
-}
-
 // The sender may be a sleepy child of the lamp. Read its router's neighbor
 // table without changing bindings or trusting an old short address.
 static struct {
     lh_inventory_query_t query;
     uint8_t source[8],pan[8],index,total;
     int relationship,lqi,controller_lqi;
+    uint16_t child;
     bool complete;
 } router_view;
 
@@ -172,6 +141,7 @@ static void router_page(const esp_zb_zdo_mgmt_lqi_rsp_t *page,void *context){
         if(!memcmp(e->extended_addr,router_view.source,8)){
             if(router_view.relationship!=-1 || e->relationship>5 || !e->network_addr ||
                e->network_addr>=0xfff8)return;
+            router_view.child=e->network_addr;
             router_view.relationship=e->relationship;
             router_view.lqi=e->lqi;
         }else if(!memcmp(e->extended_addr,local,8)){
@@ -184,7 +154,7 @@ static void router_page(const esp_zb_zdo_mgmt_lqi_rsp_t *page,void *context){
     router_view.complete=true;
 }
 
-static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200]){
+static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200],int64_t deadline){
     if(lh_inventory_busy(&router_view.query,esp_timer_get_time()))return false;
     router_view.index=0;
     router_view.relationship=router_view.lqi=router_view.controller_lqi=-1;
@@ -195,7 +165,7 @@ static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200]){
         router_view.source[i]=wire[23-i];
     }
     uint16_t address=esp_zb_address_short_by_ieee(target);
-    int64_t deadline=esp_timer_get_time()+15000000LL;
+
     do{
         if(!same_target(address,target) || esp_timer_get_time()>=deadline)return false;
         uintptr_t token=lh_inventory_begin(&router_view.query,esp_timer_get_time());
@@ -212,23 +182,77 @@ static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200]){
         }
         if(!router_view.complete || !motion_network(wire) || !same_target(address,target))return false;
     }while(router_view.index<router_view.total);
+    if(!out)return router_view.relationship==ESP_ZB_NWK_RELATIONSHIP_CHILD &&
+        router_view.child!=address;
     int n=snprintf(out,200,"\"entries\":%u,\"relationship\":%d,\"lqi\":%d,\"controllerLqi\":%d",
         router_view.total,router_view.relationship,router_view.lqi,router_view.controller_lqi);
     return n>0 && n<200;
 }
 
+
+// A sleepy sender may not be cached by the coordinator after restart.
+// For this read-only operation recheck the full IEEE/short mapping at its
+// authenticated parent before and after the request. Reject local conflicts.
+static bool child_matches(uint16_t address){
+    uint8_t actual[8];
+    if(esp_zb_ieee_address_by_short(address,actual)==ESP_OK &&
+       memcmp(actual,motion_table.source,8))return false;
+    uint16_t known=esp_zb_address_short_by_ieee(motion_table.source);
+    return known==0xffff || known==address;
+}
+
+static bool motion_read_table(const uint8_t wire[35],bool *locked){
+    // Keep the monotonically increasing callback token even across failed reads.
+    motion_table.result=(motion_result_t){0};
+    motion_table.index=0;
+    motion_table.src_ep=wire[24];
+    motion_table.dst_ep=wire[33];
+    for(unsigned i=0;i<8;i++){
+        motion_table.source[i]=wire[23-i];
+        motion_table.target[i]=wire[32-i];
+    }
+    uint16_t address=esp_zb_address_short_by_ieee(motion_table.source);
+    int64_t deadline=esp_timer_get_time()+15000000LL;
+    bool via_parent=wire[34]==4;
+    if(via_parent){
+        if(!router_neighbors(wire,locked,NULL,deadline))return false;
+        address=router_view.child;
+    }
+    do{
+        if(esp_timer_get_time()>=deadline || (via_parent ? !child_matches(address) :
+           !same_target(address,motion_table.source)))return false;
+        uintptr_t token=lh_inventory_begin(&motion_table.query,esp_timer_get_time());
+        if(!token)return false;
+        motion_table.query.until_us=deadline;
+        motion_table.complete_page=false;
+        esp_zb_zdo_mgmt_bind_param_t req={.start_index=motion_table.index,.dst_addr=address};
+        esp_zb_zdo_binding_table_req(&req,motion_page,(void *)token);
+        while(lh_inventory_busy(&motion_table.query,esp_timer_get_time())){
+            esp_zb_lock_release();
+            vTaskDelay(pdMS_TO_TICKS(40));
+            *locked=lock_ready();
+            if(!*locked)return false;
+        }
+        if(!motion_table.complete_page || !motion_network(wire) ||
+           (via_parent ? !child_matches(address) : !same_target(address,motion_table.source)))return false;
+    }while(motion_table.index<motion_table.total);
+    if(!via_parent)return true;
+    return router_neighbors(wire,locked,NULL,deadline) && router_view.child==address &&
+        child_matches(address);
+}
+
 bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
-    if(!wire || !out || wire[34]>3 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+    if(!wire || !out || wire[34]>4 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
     const motion_result_t *r=&motion.result;
     if(!motion_network(wire) || remote_probe || lh_join_remaining(&join_window,esp_timer_get_time()))goto done;
     if(wire[34]==3){
-        ok=router_neighbors(wire,&locked,out);
+        ok=router_neighbors(wire,&locked,out,esp_timer_get_time()+15000000LL);
         goto done;
     }
-    if(wire[34]==2){
+    if(wire[34]==2 || wire[34]==4){
         if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
         r=&motion_table.result;
     }else if(wire[34]==1){

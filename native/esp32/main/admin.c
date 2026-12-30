@@ -225,9 +225,9 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         char fields[200]={0};
         if(!rev || !lh_matter_route_busy() || len!=sizeof(wire) ||
            !transfer(c,wire,len,false) || mbedtls_sha256(wire,len,hash,0) ||
-           memcmp(hash,digest,32) || wire[34]>3 ||
+           memcmp(hash,digest,32) || wire[34]>4 ||
            (topology_len=lh_config_load(buf,LH_CONFIG_MAX,&saved))<=0 || saved!=rev)break;
-        if(wire[34]==3){
+        if(wire[34]>=3){
             // Reuse the Rust target validator for the selected On/Off endpoint.
             uint8_t target[40]={[37]=6,[38]=1,[39]=2};
             memcpy(target,wire,34);

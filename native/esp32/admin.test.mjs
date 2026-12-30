@@ -352,12 +352,13 @@ test("motion inspection separates observed traffic from table evidence",async t=
     const port=await mock(t,psk,data=>{
         assert.equal(data[0],30);
         assert.equal(data.length,80);
-        const table=data[79]===2;
+        const table=data[79]===2 || data[79]===4;
         return JSON.stringify({ok:true,revision:"4",digest:createHash("sha256").update(data.subarray(45)).digest("hex"),
             count:1,group:table?0:45,direct:table,ctrl:0,ontime:table?0:600,ambiguous:corrupt})+"\n";
     });
     const run=mode=>administer(loopback,key,["zigbee-motion","4",{...target,mode}],port);
     assert.equal((await run("table")).direct,true);
+    assert.equal((await run("child-table")).direct,true);
     assert.equal((await run("read")).group,45);
     await assert.rejects(run("write"));
     corrupt=true;
