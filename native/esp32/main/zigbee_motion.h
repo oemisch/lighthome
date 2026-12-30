@@ -8,21 +8,11 @@ typedef struct {
     bool direct,ambiguous;
 } motion_result_t;
 static struct {
-    uint8_t wire[34],source[8],tsn;
-    int64_t until;
-    motion_result_t result;
-} motion;
-static struct {
     uint8_t source[8],target[8],src_ep,dst_ep,index,total;
     bool complete_page;
     lh_inventory_query_t query;
     motion_result_t result;
 } motion_table;
-
-static void motion_group(motion_result_t *r,uint16_t group){
-    if(r->group && r->group!=group)r->ambiguous=true;
-    r->group=r->ambiguous?0:group;
-}
 
 static bool motion_network(const uint8_t *wire){
     uint8_t owner[8],pan[8];
@@ -60,31 +50,18 @@ static void motion_neighbors(const uint8_t wire[35]){
     }
 }
 
-static bool motion_indication(esp_zb_apsde_data_ind_t ind){
-    // Pinned SDK APS security status values: secured with link/network key.
-    if(!motion_armed || esp_timer_get_time()>=motion.until || ind.status ||
-       (ind.security_status!=0xab && ind.security_status!=0xac) ||
-       ind.cluster_id!=ESP_ZB_ZCL_CLUSTER_ID_ON_OFF || ind.src_endpoint!=motion.wire[24] ||
-       (ind.profile_id!=ESP_ZB_AF_HA_PROFILE_ID && ind.profile_id!=ESP_ZB_AF_ZLL_PROFILE_ID) ||
-       !ind.asdu || ind.asdu_length!=8 || (ind.asdu[0]&0xef)!=1 ||
-       ind.asdu[2]!=ESP_ZB_ZCL_CMD_ON_OFF_ON_WITH_TIMED_OFF_ID ||
-       !same_target(ind.src_short_addr,motion.source) || !motion_network(motion.wire))return false;
-    uint16_t group=0;
-    if(ind.dst_addr_mode==ESP_ZB_APS_ADDR_MODE_16_GROUP_ENDP_NOT_PRESENT){
-        group=ind.dst_short_addr;
-        if(!group || group>0xfff7)return false;
-    }else if(ind.dst_addr_mode!=ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT ||
-             ind.dst_short_addr!=esp_zb_get_short_address())return false;
-    motion_result_t *r=&motion.result;
-    if(r->count && r->group!=group)r->ambiguous=true;
-    motion_group(r,group);
-    if(r->count && motion.tsn==ind.asdu[1])return false;
-    motion.tsn=ind.asdu[1];
-    if(r->count<UINT16_MAX)r->count++;
-    r->ctrl=ind.asdu[3];
-    r->ontime=ind.asdu[4]|((uint16_t)ind.asdu[5]<<8);
-    return false;
+// A sleepy sender may not be cached by the coordinator after restart.
+// For this read-only operation recheck the full IEEE/short mapping at its
+// authenticated parent before and after the request. Reject local conflicts.
+static bool child_matches(uint16_t address,uint8_t source[8]){
+    uint8_t actual[8];
+    if(esp_zb_ieee_address_by_short(address,actual)==ESP_OK &&
+       memcmp(actual,source,8))return false;
+    uint16_t known=esp_zb_address_short_by_ieee(source);
+    return known==0xffff || known==address;
 }
+
+#include "zigbee_motion_rx.h"
 
 static void motion_page(const esp_zb_zdo_binding_table_info_t *page,void *context){
     if(!lh_inventory_finish(&motion_table.query,esp_timer_get_time(),(uintptr_t)context) ||
@@ -190,17 +167,6 @@ static bool router_neighbors(const uint8_t wire[35],bool *locked,char out[200],i
 }
 
 
-// A sleepy sender may not be cached by the coordinator after restart.
-// For this read-only operation recheck the full IEEE/short mapping at its
-// authenticated parent before and after the request. Reject local conflicts.
-static bool child_matches(uint16_t address){
-    uint8_t actual[8];
-    if(esp_zb_ieee_address_by_short(address,actual)==ESP_OK &&
-       memcmp(actual,motion_table.source,8))return false;
-    uint16_t known=esp_zb_address_short_by_ieee(motion_table.source);
-    return known==0xffff || known==address;
-}
-
 static bool motion_read_table(const uint8_t wire[35],bool *locked){
     // Keep the monotonically increasing callback token even across failed reads.
     motion_table.result=(motion_result_t){0};
@@ -219,7 +185,7 @@ static bool motion_read_table(const uint8_t wire[35],bool *locked){
         address=router_view.child;
     }
     do{
-        if(esp_timer_get_time()>=deadline || (via_parent ? !child_matches(address) :
+        if(esp_timer_get_time()>=deadline || (via_parent ? !child_matches(address,motion_table.source) :
            !same_target(address,motion_table.source)))return false;
         uintptr_t token=lh_inventory_begin(&motion_table.query,esp_timer_get_time());
         if(!token)return false;
@@ -234,15 +200,15 @@ static bool motion_read_table(const uint8_t wire[35],bool *locked){
             if(!*locked)return false;
         }
         if(!motion_table.complete_page || !motion_network(wire) ||
-           (via_parent ? !child_matches(address) : !same_target(address,motion_table.source)))return false;
+           (via_parent ? !child_matches(address,motion_table.source) : !same_target(address,motion_table.source)))return false;
     }while(motion_table.index<motion_table.total);
     if(!via_parent)return true;
     return router_neighbors(wire,locked,NULL,deadline) && router_view.child==address &&
-        child_matches(address);
+        child_matches(address,motion_table.source);
 }
 
 bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
-    if(!wire || !out || wire[34]>4 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+    if(!wire || !out || wire[34]>6 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
@@ -255,7 +221,17 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
     if(wire[34]==2 || wire[34]==4){
         if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
         r=&motion_table.result;
-    }else if(wire[34]==1){
+    }else if(wire[34]==1 || wire[34]==5){
+        uint16_t child=0;
+        if(wire[34]==5){
+            uint8_t source[8];
+            for(unsigned i=0;i<8;i++)source[i]=wire[23-i];
+            if(!router_neighbors(wire,&locked,NULL,esp_timer_get_time()+15000000LL) ||
+               !child_matches(router_view.child,source))goto done;
+            child=router_view.child;
+        }
+        motion.child=child;
+        motion.received=motion.onoff=motion.control=0;
         motion_neighbors(wire);
         memcpy(motion.wire,wire,34);
         for(unsigned i=0;i<8;i++)motion.source[i]=wire[23-i];
@@ -263,8 +239,19 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
         motion.until=esp_timer_get_time()+600000000LL;
         motion_armed=true;
     }else if(!motion_armed || memcmp(motion.wire,wire,34))goto done;
+    if(wire[34]==6){
+        if(!motion.child || esp_timer_get_time()>=motion.until ||
+           !router_neighbors(wire,&locked,NULL,esp_timer_get_time()+15000000LL) ||
+           !motion_armed || motion.child!=router_view.child || !child_matches(motion.child,motion.source) ||
+           esp_timer_get_time()>=motion.until)goto done;
+    }else if(!wire[34] && motion.child)goto done;
     int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");
+    if(n>0 && n<200 && wire[34]>=5){
+        int extra=snprintf(out+n,200-n,",\"received\":%u,\"onoff\":%u,\"control\":%u",
+            motion.received,motion.onoff,motion.control);
+        if(extra<=0 || extra>=200-n)goto done;
+    }
     ok=n>0 && n<200;
 done:
     if(locked)esp_zb_lock_release();

@@ -89,7 +89,7 @@ export function request([command, ...args]) {
                 header.write(value,13,32,"hex");
                 break;
             case "motion": {
-                const mode=["read","observe","table","router","child-table"].indexOf(value?.mode);
+                const mode=["read","observe","table","router","child-table","child-observe","child-read"].indexOf(value?.mode);
                 check(mode>=0);
                 body=bindingFrame({...value,kind:"motion",mask:1,cluster:6,group:0}).subarray(0,35);
                 body[34]=mode;
@@ -164,7 +164,13 @@ function response(line, {command,header,body,keepSource}) {
             uint(count,0xffffffff) && uint(group,0xfff7) && uint(ctrl,255) && uint(ontime,65535) &&
             typeof direct==="boolean" && typeof ambiguous==="boolean" &&
             (body[34]===2 || body[34]===4 || !direct) && (count>0 || (!group && !direct)) && !(ambiguous && group));
-        return {revision,count,group,direct,ctrl,ontime,ambiguous};
+        const result={revision,count,group,direct,ctrl,ontime,ambiguous};
+        if(body[34]>=5){
+            const {received,onoff,control}=reply;
+            check(uint(received,65535) && uint(onoff,received) && uint(control,65535) && count<=onoff);
+            return {...result,received,onoff,control};
+        }
+        return result;
     }
     if (command==="zigbee-power") {
         check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&

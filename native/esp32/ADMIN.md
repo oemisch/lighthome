@@ -375,3 +375,28 @@ request. Local address conflicts, incomplete pages and changed networks
 invalidate the evidence. The entire operation shares a 15-second deadline.
 A timeout can also mean the sender is asleep. This read path cannot grant
 permission to add a binding or change a group.
+
+### Reproduce a motion reception test through a router
+
+Use the same validated network, sender, lamp and revision throughout.
+With a confirmed child relationship, run `child-observe` (5) to open
+a ten-minute passive window. Run `child-read` (6) to recheck the parent
+mapping before returning counters. Missing or changed mappings, conflicting
+local identities and expired windows fail closed. Restart observation after
+a change. No binding, admission or group changes are made.
+
+1. Read the selected lamp's power and sample the counters. `control`
+   counts secured APS deliveries from the lamp, including management
+   traffic if exposed by the stack. It is not a motion signal.
+2. While the sensor is awake, optionally use `child-table` to verify its
+   binding separately. Record a fresh baseline after all wake activity.
+3. Leave the dark room empty for at least two minutes, then walk past
+   the sensor once without pressing a button. Sample again and record
+   the actual lamp state. Repeat after the sensor's cooldown.
+4. Compare `received` (secured APS deliveries from the selected child),
+   `onoff` (matching On/Off endpoint and profile) and `count` (accepted
+   timed commands with consecutive duplicate sequence numbers suppressed).
+   Counters saturate at 65535. No payloads or addresses are logged.
+   Only repeated timed commands with consistent destinations support
+   a routing decision. Zero deliveries cannot distinguish an idle sender
+   from traffic delivered exclusively to another recipient.

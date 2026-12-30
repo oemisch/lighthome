@@ -23,6 +23,9 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/zigbee_start_policy_test.c -o "$target_dir/zigbee-start-policy-test"
 "$target_dir/zigbee-start-policy-test"
 
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/zigbee_motion_rx_test.c -o "$target_dir/zigbee-motion-rx-test"
+"$target_dir/zigbee-motion-rx-test"
+
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/hidden_input_test.c main/hidden_input_reader.c -o "$target_dir/hidden-input-test"
 "$target_dir/hidden-input-test"
 
