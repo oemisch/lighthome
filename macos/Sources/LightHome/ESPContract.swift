@@ -166,3 +166,58 @@ extension ESPClientError {
         return status == 409 || code == "stale_plan" || code == "stale_revision"
     }
 }
+
+enum ESPConnectionState: Equatable, Sendable {
+    case unconfigured, ready, checking, connected, offline, credentials, trust, unavailable, unexpected
+
+    static func check(_ readRevision: () async throws -> String) async -> Self {
+        do {
+            let text = try await readRevision()
+            guard let revision = UInt64(text), String(revision) == text else { return .unexpected }
+            return .connected
+        } catch let error as ESPClientError {
+            switch error {
+            case .transport(let code):
+                switch code {
+                case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+                     .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired,
+                     .secureConnectionFailed, .cancelled: return .trust
+                default: return .offline
+                }
+            case .invalidCertificate, .invalidIdentity, .missingCredentials, .keychain: return .credentials
+            case .http(401, _), .http(403, _): return .trust
+            case .http(503, _), .http(_, "controller_unavailable"): return .unavailable
+            default: return .unexpected
+            }
+        } catch { return .unexpected }
+    }
+
+    var message: String {
+        switch self {
+        case .unconfigured: "Enter the address on your controller’s certificate."
+        case .ready: "Ready to check the saved connection."
+        case .checking: "Checking your controller…"
+        case .connected: "Connection verified"
+        case .offline: "No response. Check Wi-Fi and mobile access on the ESP."
+        case .credentials: "Import the server certificate and your client identity."
+        case .trust: "Secure connection failed. Check the address, certificates and client identity."
+        case .unavailable: "Controller unavailable. Check mobile access and the ESP clock."
+        case .unexpected: "Unexpected response. Check the address and HTTPS port."
+        }
+    }
+}
+
+// A HomeKit advertisement can suggest a host only. Its port and identity
+// never authorize mobile API access. Restrict results to the firmware format.
+enum ESPAddressHint {
+    static func host(_ hostname: String) -> String? {
+        let name = hostname.lowercased()
+        let value = name.hasSuffix(".") ? String(name.dropLast()) : name
+        guard value.hasPrefix("lighthome-"), value.hasSuffix(".local"),
+              value.utf8.count == 22,
+              value.dropFirst(10).dropLast(6).utf8.allSatisfy({
+                  (48...57).contains($0) || (97...102).contains($0)
+              }) else { return nil }
+        return value
+    }
+}

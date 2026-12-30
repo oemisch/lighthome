@@ -45,6 +45,19 @@ The ESP requires trusted time and a board-owned fabric. Matter routing must
 be stopped while pairing or inspecting. Keep the scanned payload and
 network credentials out of support messages, logs, and saved configuration.
 
+## Finding and checking a controller
+
+In Settings → ESP Connection, choose **Find a nearby bridge** to look for
+LightHome HomeKit advertisements for seven seconds. Selecting a result
+fills the host field only. Keep the mobile HTTPS port and check that the
+name matches the trusted certificate. Manual entry remains available for
+controllers without a matching Bonjour name. Discovery does not prove that
+mobile access is running or that the bridge is trusted.
+
+**Check Saved Connection** reads the configuration revision over authenticated
+HTTPS using the saved identity. If it fails, check the address, mobile access
+window and credentials before choosing **Try Again**. No pairing is started.
+
 ## Run the client contract tests
 
 From the repository root, run `swift test --package-path macos` or use

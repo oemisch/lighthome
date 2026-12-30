@@ -51,6 +51,7 @@ struct MobileDashboard: View {
                         }
                     }
             }
+            .id(session.demo)
             .tabItem { Label("Devices", systemImage: "lightbulb") }
             .tag(AppTab.devices)
 

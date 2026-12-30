@@ -70,3 +70,45 @@ final class ESPContractTests: XCTestCase {
         }
     }
 }
+
+final class ESPConnectionTests: XCTestCase {
+    func testReadOnlyRetry() async {
+        var attempts = 0
+        func read() async throws -> String {
+            attempts += 1
+            if attempts == 1 { throw ESPClientError.transport(.timedOut) }
+            return "7"
+        }
+        let offline = await ESPConnectionState.check(read)
+        XCTAssertEqual(offline, .offline)
+        XCTAssertEqual(attempts, 1)
+        let retry = await ESPConnectionState.check(read)
+        XCTAssertEqual(retry, .connected)
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testFailuresNeverImplyTrust() async {
+        let cases: [(ESPClientError, ESPConnectionState)] = [
+            (.http(status: 503, code: "controller_unavailable"), .unavailable),
+            (.http(status: 403, code: nil), .trust),
+            (.transport(.serverCertificateUntrusted), .trust),
+            (.transport(.clientCertificateRejected), .trust),
+            (.missingCredentials, .credentials),
+            (.invalidResponse, .unexpected)
+        ]
+        for (error, expected) in cases {
+            let state = await ESPConnectionState.check { throw error }
+            XCTAssertEqual(state, expected)
+        }
+        let invalid = await ESPConnectionState.check { "01" }
+        XCTAssertEqual(invalid, .unexpected)
+    }
+
+    func testBonjourHintIsOnlyALocalHost() {
+        XCTAssertEqual(ESPAddressHint.host("LightHome-01ABcd.local."), "lighthome-01abcd.local")
+        for host in ["other.local", "lighthome-01abcd.local.example", "lighthome-01abcd.local:1234",
+                     "lighthome-01abcg.local", "lighthome-01abcd.local..", "lighthome-01abcd.local/path"] {
+            XCTAssertNil(ESPAddressHint.host(host))
+        }
+    }
+}

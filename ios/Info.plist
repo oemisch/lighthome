@@ -20,8 +20,10 @@
 	<string>1</string>
 	<key>NSCameraUsageDescription</key>
 	<string>LightHome uses the camera to scan Matter setup QR codes.</string>
+	<key>NSBonjourServices</key>
+	<array><string>_hap._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>LightHome connects to your ESP controller to pair accessories and to your Raspberry Pi to manage lights.</string>
+	<string>LightHome looks for nearby LightHome bridges when you ask and connects to your ESP or Raspberry Pi to manage accessories.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -48,6 +48,9 @@ private struct ESPConnectionForm: View {
     @State private var confirmRemoval = false
     @State private var saved = false
     @State private var hasCredentials = false
+    @StateObject private var discovery = BridgeSearch()
+    @State private var status: ESPConnectionState = .unconfigured
+    @State private var check: Task<Void, Never>?
     @State private var error: String?
     let onSave: (ESPConnection) -> Void
 
@@ -65,6 +68,21 @@ private struct ESPConnectionForm: View {
     var body: some View {
         Form {
             Section {
+                Button(action: discovery.search) {
+                    Label(discovery.searching ? "Looking nearby…" : "Find a nearby bridge",
+                          systemImage: "house.and.flag")
+                }.disabled(discovery.searching || status == .checking)
+                ForEach(discovery.hosts, id: \.self) { address in
+                    Button {
+                        if host != address { clearImports() }
+                        host = address
+                    } label: {
+                        Label(address, systemImage: "house")
+                    }.disabled(status == .checking)
+                }
+                if let note = discovery.note {
+                    Text(note).font(.footnote).foregroundStyle(.secondary)
+                }
                 TextField("Host or IP address", text: $host)
                     .textContentType(.URL).keyboardType(.URL)
                 TextField("HTTPS port", text: $port)
@@ -72,7 +90,7 @@ private struct ESPConnectionForm: View {
             } header: {
                 Text("ESP Controller")
             } footer: {
-                Text("Use the address listed in the ESP server certificate. The default HTTPS port is 8443.")
+                Text("Nearby HomeKit bridges suggest an address only. Check it against your ESP certificate. Mobile access must be enabled separately.")
             }
 
             Section {
@@ -97,6 +115,20 @@ private struct ESPConnectionForm: View {
                 Text("Import a trusted server CA or pinned server certificate and the client’s PKCS#12 identity. LightHome stores the credentials in this device’s Keychain.")
             }
 
+            Section("Connection") {
+                if status == .checking {
+                    ProgressView(status.message)
+                } else {
+                    Label(status.message, systemImage: status == .connected ? "checkmark.shield.fill" : "info.circle")
+                        .foregroundStyle(status == .connected ? Color.green : Color.secondary)
+                }
+                if hasCredentials {
+                    Button(status == .ready || status == .connected ? "Check Saved Connection" : "Try Again") {
+                        verify()
+                    }.disabled(status == .checking)
+                }
+            }
+
             Button("Save ESP Connection") { save() }
                 .disabled(connection == nil || serverCertificate == nil || clientIdentity == nil)
         }
@@ -104,7 +136,11 @@ private struct ESPConnectionForm: View {
         .textInputAutocapitalization(.never)
         .onAppear(perform: refreshCredentials)
         .onChange(of: connection) { _, _ in refreshCredentials() }
-        .onDisappear(perform: clearImports)
+        .onDisappear {
+            check?.cancel()
+            discovery.stop()
+            clearImports()
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data], onCompletion: readImport)
         .confirmationDialog("Remove credentials for this ESP controller?", isPresented: $confirmRemoval,
                             titleVisibility: .visible) {
@@ -162,8 +198,23 @@ private struct ESPConnectionForm: View {
         }
     }
 
+    private func verify() {
+        guard let connection, hasCredentials else { return }
+        check?.cancel()
+        status = .checking
+        check = Task { @MainActor in
+            let result = await ESPConnectionState.check {
+                try await ESPClient(connection: connection).revision()
+            }
+            guard !Task.isCancelled, self.connection == connection else { return }
+            status = result
+        }
+    }
+
     private func refreshCredentials() {
+        check?.cancel()
         hasCredentials = connection.map { ESPCredentials.contains(for: $0) } ?? false
+        status = connection == nil ? .unconfigured : (hasCredentials ? .ready : .credentials)
     }
 
     private func removeCredentials() {
@@ -183,4 +234,68 @@ private struct ESPConnectionForm: View {
     }
 
     private enum ImportError: Error { case unreadable }
+}
+
+// User-initiated Bonjour lookup on the main run loop. No HTTP, Keychain
+// writes, pairing or automatic selection takes place during discovery.
+@MainActor
+private final class BridgeSearch: NSObject, ObservableObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
+    @Published private(set) var hosts: [String] = []
+    @Published private(set) var searching = false
+    @Published private(set) var note: String?
+    private var browser: NetServiceBrowser?
+    private var pending: [NetService] = []
+    private var timeout: Task<Void, Never>?
+
+    func search() {
+        stop()
+        hosts = []
+        note = nil
+        searching = true
+        let browser = NetServiceBrowser()
+        self.browser = browser
+        browser.schedule(in: .main, forMode: .common)
+        browser.delegate = self
+        browser.searchForServices(ofType: "_hap._tcp.", inDomain: "local.")
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(7)) } catch { return }
+            guard let self else { return }
+            if hosts.isEmpty { note = "No bridge found. Enter the address manually or check Local Network access." }
+            stop()
+        }
+    }
+
+    func stop() {
+        timeout?.cancel()
+        browser?.delegate = nil
+        browser?.stop()
+        browser = nil
+        for service in pending {
+            service.delegate = nil
+            service.stop()
+        }
+        pending = []
+        searching = false
+    }
+
+    func netServiceBrowser(_ sender: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        guard sender === browser, pending.count < 12,
+              service.name.lowercased().hasPrefix("lighthome") else { return }
+        pending.append(service)
+        service.schedule(in: .main, forMode: .common)
+        service.delegate = self
+        service.resolve(withTimeout: 4)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard pending.contains(where: { $0 === sender }), let name = sender.hostName,
+              let host = ESPAddressHint.host(name), !hosts.contains(host) else { return }
+        hosts.append(host)
+    }
+
+    func netServiceBrowser(_ sender: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        guard sender === browser else { return }
+        note = "Search unavailable. Check Local Network access or enter the address manually."
+        stop()
+    }
 }
