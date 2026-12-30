@@ -58,3 +58,4 @@ bool lh_matter_operation(const char *id,lh_matter_operation_t *out);
 bool lh_matter_cancel_operation(const char *id);
 bool lh_admin_stop(void);
 void lh_admin_masks(unsigned *lamps,unsigned *wheels);
+bool lh_admin_live_slot(uint64_t revision,unsigned slot);

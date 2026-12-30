@@ -247,3 +247,18 @@ exclusive maintenance, Wi-Fi and no competing configuration plan.
   rollback will undo a partial batch. Do not retry blindly. Restore routing,
   verify masks and test intended and unintended devices, timed off, sleep,
   repeated events, controller outage and restart before accepting the result.
+
+## Live Zigbee power check
+
+Use `zigbee-power REV LAMP_ID read` for a fresh managed snapshot. Use
+`off` or `on` in place of `read` for a physical test of an enabled direct
+output. Keep routing running. This does not open admission, edit wheel
+targets or require a Matter accessory identity. Writes require confirmed
+firmware. Use a read after an ambiguous response before considering a retry.
+
+The authenticated client resolves the logical ID from the same revision.
+Opcode 29 carries an 11-byte hashed payload with slot (1), big-endian
+IEEE (8), endpoint (1) and operation (0 off, 1 on, 2 read). The automatic
+controller checks its revision and readiness. The existing managed bridge
+path checks the exact endpoint and address. A write requires a confirmed
+ticket and matching readback. The response includes the request digest.

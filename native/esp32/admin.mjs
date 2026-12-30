@@ -15,7 +15,7 @@ const commands = [
     ["zigbee-status","rev"], ["zigbee-resume","rev"], ["zigbee-open","rev"], ["zigbee-close","rev"],
     ["zigbee-probe","rev"], ["zigbee-inventory","rev"],
     ["zigbee-source","rev"], ["binding-plan","rev","binding"],
-    ["binding-apply","rev","binding"], ["binding-support","rev"],
+    ["binding-apply","rev","binding"], ["binding-support","rev"], ["zigbee-power","rev","power"],
 ];
 
 class AdminError extends Error {}
@@ -86,6 +86,15 @@ export function request([command, ...args]) {
                 check(/^[a-fA-F0-9]{64}$/.test(value), "Expected SHA-256 digest");
                 header.write(value,13,32,"hex");
                 break;
+            case "power": {
+                const {slot,ieee,endpoint,operation}=value ?? {};
+                const op=["off","on","read"].indexOf(operation);
+                check(Number.isInteger(slot) && slot>=0 && slot<32 && op>=0 &&
+                    typeof ieee==="string" && /^[0-9a-f]{16}$/.test(ieee) && !/^(0{16}|f{16})$/.test(ieee) &&
+                    Number.isInteger(endpoint) && endpoint>0 && endpoint<=240);
+                body=Buffer.from([slot,...Buffer.from(ieee,"hex"),endpoint,op]);
+                break;
+            }
             case "binding": body = bindingFrame(value); break;
             case "json": body = compact(readLocal(value,256*1024)); break;
             case "image":
@@ -101,7 +110,7 @@ export function request([command, ...args]) {
     return {command,header,body};
 }
 
-function response(line, {command,header}) {
+function response(line, {command,header,body}) {
     const reply = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(line));
     check(reply?.ok !== false, "Request rejected by device");
     const digest = header.toString("hex",13);
@@ -114,6 +123,11 @@ function response(line, {command,header}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command==="zigbee-power") {
+        check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
+            typeof reply.on==="boolean" && (body[10]===2 || reply.on===(body[10]===1)));
+        return {revision,on:reply.on};
+    }
     if (command.startsWith("binding-")) {
         check(revision === header.readBigUInt64BE(1).toString());
         if (command === "binding-support") {
@@ -213,6 +227,15 @@ function response(line, {command,header}) {
 
 export async function administer(host, keyFile, args, port = 8444, input = process.stdin) {
     check(isIPv4(host), "Use the device IPv4 address");
+    if (args[0]==="zigbee-power" && args.length===4) {
+        const [,rev,id,operation]=args;
+        const {revision,topology}=await administer(host,keyFile,["config"],port);
+        check(revision===rev && typeof id==="string" && ["read","off","on"].includes(operation));
+        const slot=topology.lamps.findIndex(l=>l.id===id);
+        const lamp=topology.lamps[slot];
+        check(lamp?.enabled===true && lamp.peer?.type==="zigbee","Expected enabled direct Zigbee output");
+        args=["zigbee-power",rev,{slot,ieee:lamp.peer.ieee,endpoint:lamp.endpoint,operation}];
+    }
     const message = request(args);
     const psk = readLocal(keyFile,32,true);
     try {

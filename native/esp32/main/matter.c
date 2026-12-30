@@ -173,6 +173,15 @@ bool lh_matter_route_stopping(void) {
 void lh_matter_route_ready(void) { puts("Matter route ready"); }
 
 static atomic_uint ready_lamps, ready_wheels, managed_stack_remaining;
+// Only the saved automatic controller can service live admin power tests.
+static uint64_t automatic_revision;
+bool lh_admin_live_slot(uint64_t revision,unsigned slot){
+    if(!revision || slot>=32 || !atomic_load(&routing) || atomic_load(&stop_requested))return false;
+    portENTER_CRITICAL(&probe_lock);
+    bool match=automatic_revision==revision;
+    portEXIT_CRITICAL(&probe_lock);
+    return match && (atomic_load(&ready_lamps)&(1u<<slot));
+}
 static atomic_uint passive_events;
 static atomic_uint passive_steps[9];
 static atomic_bool passive_live;
@@ -513,6 +522,8 @@ static void run_task(void *arg) {
     atomic_store(&passive_events,0);lh_passive_wheel_status(false,0);
     for(unsigned i=0;i<9;i++)atomic_store(&passive_steps[i],0);
     portENTER_CRITICAL(&probe_lock);
+    automatic_revision=job->request.action==9 && job->request.target_profile==1 &&
+        job->request.target_position!=3 ? job->request.target_node : 0;
     lh_trial_bind(&wheel_trial,job->request.action,job->request.target_profile,
                   job->request.target_position,job->request.target_node,job->request.peer_node);
     portEXIT_CRITICAL(&probe_lock);
@@ -552,6 +563,7 @@ static void run_task(void *arg) {
         if (lh_matter_route_stopping()) job->result=4;
     }
     portENTER_CRITICAL(&probe_lock);
+    automatic_revision=0;
     lh_trial_bind(&wheel_trial,0,0,0,0,0);
     portEXIT_CRITICAL(&probe_lock);
     printf("Matter task stack remaining=%u bytes\n", (unsigned)uxTaskGetStackHighWaterMark(NULL));

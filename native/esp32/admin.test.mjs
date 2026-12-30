@@ -312,3 +312,34 @@ test("binding frames pin source, target, network, revision, digest and acknowled
     for(const value of ["command-line", {...step,group:0},{...step,target:source},{...step,cluster:0}])
         assert.throws(()=>request(["binding-plan",revision,value]));
 });
+
+test("live power uses the exact enabled direct slot, revision and confirmed value",async t=>{
+    const {key,psk}=fixture(t);
+    const target={id:"test",enabled:true,peer:{type:"zigbee",ieee:"0123456789abcdef"},endpoint:2};
+    let sent=0, mismatch=false;
+    const port=await mock(t,psk,data=>{
+        const reply={ok:true,revision:"7"};
+        if(data[0]===2) reply.topology={lamps:[{...target,id:"disabled",enabled:false},target],wheels:[]};
+        else {
+            sent++;
+            assert.equal(data[0],29);
+            assert.equal(data.readBigUInt64BE(1),7n);
+            assert.equal(data.subarray(45,55).toString("hex"),"010123456789abcdef02");
+            assert.equal(data[55],[2,0,1,0,2][sent-1]);
+            reply.digest=createHash("sha256").update(data.subarray(45)).digest("hex");
+            reply.on=data[55]!==0 || mismatch;
+            if(mismatch && data[55]===2)reply.digest="0".repeat(64);
+        }
+        return JSON.stringify(reply)+"\n";
+    });
+    const run=(op,id="test",rev="7")=>administer(loopback,key,["zigbee-power",rev,id,op],port);
+    await assert.rejects(run("on","disabled"));
+    await assert.rejects(run("on","test","8"));
+    await assert.rejects(run("toggle"));
+    assert.equal(sent,0);
+    for(const op of ["read","off","on"])assert.deepEqual(await run(op),{revision:"7",on:op!=="off"});
+    mismatch=true;
+    await assert.rejects(run("off"));
+    await assert.rejects(run("read"));
+    assert.equal(sent,5);
+});

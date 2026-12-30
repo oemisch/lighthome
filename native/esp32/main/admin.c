@@ -170,7 +170,7 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29)return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -214,6 +214,38 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+    case 29:{
+        // Slot, big-endian IEEE, endpoint, operation (0 off, 1 on, 2 read).
+        uint8_t frame[11],ieee[8],on=0;
+        if(!rev || len!=sizeof(frame) || !transfer(c,frame,len,false) ||
+           mbedtls_sha256(frame,len,hash,0) || memcmp(hash,digest,32) ||
+           lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev)break;
+        unsigned slot=frame[0];
+        uint8_t ep=frame[9],op=frame[10];
+        if(!ep || ep>240 || op>2 || !lh_admin_live_slot(rev,slot))break;
+        for(unsigned i=0;i<8;i++)ieee[i]=frame[8-i];
+        if(op!=2){
+            uint64_t ticket=0;
+            if(lh_admin_pending() ||
+               lh_zigbee_bridge_power_begin(slot,ieee,ep,op,&ticket,&on)!=LH_ZIGBEE_BRIDGE_OK ||
+               !ticket || on!=op)break;
+            int64_t until=esp_timer_get_time()+5000000;
+            uint8_t state;
+            do{
+                vTaskDelay(pdMS_TO_TICKS(50));
+                state=lh_zigbee_bridge_power_status(slot,ieee,ep,ticket);
+            }while((state==LH_ZIGBEE_BRIDGE_TICKET_PENDING || state==LH_ZIGBEE_BRIDGE_TICKET_LOCK_BUSY)
+                && esp_timer_get_time()<until);
+            if(state!=LH_ZIGBEE_BRIDGE_TICKET_CONFIRMED)break;
+        }
+        if(!lh_admin_live_slot(rev,slot) ||
+           lh_zigbee_bridge_power_read(slot,ieee,ep,&on)!=LH_ZIGBEE_BRIDGE_OK ||
+           (op!=2 && on!=op))break;
+        for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"digest\":\"%s\",\"on\":%s}\n",
+            rev,hex,on?"true":"false");
+        reply(c,result);return false;
+    }
     case 25: case 26: case 27: case 28:{
         uint8_t wire[40]={0};
         if(hdr[0]==26 || hdr[0]==27){
