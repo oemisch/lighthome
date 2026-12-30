@@ -8,6 +8,11 @@
 #include <string.h>
 
 #include "dcl.h"
+#include "vault.h"
+#include "phone_time.h"
+#include "admin.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "config.h"
 #include "matter.h"
 #include "esp_timer.h"
@@ -47,7 +52,7 @@ typedef struct {
     mobile_der_t admin_ca;
 } mobile_credentials_t;
 
-// Accessed only by the USB console task. No listener is started at boot.
+// USB and the restore task serialize all listener changes.
 static httpd_handle_t mobile_server;
 static uint16_t mobile_port = MOBILE_PORT;
 static atomic_bool accepting_requests;
@@ -86,7 +91,7 @@ static int key_rng(void *context, unsigned char *out, size_t length)
 
 static bool current_certificate(mbedtls_x509_crt *certificate, const mobile_der_t *der)
 {
-    return mbedtls_x509_crt_parse_der(certificate, der->bytes, der->size) == 0 &&
+    return der->size && der->size <= DER_LIMIT && mbedtls_x509_crt_parse_der(certificate, der->bytes, der->size) == 0 &&
            certificate->raw.len == der->size &&
            !mbedtls_x509_time_is_future(&certificate->valid_from) &&
            !mbedtls_x509_time_is_past(&certificate->valid_to);
@@ -99,7 +104,8 @@ static bool valid_credentials(const mobile_credentials_t *credentials)
     mbedtls_x509_crt_init(&server);
     mbedtls_x509_crt_init(&ca);
     mbedtls_pk_init(&key);
-    bool valid = current_certificate(&server, &credentials->server_cert) &&
+    bool valid = credentials->server_key.size && credentials->server_key.size <= DER_LIMIT &&
+                 current_certificate(&server, &credentials->server_cert) &&
                  !mbedtls_x509_crt_get_ca_istrue(&server) && server.ext_key_usage.buf.len != 0 &&
                  mbedtls_x509_crt_check_extended_key_usage(
                      &server, MBEDTLS_OID_SERVER_AUTH, MBEDTLS_OID_SIZE(MBEDTLS_OID_SERVER_AUTH)) == 0 &&
@@ -131,14 +137,28 @@ static char *snapshot;
 static uint64_t snapshot_revision;
 static int64_t phone_started;
 static time_t phone_epoch;
+static portMUX_TYPE clock_lock=portMUX_INITIALIZER_UNLOCKED;
+static bool automatic_clock;
+static void set_phone_epoch(time_t epoch,bool automatic)
+{
+    portENTER_CRITICAL(&clock_lock);
+    phone_started=esp_timer_get_time();
+    phone_epoch=epoch;
+    automatic_clock=automatic;
+    portEXIT_CRITICAL(&clock_lock);
+}
 
 static bool clock_valid(bool phone)
 {
     uint64_t utc;
     if (!phone) return lh_dcl_trusted_time(&utc);
-    int64_t elapsed = esp_timer_get_time() - phone_started;
-    return phone_epoch && elapsed >= 0 && elapsed < 1200000000LL &&
-        llabs((int64_t)time(NULL) - phone_epoch - elapsed/1000000) <= 2;
+    portENTER_CRITICAL(&clock_lock);
+    int64_t elapsed=esp_timer_get_time()-phone_started;
+    time_t epoch=phone_epoch;
+    int64_t max_age=automatic_clock ? 48LL*3600*1000000 : 1200000000LL;
+    portEXIT_CRITICAL(&clock_lock);
+    return epoch && elapsed>=0 && elapsed<max_age &&
+        llabs((int64_t)time(NULL)-epoch-elapsed/1000000)<=2;
 }
 
 static void clear_snapshot(void)
@@ -148,14 +168,11 @@ static void clear_snapshot(void)
         free(snapshot);
         snapshot = NULL;
     }
-    phone_epoch = 0;
+    set_phone_epoch(0,false);
 }
 
-static bool prepare_phone(const char *stamp)
+static bool load_snapshot(void)
 {
-    if (!stamp || strlen(stamp)!=10 || strspn(stamp,"0123456789")!=10) return false;
-    int64_t value = strtoll(stamp,NULL,10);
-    if (value<1704067200LL || value>4102444800LL) return false;
     snapshot = calloc(1,LH_CONFIG_MAX+128);
     if (!snapshot) return false;
     int n = lh_config_load((uint8_t *)snapshot+120,LH_CONFIG_MAX,&snapshot_revision);
@@ -165,11 +182,19 @@ static bool prepare_phone(const char *stamp)
     memmove(snapshot+prefix,snapshot+120,n);
     snapshot[prefix+n]='}';
     snapshot[prefix+n+1]=0;
+    return true;
+}
+
+static bool prepare_phone(const char *stamp)
+{
+    if (!stamp || strlen(stamp)!=10 || strspn(stamp,"0123456789")!=10) return false;
+    int64_t value = strtoll(stamp,NULL,10);
+    if (value<1704067200LL || value>4102444800LL) return false;
+    if (!load_snapshot()) return false;
     // Explicit USB time input never arms the Matter commissioning lease.
     struct timeval tv={.tv_sec=(time_t)value};
     if (settimeofday(&tv,NULL)) return false;
-    phone_epoch=tv.tv_sec;
-    phone_started=esp_timer_get_time();
+    set_phone_epoch(tv.tv_sec,false);
     return true;
 }
 
@@ -267,7 +292,9 @@ static esp_err_t start_server(const mobile_credentials_t *credentials, bool phon
     return result;
 }
 
-static int start_listener(int argc, bool phone, const char *stamp)
+#include "phone_restore.inc"
+
+static int start_listener(int argc, bool phone, const char *stamp, bool remember)
 {
     if (argc != (phone ? 2 : 1) || mobile_server || !lh_wifi_ready()) return 1;
     if (phone ? !prepare_phone(stamp) : !clock_valid(false)) {
@@ -284,7 +311,12 @@ static int start_listener(int argc, bool phone, const char *stamp)
         prompt_der("Mobile server private key DER hex", line, &credentials->server_key) &&
         lh_wifi_ready() && clock_valid(phone) && valid_credentials(credentials)) {
         // Each listener gets only the dedicated CA entered for this start.
-        result = start_server(credentials, phone);
+        if (!remember || (restore_timer && !lh_admin_pending() && remember_profile(credentials))) {
+            persisted=remember;
+            paused=!remember;
+            result = start_server(credentials, phone);
+            if (remember) schedule_read(5);
+        }
     }
     if (line) {
         lh_wipe(line, DER_LIMIT * 2 + 1);
@@ -305,26 +337,29 @@ static int start_listener(int argc, bool phone, const char *stamp)
 
 static int mobile_start(int argc, char **argv)
 {
-    (void)argv;
-    return start_listener(argc, false, NULL);
-}
-
-static int mobile_phone(int argc, char **argv)
-{
-    return start_listener(argc, true, argc == 2 ? argv[1] : NULL);
+    if (atomic_flag_test_and_set(&changing)) return 1;
+    bool phone=strcmp(argv[0],"mobile-start")!=0;
+    bool remember=!strcmp(argv[0],"mobile-remember");
+    int rc=start_listener(argc,phone,argc==2?argv[1]:NULL,remember);
+    atomic_flag_clear(&changing);
+    return rc;
 }
 
 static int mobile_stop(int argc, char **argv)
 {
     (void)argv;
-    if (argc != 1) return 1;
+    if (argc != 1 || atomic_flag_test_and_set(&changing)) return 1;
+    paused=true;
+    schedule_read(0);
     accepting_requests = false;
     if (mobile_server && httpd_ssl_stop(mobile_server) != ESP_OK) {
+        atomic_flag_clear(&changing);
         puts("Mobile listener stop failed. Check mobile-status.");
         return 1;
     }
     mobile_server = NULL;
     clear_snapshot();
+    atomic_flag_clear(&changing);
     puts("Mobile HTTPS listener stopped.");
     return 0;
 }
@@ -333,8 +368,11 @@ static int mobile_status(int argc, char **argv)
 {
     (void)argv;
     if (argc != 1) return 1;
+    if (atomic_flag_test_and_set(&changing)) {puts("mobile_busy=1");return 1;}
+    printf("mobile_persistent=%d synced=%d time_failures=%u\n",persisted,synced,time_failures);
     printf("mobile_listening=%d mobile_armed=%d port=%d wifi_ready=%d clock_valid=%d\n",
            mobile_server != NULL, accepting_requests, mobile_port, lh_wifi_ready(), clock_valid(mobile_port == PHONE_PORT));
+    atomic_flag_clear(&changing);
     esp_netif_t *station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t address;
     if (station && esp_netif_get_ip_info(station, &address) == ESP_OK && address.ip.addr != 0) {
@@ -345,11 +383,13 @@ static int mobile_status(int argc, char **argv)
 
 void lh_mobile_https_register_console(void)
 {
+    init_restore();
     const esp_console_cmd_t commands[] = {
         {.command = "mobile-start", .help = "Start mTLS administration after hidden TLS credential input",
          .func = mobile_start},
         {.command = "mobile-phone", .help = "UNIX_UTC: start read-only phone access for 20 minutes",
-         .func = mobile_phone},
+         .func = mobile_start},
+        {.command="mobile-remember", .help="UNIX_UTC: seal dedicated read-only phone identity for boot", .func=mobile_start},
         {.command = "mobile-stop", .help = "Stop mTLS administration", .func = mobile_stop},
         {.command = "mobile-status", .help = "Show mTLS listener status", .func = mobile_status},
     };

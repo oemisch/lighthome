@@ -15,7 +15,8 @@ struct ESPControllerDestination: View {
 
     var body: some View {
         Group {
-            if !manageConnection, let activeClient, let activeConnection {
+            if !manageConnection, let activeClient, let activeConnection, !activeConnection.isPersistent,
+               activeConnection.port == port, activeConnection.host == host {
                 ESPPairingView(client: activeClient, connectionID: "\(activeConnection.host):\(activeConnection.port)")
             } else {
                 ESPConnectionForm(host: host, port: port, onRemove: { removed in
@@ -38,7 +39,7 @@ struct ESPControllerDestination: View {
 
     private func loadClient() {
         guard !manageConnection, activeClient == nil,
-              let connection = try? ESPConnection(host: host, port: port),
+              let connection = try? ESPConnection(host: host, port: port), !connection.isPersistent,
               let client = try? ESPClient(connection: connection) else { return }
         activeConnection = connection
         activeClient = client
@@ -85,7 +86,11 @@ private struct ESPConnectionForm: View {
             if hasCredentials {
                 Section("Your hub") {
                     Label("\(host):\(port)", systemImage: "house.fill")
-                    Text("This iPhone has saved credentials for this hub.")
+                    if connection?.isPersistent == true {
+                        Text("Devices reconnect automatically on your home Wi-Fi.")
+                    } else {
+                        Text("This iPhone has saved credentials for this hub.")
+                    }
                 }
             }
             Section {
@@ -154,7 +159,8 @@ private struct ESPConnectionForm: View {
                         .foregroundStyle(status == .connected ? Color.green : Color.secondary)
                 }
                 if hasCredentials {
-                    Button(status == .ready || status == .connected ? "Check Saved Connection" : "Try Again") {
+                    Button(connection?.isPersistent == true ? "Reconnect" :
+                           (status == .ready || status == .connected ? "Check Saved Connection" : "Try Again")) {
                         verify()
                     }.disabled(status == .checking)
                 }
@@ -173,11 +179,13 @@ private struct ESPConnectionForm: View {
                 MatterCameraScanner(onCode: { value in
                     scanHub = false
                     guard let label = try? HubLabel(scan: value) else {
-                        error = "Scan the LightHome setup QR code. Accessory codes belong in Pair an accessory."
+                        error = "Scan the LightHome setup QR code for your hub."
                         return
                     }
                     guard !ESPCredentials.contains(for: label.target) else {
-                        error = "This hub already has a saved connection. Use Check Saved Connection instead."
+                        error = label.target.isPersistent ?
+                            "This hub already has a saved connection. Choose Reconnect." :
+                            "This hub already has a saved connection. Use Check Saved Connection instead."
                         return
                     }
                     claiming = true

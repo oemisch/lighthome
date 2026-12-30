@@ -240,6 +240,27 @@ extension ESPContractTests {
         }
     }
 
+    func testPersistentConnectionRefresh() throws {
+        let saved = try ESPConnection(host: "192.168.10.3", port: 8445)
+        let restored = try JSONDecoder().decode(ESPConnection.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(restored, saved)
+        XCTAssertTrue(restored.isPersistent)
+        var schedule = ESPRefreshSchedule()
+        for seconds in [2, 5, 10, 20, 30, 30] {
+            XCTAssertEqual(schedule.next(for: .offline, connection: restored), .seconds(seconds))
+        }
+        XCTAssertEqual(schedule.next(for: .connected, connection: restored), .seconds(60))
+        XCTAssertEqual(schedule.next(for: .unavailable, connection: restored), .seconds(2))
+        XCTAssertNil(schedule.next(for: .credentials, connection: restored))
+        XCTAssertNil(schedule.next(for: .trust, connection: restored))
+        for port in [8443, 8444] {
+            let legacy = try ESPConnection(host: saved.host, port: port)
+            XCTAssertFalse(legacy.isPersistent)
+            XCTAssertNil(schedule.next(for: .connected, connection: legacy))
+            XCTAssertNil(schedule.next(for: .offline, connection: legacy))
+        }
+    }
+
     func testHubLabelRoutes() throws {
         // Endpoint validation is independent of certificate and bearer material.
         let original = ["LH2", "lighthome-01abcd.local", "49152", "", ""]

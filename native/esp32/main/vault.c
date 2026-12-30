@@ -163,6 +163,9 @@ static const bridge_slot_t owner_slot={"hub_server",{'L','H','S','2'},"LightHome
 static const bridge_slot_t floor_slot={"hub_floor",{'L','H','T','2'},"LightHome/hub/time/v2"};
 static const bridge_slot_t revoke_slot={"hub_revoke",{'L','H','R','2'},"LightHome/hub/revoke/v2"};
 #endif
+static const bridge_slot_t phone_slot={"phone_profile",{'L','H','P','3'},"LightHome/phone/profile/v1"};
+static const bridge_slot_t phone_time={"phone_floor",{'L','H','T','3'},"LightHome/phone/time/v1"};
+static const bridge_slot_t phone_revoked={"phone_revoke",{'L','H','R','3'},"LightHome/phone/revoked/v1"};
 static const bridge_slot_t homekit_slot={HOMEKIT_KEY,{'L','H','K','1'},"LightHome/HomeKit/snapshot/v1"};
 static const bridge_slot_t accessory_slot={ACCESSORY_KEY,{'L','H','I','1'},"LightHome/Matter/accessory-identity/v1"};
 static atomic_flag accessory_busy=ATOMIC_FLAG_INIT;
@@ -203,7 +206,7 @@ static bool bridge_save(const bridge_slot_t *slot,const uint8_t *data,size_t len
     if(crypt_record(sealed,sealed+32,(void*)data,len,slot->magic,slot->domain,true) &&
        nvs_open_from_partition(PART,NS,NVS_READWRITE,&h)==ESP_OK){
         size_t size=0;
-        if(slot==&bridge_slot || slot==&homekit_slot ||
+        if(slot==&bridge_slot || slot==&homekit_slot || slot==&phone_time ||
 #ifdef LIGHTHOME_HUB_BOOT_LAB
            slot==&floor_slot ||
 #endif
@@ -1143,7 +1146,8 @@ bool lh_vault_allows_lab_observer(void) {
     esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
     if(err==ESP_ERR_NVS_NOT_FOUND)return true;
     if(err!=ESP_OK)return false;
-    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY};
+    const char *keys[]={KEY,OWNED_KEY,BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY,
+                        phone_slot.key,phone_time.key,phone_revoked.key};
     bool empty=true;
     for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
         size_t n=0;
@@ -1209,7 +1213,8 @@ bool lh_claim_unused(void){
 #ifdef LIGHTHOME_HUB_BOOT_LAB
                         owner_slot.key,floor_slot.key,revoke_slot.key,
 #endif
-                        BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY};
+                        BRIDGE_KEY,GATEWAY_KEY,PROBE_KEY,ACCESSORY_KEY,HOMEKIT_KEY,
+                        phone_slot.key,phone_time.key,phone_revoked.key};
     bool empty=true;
     for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
         size_t size=0;
@@ -1274,3 +1279,91 @@ bool lh_owner_revoke(void){
     return lh_claim_committed() && bridge_save(&revoke_slot,&revoked,sizeof revoked);
 }
 #endif
+
+// Independent of lab ownership and HomeKit. Only the time floor can be
+// overwritten. A failed or corrupt revocation read always denies access.
+static atomic_flag phone_busy=ATOMIC_FLAG_INIT;
+typedef struct { uint64_t utc; uint8_t digest[32]; } phone_floor_t;
+_Static_assert(sizeof(phone_floor_t)==40,"phone time floor format");
+
+static int phone_state(phone_floor_t *floor){
+    uint8_t marker;
+    if(bridge_load(&phone_revoked,&marker,1)!=0)return -1;
+    int n=bridge_load(&phone_time,(uint8_t*)floor,sizeof(*floor));
+    if(n==0)return 0;
+    return n==sizeof(*floor) && floor->utc ? 1 : -1;
+}
+
+static int phone_present(void){
+    nvs_handle_t h;
+    esp_err_t err=nvs_open_from_partition(PART,NS,NVS_READONLY,&h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return 0;
+    if(err!=ESP_OK)return -1;
+    size_t size=0;
+    err=nvs_get_blob(h,phone_slot.key,NULL,&size);
+    nvs_close(h);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return 0;
+    return err==ESP_OK && size>32 && size<=BRIDGE_MAX+32 ? 1 : -1;
+}
+
+int lh_phone_load(uint8_t *out,size_t cap){
+    if(!out || !cap || cap>BRIDGE_MAX)return -1;
+    lh_wipe(out,cap);
+    if(atomic_flag_test_and_set(&phone_busy))return -1;
+    phone_floor_t floor;
+    uint8_t digest[32];
+    int state=phone_state(&floor);
+    int n=state<0 ? -1 : bridge_load(&phone_slot,out,cap);
+    if(n>0 && (state!=1 || !lh_plan_digest(out,(size_t)n,digest) ||
+               memcmp(digest,floor.digest,sizeof digest))){
+        lh_wipe(out,cap);
+        n=-1;
+    }
+    atomic_flag_clear(&phone_busy);
+    return n;
+}
+
+bool lh_phone_create(const uint8_t *data,size_t len,uint64_t utc){
+    if(!utc || !data || !len || len>BRIDGE_MAX || atomic_flag_test_and_set(&phone_busy))return false;
+    phone_floor_t previous,next={.utc=utc};
+    int state=phone_state(&previous);
+    // Persist the authenticated identity digest before storing any profile.
+    // After power loss only that exact profile can complete provisioning.
+    bool ok=state>=0 && phone_present()==0 && lh_plan_digest(data,len,next.digest) &&
+        (!state || (utc>=previous.utc && !memcmp(previous.digest,next.digest,sizeof next.digest))) &&
+        ((state && utc==previous.utc) || bridge_save(&phone_time,(const uint8_t*)&next,sizeof next)) &&
+        bridge_save(&phone_slot,data,len);
+    atomic_flag_clear(&phone_busy);
+    return ok;
+}
+
+bool lh_phone_floor(uint64_t *utc){
+    if(!utc)return false;
+    *utc=0;
+    if(atomic_flag_test_and_set(&phone_busy))return false;
+    phone_floor_t floor;
+    bool ok=phone_state(&floor)==1 && phone_present()==1;
+    if(ok)*utc=floor.utc;
+    atomic_flag_clear(&phone_busy);
+    return ok;
+}
+
+bool lh_phone_advance(uint64_t utc){
+    if(atomic_flag_test_and_set(&phone_busy))return false;
+    phone_floor_t floor;
+    bool ok=phone_state(&floor)==1 && phone_present()==1 && utc>=floor.utc;
+    if(ok && utc>floor.utc){
+        floor.utc=utc;
+        ok=bridge_save(&phone_time,(const uint8_t*)&floor,sizeof floor);
+    }
+    atomic_flag_clear(&phone_busy);
+    return ok;
+}
+
+bool lh_phone_revoke(void){
+    if(atomic_flag_test_and_set(&phone_busy))return false;
+    const uint8_t marker=1;
+    bool ok=storage_ready && phone_present()==1 && bridge_save(&phone_revoked,&marker,sizeof marker);
+    atomic_flag_clear(&phone_busy);
+    return ok;
+}

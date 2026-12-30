@@ -40,11 +40,15 @@ static size_t claim_size,claim_pending_size;
 static uint8_t enroll[BRIDGE_MAX+32],enroll_pending[BRIDGE_MAX+32];
 static size_t enroll_size,enroll_pending_size;
 typedef struct { uint8_t data[BRIDGE_MAX+32]; size_t size; } test_slot_t;
-static test_slot_t extra[3],writes[3];
+static test_slot_t extra[6],writes[6];
+static bool fail_phone_profile;
 static int owner_index(const char *k){
     if(!strcmp(k,owner_slot.key))return 0;
     if(!strcmp(k,floor_slot.key))return 1;
     if(!strcmp(k,revoke_slot.key))return 2;
+    if(!strcmp(k,phone_slot.key))return 3;
+    if(!strcmp(k,phone_time.key))return 4;
+    if(!strcmp(k,phone_revoked.key))return 5;
     return -1;
 }
 static bool valid_admin;
@@ -230,6 +234,7 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *k,void *out,size_t *size){
 esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
     int i=owner_index(k);
     if(i>=0){
+        if(fail_phone_profile && i==3)return ESP_FAIL;
         assert(size<=sizeof writes[i].data);
         memcpy(writes[i].data,in,size);
         writes[i].size=size;
@@ -388,6 +393,56 @@ static void test_accessory(void){
     assert(lh_bridge_probe_clear() && lh_accessory_load(out,sizeof(out))==sizeof(data));
 }
 
+static void test_phone(void){
+    const uint8_t data[]="synthetic phone profile";
+    uint8_t out[sizeof data],zeros[sizeof data]={0};
+    uint64_t utc=123;
+    assert(lh_phone_load(out,sizeof out)==0 && !lh_phone_floor(&utc) && !utc);
+    assert(!lh_phone_revoke() && !lh_phone_advance(123));
+    assert(!lh_phone_create(data,sizeof data,0) && !lh_phone_create(data,0,123));
+    fail_commit=true;
+    assert(!lh_phone_create(data,sizeof data,123) && !extra[3].size && !extra[4].size);
+    fail_commit=false;
+    fail_phone_profile=true;
+    assert(!lh_phone_create(data,sizeof data,123) && !extra[3].size && extra[4].size);
+    fail_phone_profile=false;
+    assert(lh_phone_load(out,sizeof out)==0 && !lh_phone_floor(&utc));
+    assert(!lh_phone_create(zeros,sizeof zeros,124) && !lh_phone_create(data,sizeof data,122));
+    assert(lh_phone_create(data,sizeof data,124));
+    assert(!contains(extra[3].data,extra[3].size,(const char*)data));
+    assert(!lh_phone_create(data,sizeof data,125) && !lh_phone_create(zeros,sizeof zeros,126));
+    assert(lh_phone_floor(&utc) && utc==124 && !lh_phone_advance(123));
+    assert(lh_phone_load(out,sizeof out)==sizeof data && !memcmp(data,out,sizeof data));
+    assert(lh_phone_load(out,sizeof out-1)<0);
+    fail_commit=true;
+    assert(lh_phone_advance(124) && !lh_phone_advance(125) && !lh_phone_revoke());
+    fail_commit=false;
+    assert(lh_phone_floor(&utc) && utc==124 && lh_phone_advance(126));
+    assert(lh_phone_floor(&utc) && utc==126 && !lh_phone_advance(125));
+    device_key_variant++;
+    assert(lh_phone_load(out,sizeof out)<0 && !lh_phone_advance(127));
+    device_key_variant--;
+    extra[4].data[16]^=1;
+    assert(lh_phone_load(out,sizeof out)<0 && !lh_phone_advance(127) && !lh_phone_floor(&utc));
+    extra[4].data[16]^=1;
+    extra[3].data[16]^=1;
+    assert(lh_phone_load(out,sizeof out)<0 && !lh_phone_create(data,sizeof data,127));
+    extra[3].data[16]^=1;
+    test_slot_t original=extra[3];
+    extra[3]=extra[0]; // lab server profile cannot substitute for the phone profile
+    uint8_t large[BRIDGE_MAX];
+    assert(lh_phone_load(large,sizeof large)<0);
+    extra[3]=original;
+    assert(lh_phone_load(out,sizeof out)==sizeof data && !memcmp(data,out,sizeof data));
+    assert(lh_phone_revoke());
+    assert(lh_phone_load(out,sizeof out)<0 && !memcmp(zeros,out,sizeof out));
+    assert(!lh_phone_floor(&utc) && !utc && !lh_phone_advance(128));
+    assert(!lh_phone_create(data,sizeof data,129));
+    extra[5].data[16]^=1;
+    assert(lh_phone_load(out,sizeof out)<0 && !lh_phone_create(data,sizeof data,130));
+    assert(!memcmp(&extra[3],&original,sizeof original));
+    puts("Phone vault isolation, interrupted create, UTC rollback, tamper and durable revocation passed");
+}
 static void test_homekit(void){
     uint8_t salt[16]={2},verifier[384]={3},secret[32]={4},pub[32]={5},id[6]={6};
     uint8_t out[384],controller[97]={7},aid[4]={2},next[4]={3};
@@ -588,6 +643,9 @@ int main(void){
     extra[0].data[0]^=1;
     assert(lh_owner_load(restored,sizeof restored)<0);
     extra[0].data[0]^=1;
+    test_phone();
+    assert(lh_owner_floor(&floor) && floor==124 && lh_claim_committed());
+    assert(lh_owner_load(restored,sizeof restored)==sizeof record && !memcmp(record,restored,sizeof record));
     assert(lh_owner_revoke() && !lh_claim_committed());
     assert(lh_owner_load(restored,sizeof restored)<0 && !lh_claim_unused());
     extra[2].data[0]^=1;

@@ -34,11 +34,13 @@ def configure(path, esp, invitation):
         status = command(port,'mobile-status')
         if ('mobile_ipv4='+esp).encode() not in status.splitlines():
             raise RuntimeError('USB and Wi-Fi addresses do not match')
+        if b'mobile_persistent=1' in status and b'mobile_listening=1 mobile_armed=1 port=8445 wifi_ready=1 clock_valid=1' in status:
+            return
         if b'mobile_listening=1' in status:
             if b'port=8445 ' not in status:
                 raise RuntimeError('Another mobile service is active')
             command(port,'mobile-stop')
-        port.write(f'mobile-phone {int(time.time())}\r'.encode())
+        port.write(f'mobile-remember {int(time.time())}\r'.encode())
         for label, blob in [('server certificate', invitation.server_der),
                             ('admin client CA certificate', invitation.ca_der),
                             ('server private key', invitation.key_der)]:
@@ -70,7 +72,7 @@ def main():
     os.umask(0o077)
     invitation = Invite(local_address(args.esp),args.esp,args.directory)
     configure(args.usb,args.esp,invitation)
-    print("LightHome · ESP bereit für 20 Minuten",flush=True)
+    print("LightHome · ESP-Zugang eingerichtet",flush=True)
     if not args.listen_only:
         try:
             subprocess.run([args.renderer],input=invitation.start().encode()+b'\n',check=True,timeout=125)

@@ -134,7 +134,7 @@ Long codes, mixed fields, Wi-Fi and Thread provisioning are excluded from
 this extension. An accepted operation still requires status confirmation.
 After a lost response check the existing operation ID before any new attempt.
 
-## USB-authorized phone invitation for an existing controller (internal build 4)
+## USB-authorized phone invitation for an existing controller (internal builds 4 and 5)
 
 On the provisioning Mac, use **iPhone verbinden.command** with the trusted
 C5 on USB, its console idle, an active saved route and the existing private
@@ -150,14 +150,34 @@ directory beside the existing admin key. This development tool relies on
 the security of that local account and USB connection. No private client
 key leaves the phone. One 120-second window admits one distinct signed
 request, up to five attempts. A new window authorizes another phone.
-An issued certificate remains usable in later listener windows. Closing
+An issued certificate survives ESP reboots with the build 5 firmware. Closing
 the QR does not revoke a certificate. There is no per-phone revocation yet.
 
 The ESP authenticates the phone on TCP 8445 and accepts only empty
 POST /setup/confirm and GET /v1/config for the current route snapshot.
 It does not expose accessory commissioning or change saved ownership.
-The full admin listener on 8443 and this USB listener are mutually exclusive.
-TCP 8444 stays reserved for existing authenticated maintenance. USB time
-initializes a separate 20-minute authorization window. After expiry or
-reboot, run the launcher again and use the saved connection without scanning.
-An IP change requires reprovisioning. Do not delete the previous credentials.
+The full admin listener on 8443 and this inventory listener are mutually
+exclusive. TCP 8444 stays reserved for existing authenticated maintenance.
+
+The provisioning launcher now uses mobile-remember with USB UTC and three
+hidden inputs. The ESP creates a separate authenticated, encrypted vault
+record for the server certificate, its key and the phone CA public certificate.
+Only an identical record can be reused. The CA signing key stays on the Mac.
+The original mobile-phone command remains a transient 20-minute bench tool.
+The phone service never arms the commissioning lease. Only use this flow
+on a trusted network and a controller with the protected vault key.
+
+After boot the C5 waits for the saved route, Wi-Fi and confirmed firmware.
+It uses the sealed UTC minimum as a provisional date for normal certificate
+verification, then requires two independent verified HTTPS Date headers
+within ten seconds (Google, Apple, Cloudflare). Only a random cache buster
+is sent, with no home, device or phone data. Failed time checks retry.
+The listener uses a six-hour refresh interval and stops serving after
+48 hours without a valid refresh. A power loss requires fresh network time
+before serving. Long offline periods can invalidate the saved provisional
+date for current web certificates. Use the original provisioning Mac and
+identity to re-establish verified time if necessary.
+
+Keep the ESP IPv4 address stable. The server and phone certificates expire
+after one year. Address migration, certificate rotation and individual
+revocation are not automatic. Preserve previous credentials.

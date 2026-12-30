@@ -52,3 +52,12 @@ bool lh_owner_floor(uint64_t *utc);
 bool lh_owner_advance(uint64_t utc);
 bool lh_owner_revoke(void);
 #endif
+
+// Dedicated read-only phone service. Load returns bytes, 0 when absent,
+// negative on revocation, contention or invalid/unavailable storage.
+// Creation and revocation are permanent. UTC is in whole seconds.
+int lh_phone_load(uint8_t *out,size_t cap);
+bool lh_phone_create(const uint8_t *data,size_t len,uint64_t utc);
+bool lh_phone_floor(uint64_t *utc);
+bool lh_phone_advance(uint64_t utc);
+bool lh_phone_revoke(void);

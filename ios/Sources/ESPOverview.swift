@@ -1,16 +1,45 @@
 import SwiftUI
 
+extension ESPConnection {
+    static let persistentPort = 8445
+    var isPersistent: Bool { port == Self.persistentPort }
+}
+
+// Only the persistent inventory service supports background retries while
+// this screen is visible. Authentication failures need user attention.
+struct ESPRefreshSchedule {
+    private var failures = 0
+
+    mutating func next(for state: ESPConnectionState, connection: ESPConnection) -> Duration? {
+        guard connection.isPersistent else { return nil }
+        switch state {
+        case .connected:
+            failures = 0
+            return .seconds(60)
+        case .offline, .unavailable, .unexpected:
+            let delays = [2, 5, 10, 20, 30]
+            let delay = delays[failures]
+            failures = min(failures + 1, delays.count - 1)
+            return .seconds(delay)
+        default:
+            return nil
+        }
+    }
+}
+
 struct ESPOverview: View {
     let connection: ESPConnection
     @Environment(\.scenePhase) private var phase
     @State private var status = ESPConnectionState.checking
     @State private var inventory: ESPInventory?
-    @State private var latestLoad = UUID()
+    @State private var monitoring: Task<Void, Never>?
     @State private var generation = UUID()
     @State private var selected: ESPInventory.Item?
 
     private var issue: String {
         switch status {
+        case .unavailable where connection.isPersistent: "The hub is temporarily unavailable. Reconnecting automatically…"
+        case .offline where connection.isPersistent: "Reconnecting automatically when your hub is reachable on Wi-Fi."
         case .unavailable: "The hub responded but couldn’t load devices. Its 20-minute access window may have expired."
         case .credentials: "Reconnect this hub in ESP Connection."
         case .offline: "Check that the hub has power and your iPhone is on the same Wi-Fi."
@@ -52,7 +81,7 @@ struct ESPOverview: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if status == .connected {
+                if status == .connected && !connection.isPersistent {
                     NavigationLink { ESPControllerDestination() } label: {
                         Label("Pair an accessory", systemImage: "plus.circle.fill")
                     }
@@ -60,9 +89,9 @@ struct ESPOverview: View {
             }.padding()
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .refreshable { await load() }
+        .refreshable { generation = UUID() }
         .task(id: phase == .active ? generation : nil) {
-            if phase == .active { await load() }
+            if phase == .active { await monitor() }
         }
         .sheet(item: $selected) { item in
             NavigationStack {
@@ -112,20 +141,41 @@ struct ESPOverview: View {
         }
     }
 
-    @MainActor private func load() async {
+    // A foreground transition or manual refresh replaces the entire loop.
+    // Wait for the prior URLSession task to unwind before starting another.
+    @MainActor private func monitor() async {
         guard !Task.isCancelled else { return }
-        let request = UUID()
-        latestLoad = request
-        status = .checking
-        var next: ESPInventory?
-        let result = await ESPConnectionState.check {
-            let response = try await ESPClient(connection: connection).configuration()
-            next = try ESPInventory(response)
-            return response.revision
+        let previous = monitoring
+        previous?.cancel()
+        let current = Task { @MainActor in
+            await previous?.value
+            var schedule = ESPRefreshSchedule()
+            while !Task.isCancelled {
+                if inventory == nil && !connection.isPersistent { status = .checking }
+                var next: ESPInventory?
+                let result = await ESPConnectionState.check {
+                    let response = try await ESPClient(connection: connection).configuration()
+                    next = try ESPInventory(response)
+                    return response.revision
+                }
+                guard !Task.isCancelled else { return }
+                if result == .connected {
+                    inventory = next
+                    if let id = selected?.id { selected = next?.items.first { $0.id == id } }
+                } else if result == .credentials || result == .trust {
+                    inventory = nil
+                    selected = nil
+                }
+                status = result
+                guard let delay = schedule.next(for: result, connection: connection) else { return }
+                do { try await Task.sleep(for: delay) } catch { return }
+            }
         }
-        guard !Task.isCancelled, latestLoad == request else { return }
-        if result == .connected { inventory = next }
-        if result == .credentials || result == .trust { inventory = nil }
-        status = result
+        monitoring = current
+        await withTaskCancellationHandler {
+            await current.value
+        } onCancel: {
+            current.cancel()
+        }
     }
 }

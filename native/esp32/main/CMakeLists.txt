@@ -1,4 +1,4 @@
-set(lighthome_sources main.c admin.c zigbee_api.c gateway_dtls.c gateway_probe.c gateway_worker.c lab_observer.c radio_log.c zigbee.c zigbee_watch.c wifi.c thread_route.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c mobile_https.c mobile_api.c hub_claim.c)
+set(lighthome_sources main.c admin.c zigbee_api.c gateway_dtls.c gateway_probe.c gateway_worker.c lab_observer.c radio_log.c zigbee.c zigbee_watch.c wifi.c thread_route.c hidden_input.c hidden_input_reader.c matter.c config.c vault.c dcl.c phone_time.c mobile_https.c mobile_api.c hub_claim.c)
 set(lighthome_rust_features matter-firmware)
 if(LIGHTHOME_HUB_BOOT_LAB)
     list(APPEND lighthome_sources hub_boot.c hub_clock.c)

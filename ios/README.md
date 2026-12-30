@@ -24,15 +24,22 @@ The Pi pairs accessories it can discover on the local IP network. If a factory-n
 In **Settings → ESP Connection → Scan Hub QR Code**, scan the LightHome
 setup code shown on your trusted Mac, or the hub’s original setup label.
 This option is also available with an existing connection. Keep the code
-private. Use **Pair with ESP** separately for Matter accessories.
+private.
 
-Build 4 supports LH3 setup from a Mac on the same private network. The
+Build 5 supports LH3 setup from a Mac on the same private network. The
 temporary Mac address is used only for enrollment. Both addresses must
 match the same pinned certificate. Confirmation and configuration use
 the ESP address on port 8445 with mutual TLS. Original LH2 labels still
 use the hub’s local name and port 8443. A successful scan selects the
 new connection and keeps existing Keychain entries. Nearby suggestions
 only fill the address and never change the port.
+
+On port 8445, **Devices** checks the saved connection when you return to
+the app. While visible, it refreshes once a minute and retries transient
+failures after 2, 5, 10, 20 and then 30 seconds. When you need an immediate
+check, use **Settings → ESP Connection → Reconnect**. This persistent
+connection shows the inventory only. Accessory commissioning remains
+available on the separate pairing service.
 
 ## Pair directly with an ESP controller
 

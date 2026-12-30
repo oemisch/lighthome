@@ -47,7 +47,7 @@ struct MobileDashboard: View {
                                 if session.configuration != nil {
                                     Button("Add Device", systemImage: "plus") { showAddDevice = true }
                                 }
-                                if session.status != nil {
+                                if session.status != nil && espPort != ESPConnection.persistentPort {
                                     NavigationLink {
                                         ESPControllerDestination()
                                     } label: {
@@ -101,9 +101,11 @@ struct MobileDashboard: View {
                         NavigationLink {
                             ESPControllerDestination(manageConnection: true)
                         } label: { Label("ESP Connection", systemImage: "lock.shield") }
-                        NavigationLink {
-                            ESPControllerDestination()
-                        } label: { Label("Pair with ESP", systemImage: "qrcode.viewfinder") }
+                        if espPort != ESPConnection.persistentPort {
+                            NavigationLink {
+                                ESPControllerDestination()
+                            } label: { Label("Pair with ESP", systemImage: "qrcode.viewfinder") }
+                        }
                     }
                     Section("Raspberry Pi") {
                         NavigationLink {
