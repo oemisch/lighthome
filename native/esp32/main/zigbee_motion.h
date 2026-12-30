@@ -1,4 +1,5 @@
 #pragma once
+#include "nwk/esp_zigbee_nwk.h"
 // Private to zigbee.c. The Zigbee lock serializes the two callbacks with
 // admin reads. Neither callback retains an admin buffer or consumes a frame.
 typedef struct {
@@ -31,6 +32,32 @@ static bool motion_network(const uint8_t *wire){
     for(unsigned i=0;i<8;i++)
         if(owner[i]!=wire[7-i] || pan[i]!=wire[15-i])return false;
     return true;
+}
+
+// Only on explicit observation start. Never log addresses, and never
+// equate a missing local neighbor with an unreachable routed device.
+static void motion_neighbors(const uint8_t wire[35]){
+    esp_zb_nwk_info_iterator_t it=ESP_ZB_NWK_INFO_ITERATOR_INIT;
+    esp_zb_nwk_neighbor_info_t entry;
+    int sample[2]={-1,-1};
+    for(unsigned n=0;n<256;n++){
+        esp_err_t err=esp_zb_nwk_get_next_neighbor(&it,&entry);
+        if(err==ESP_ERR_NOT_FOUND){
+            for(unsigned k=0;k<2;k++)lh_radio_record(LH_ZB_NEIGHBOR,k,sample[k]);
+            return;
+        }
+        if(err!=ESP_OK)return;
+        for(unsigned k=0;k<2;k++){
+            const uint8_t *peer=wire+(k?25:16);
+            unsigned i=0;
+            while(i<8 && entry.ieee_addr[i]==peer[7-i])i++;
+            if(i!=8)continue;
+            // low byte first: LQI, signed RSSI, age, relationship.
+            if(entry.relationship>ESP_ZB_NWK_RELATIONSHIP_UNAUTHENTICATED_CHILD)return;
+            sample[k]=entry.lqi | ((uint8_t)entry.rssi<<8) |
+                (entry.age<<16) | (entry.relationship<<24);
+        }
+    }
 }
 
 static bool motion_indication(esp_zb_apsde_data_ind_t ind){
@@ -131,6 +158,7 @@ bool lh_zigbee_motion_check(const uint8_t wire[35],char out[200]){
         if(lh_inventory_busy(&motion_table.query,esp_timer_get_time()) || !motion_read_table(wire,&locked))goto done;
         r=&motion_table.result;
     }else if(wire[34]==1){
+        motion_neighbors(wire);
         memcpy(motion.wire,wire,34);
         for(unsigned i=0;i<8;i++)motion.source[i]=wire[23-i];
         motion.result=(motion_result_t){0};

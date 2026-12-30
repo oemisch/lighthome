@@ -17,7 +17,7 @@ static const char *const names[]={
     "zigbee_ready","case_start","case_result","lamp_read","transport",
     "authmode","heap","scan_hint","zb_resume","zb_failure","bridge_start","bridge_sample","bridge_result",
     "discovery","ip6_request","ip6_recover","peer_route","auto_color","auto_sample","auto_value","level_probe",
-    "wheel_discovery","wheel_case_start","wheel_case_result","wheel_subscribe","case_close","wheel_command","wheel_readback","hub_command","hub_readback","case_status","zb_cycles"
+    "wheel_discovery","wheel_case_start","wheel_case_result","wheel_subscribe","case_close","wheel_command","wheel_readback","hub_command","hub_readback","case_status","zb_cycles","zb_neighbor"
 };
 _Static_assert(sizeof(names)/sizeof(*names)==LH_EVENT_COUNT,"missing radio event");
 
