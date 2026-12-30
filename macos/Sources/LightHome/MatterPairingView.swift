@@ -211,7 +211,11 @@ struct MatterCameraScanner: UIViewControllerRepresentable {
     let onCode: (String) -> Void
     let onFailure: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode, onFailure: onFailure) }
+    var rejectUnrecognized = false
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCode: onCode, onFailure: onFailure, rejectUnrecognized: rejectUnrecognized)
+    }
 
     func makeUIViewController(context: Context) -> DataScannerViewController {
         let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
@@ -219,13 +223,14 @@ struct MatterCameraScanner: UIViewControllerRepresentable {
                                                isGuidanceEnabled: true, isHighlightingEnabled: true)
         scanner.delegate = context.coordinator
         do { try scanner.startScanning() }
-        catch { DispatchQueue.main.async { onFailure() } }
+        catch { let handler = context.coordinator; DispatchQueue.main.async { handler.fail() } }
         return scanner
     }
 
     func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
 
     static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
+        coordinator.cancel()
         scanner.stopScanning()
     }
 
@@ -233,8 +238,16 @@ struct MatterCameraScanner: UIViewControllerRepresentable {
         let onCode: (String) -> Void
         let onFailure: () -> Void
         private var finished = false
+        private let rejectUnrecognized: Bool
+        func cancel() { finished = true }
+        func fail() {
+            guard !finished else { return }
+            finished = true
+            onFailure()
+        }
 
-        init(onCode: @escaping (String) -> Void, onFailure: @escaping () -> Void) {
+        init(onCode: @escaping (String) -> Void, onFailure: @escaping () -> Void, rejectUnrecognized: Bool) {
+            self.rejectUnrecognized = rejectUnrecognized
             self.onCode = onCode
             self.onFailure = onFailure
         }
@@ -242,6 +255,12 @@ struct MatterCameraScanner: UIViewControllerRepresentable {
         func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
                          allItems: [RecognizedItem]) {
             guard !finished else { return }
+            if rejectUnrecognized, let item = addedItems.first, case .barcode(let barcode) = item {
+                finished = true
+                scanner.stopScanning()
+                onCode(barcode.payloadStringValue ?? "")
+                return
+            }
             for item in addedItems {
                 if case .barcode(let barcode) = item, let payload = barcode.payloadStringValue,
                    payload.hasPrefix("MT:"), (try? normalizedMatterCode(payload)) != nil {
@@ -255,7 +274,7 @@ struct MatterCameraScanner: UIViewControllerRepresentable {
 
         func dataScanner(_ scanner: DataScannerViewController,
                          becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
-            onFailure()
+            fail()
         }
     }
 }

@@ -25,6 +25,7 @@ struct Dashboard: View {
     @AppStorage("sshTarget") private var target = ""
     @AppStorage("sshSetup") private var setupDirectory =
         Bundle.main.object(forInfoDictionaryKey: "LightHomeSSHSetup") as? String ?? ""
+    @State private var showESP = false
     @State private var page: Page? = .devices
     @State private var config: Configuration?
     @State private var status: ServiceStatus?
@@ -57,6 +58,13 @@ struct Dashboard: View {
                     destination(.color)
                 }
                 Section("Settings") {
+                    if #available(macOS 15, *) {
+                        Button { showESP = true } label: {
+                            Label("Check ESP…", systemImage: "cpu")
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy || demo)
+                    }
                     destination(.configuration)
                     destination(.backups)
                 }
@@ -101,6 +109,9 @@ struct Dashboard: View {
             if config == nil && (demo || !target.isEmpty || !setupDirectory.isEmpty) {
                 perform { try await load() }
             }
+        }
+        .sheet(isPresented: $showESP) {
+            if #available(macOS 15, *) { MacESPCheck() }
         }
         .sheet(isPresented: $showConnection) {
             ConnectionView(target: target, directory: setupDirectory) { newTarget, newDirectory in

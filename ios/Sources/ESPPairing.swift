@@ -1,4 +1,5 @@
 import AVFoundation
+import Matter
 import SwiftUI
 import VisionKit
 
@@ -18,7 +19,13 @@ struct ESPPairingView: View {
     let client: ESPClient
     @SceneStorage private var operationID: String
     @State private var mode: NetworkMode = .wifi
-    @State private var qr: String?
+    @State private var scan = ESPScan()
+    @State private var supportsManual = false
+    @State private var manual = ""
+    @State private var enteringManual = false
+    @State private var capabilityError = false
+    @State private var checkVersion = 0
+    private var qr: String? { scan.payload }
     @State private var ssid = ""
     @State private var password = ""
     @State private var dataset = ""
@@ -65,27 +72,42 @@ struct ESPPairingView: View {
         }
         .navigationTitle("ESP Pairing")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showingScanner) {
-            NavigationStack {
-                MatterCameraScanner(onCode: { code in
-                    qr = code
-                    error = nil
-                    showingScanner = false
-                }, onFailure: {
-                    showingScanner = false
-                    error = "Camera scanning is unavailable."
-                })
-                .ignoresSafeArea(edges: .bottom)
-                .navigationTitle("Scan Matter Code")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("Cancel") { showingScanner = false } }
+        .sheet(isPresented: $showingScanner, onDismiss: {
+            if scan.attempt != nil { scan.cancel() }
+        }) {
+            if let id = scan.attempt {
+                NavigationStack {
+                    MatterCameraScanner(onCode: { code in
+                        var valid = code.hasPrefix("MT:") && (try? normalizedMatterCode(code)) != nil
+                        if valid, #available(iOS 17.6, *) {
+                            valid = MTRSetupPayload(payload: code)?.commissioningFlow == .standard
+                        }
+                        guard scan.finish(id, code: valid ? code : nil) else { return }
+                        error = valid ? nil : "Use the Matter QR code on the accessory or in its setup guide. Other QR codes and custom setup flows aren’t supported."
+                        showingScanner = false
+                    }, onFailure: {
+                        guard scan.finish(id, code: nil) else { return }
+                        showingScanner = false
+                        error = "Camera interrupted. Close other camera apps and try scanning again."
+                    }, rejectUnrecognized: true)
+                    .ignoresSafeArea(edges: .bottom)
+                    .navigationTitle("Scan Matter Code")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Cancel") { scan.cancel(); showingScanner = false } }
+                }
             }
         }
         .task(id: watch) { await poll(watch.id) }
-        .onChange(of: mode) { _, _ in clearNetworkFields() }
+        .onChange(of: mode) { _, _ in
+            clearNetworkFields()
+            clearManual()
+            supportsManual = false
+            capabilityError = false
+        }
         .onChange(of: selectedEndpoint) { _, _ in plan = nil }
         .onChange(of: role) { _, _ in plan = nil }
         .onDisappear {
+            showingScanner = false
             clearSetupFields()
             command?.cancel()
         }
@@ -107,14 +129,55 @@ struct ESPPairingView: View {
 
     private var setupSection: some View {
         Section {
-            Button(qr == nil ? "Scan Matter QR Code" : "Rescan Matter QR Code", systemImage: "qrcode.viewfinder") {
-                Task { await openCamera() }
-            }
-            if qr != nil {
-                Label("Matter QR code scanned", systemImage: "checkmark.circle")
+            if !enteringManual {
+                Button(qr == nil ? "Scan Matter QR Code" : "Rescan Matter QR Code", systemImage: "qrcode.viewfinder") {
+                    let id = scan.begin()
+                    error = nil
+                    Task { await openCamera(id) }
+                }
+                .disabled(scan.attempt != nil || busy)
+                if qr != nil {
+                    Label("Matter QR code scanned", systemImage: "checkmark.circle")
+                    Button("Clear scanned code") { scan.cancel() }
+                }
             }
             Picker("Accessory network", selection: $mode) {
                 ForEach(NetworkMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if #available(iOS 17.6, *), mode == .onNetwork {
+                VStack(alignment: .leading, spacing: 12) {
+                    if supportsManual {
+                        if enteringManual {
+                            SecureField("11-digit Matter code", text: $manual)
+                                .keyboardType(.numberPad).privacySensitive()
+                                .onChange(of: manual) { error = nil }
+                            Button("Use a QR code instead") { clearManual(); error = nil }
+                        } else {
+                            Button("Enter an 11-digit code") {
+                                scan.cancel()
+                                error = nil
+                                enteringManual = true
+                            }.disabled(busy || scan.attempt != nil)
+                        }
+                    } else if capabilityError {
+                        Button("Retry checking setup options") { checkVersion += 1 }
+                    } else {
+                        Text("Manual entry requires a compatible ESP.").foregroundStyle(.secondary)
+                    }
+                }
+                .task(id: checkVersion) {
+                    do {
+                        let config = try await client.configuration()
+                        guard !Task.isCancelled else { return }
+                        supportsManual = config.manual11 == true
+                        capabilityError = false
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        supportsManual = false
+                        clearManual()
+                        capabilityError = true
+                    }
+                }
             }
             if mode == .wifi {
                 TextField("Wi-Fi network name", text: $ssid)
@@ -126,7 +189,7 @@ struct ESPPairingView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
             }
             Button("Start Pairing", action: submitPairing)
-                .disabled(qr == nil || pairingNetwork == nil || busy)
+                .disabled((enteringManual ? manual.isEmpty || !supportsManual : qr == nil) || pairingNetwork == nil || busy)
         } header: {
             Text("Matter accessory")
         } footer: {
@@ -167,8 +230,11 @@ struct ESPPairingView: View {
             if operation == nil || (operation?.state == .running && error != nil) {
                 Button("Check Status") { error = nil; refresh += 1 }.disabled(busy)
             }
+            if operation == nil && !busy {
+                Text("Check status and Board Peers before starting over. Pairing may have finished even if the response was lost.")
+            }
             if operation?.state != .running && !busy {
-                Button("Start Over", action: reset)
+                Button(operation?.state == .cancelled || operation?.state == .failed ? "Try Again" : "Start Over", action: reset)
             }
         }
     }
@@ -298,7 +364,9 @@ struct ESPPairingView: View {
         (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
     }
 
-    private func openCamera() async {
+    private func openCamera(_ id: UUID) async {
+        guard scan.attempt == id else { return }
+        defer { if !showingScanner && scan.attempt == id { scan.cancel() } }
         guard DataScannerViewController.isSupported else {
             error = "Camera QR scanning is unavailable on this device."
             return
@@ -309,6 +377,7 @@ struct ESPPairingView: View {
         case .notDetermined: allowed = await AVCaptureDevice.requestAccess(for: .video)
         default: allowed = false
         }
+        guard scan.attempt == id else { return }
         guard allowed else {
             error = "Enable camera access for LightHome in Settings to scan the Matter QR code."
             return
@@ -327,14 +396,31 @@ struct ESPPairingView: View {
         dataset = ""
     }
 
+    private func clearManual() {
+        enteringManual = false
+        manual = ""
+    }
+
     private func clearSetupFields() {
-        qr = nil
+        clearManual()
+        supportsManual = false
+        scan.cancel()
         clearNetworkFields()
     }
 
     private func submitPairing() {
-        guard !busy, let qr, let network = pairingNetwork else { return }
-        clearSetupFields()
+        guard !busy else { return }
+        if enteringManual {
+            guard #available(iOS 17.6, *), mode == .onNetwork, supportsManual else { return }
+            let id = ESPClient.operationID()
+            guard let body = try? ESPManualPair(id: id, input: manual, supported: supportsManual) else {
+                error = "Check all 11 digits. Longer codes and custom setup flows aren’t supported."
+                return
+            }
+            start(id: id) { _ in try await client.pairManual(body) }
+            return
+        }
+        guard let qr, let network = pairingNetwork else { return }
         start { try await client.pair(id: $0, qr: qr, network: network) }
     }
 
@@ -373,9 +459,9 @@ struct ESPPairingView: View {
         registeredRevision = revision
     }
 
-    private func start(_ submit: @escaping @MainActor (String) async throws -> ESPOperation) {
+    private func start(id: String = ESPClient.operationID(), _ submit: @escaping @MainActor (String) async throws -> ESPOperation) {
         guard !busy else { return }
-        let id = ESPClient.operationID()
+        clearSetupFields()
         operationID = id
         operation = nil
         plan = nil

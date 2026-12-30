@@ -90,7 +90,7 @@ private struct ESPConnectionForm: View {
             } header: {
                 Text("ESP Controller")
             } footer: {
-                Text("Nearby HomeKit bridges suggest an address only. Check it against your ESP certificate. Mobile access must be enabled separately.")
+                Text("Nearby HomeKit bridges suggest an address only. Check it against your ESP certificate. On the ESP USB console, set the clock and run mobile-start. Use mobile-status to check the 20-minute access window.")
             }
 
             Section {

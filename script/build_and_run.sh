@@ -28,7 +28,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
   <key>NSDocumentsFolderUsageDescription</key>
   <string>LightHome uses the SSH identity and trusted-hosts file from your existing setup if they are stored in Documents.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>LightHome connects to your Raspberry Pi over SSH to read and manage your lighting configuration.</string>
+  <string>LightHome checks your ESP over HTTPS and manages your Raspberry Pi over SSH on your local network.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

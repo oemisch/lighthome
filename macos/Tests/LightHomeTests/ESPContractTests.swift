@@ -1,3 +1,4 @@
+import Matter
 import XCTest
 @testable import LightHome
 
@@ -109,6 +110,94 @@ final class ESPConnectionTests: XCTestCase {
         for host in ["other.local", "lighthome-01abcd.local.example", "lighthome-01abcd.local:1234",
                      "lighthome-01abcg.local", "lighthome-01abcd.local..", "lighthome-01abcd.local/path"] {
             XCTAssertNil(ESPAddressHint.host(host))
+        }
+    }
+}
+
+#if os(macOS)
+extension ESPContractTests {
+    func testMacESPAddress() throws {
+        XCTAssertEqual(try ESPConnection(host: " ESP.LOCAL ").host, "esp.local")
+        XCTAssertEqual(try ESPConnection(host: "[::1]").port, 8443)
+        for host in ["", "http://host", "host:80", "host/path", "user@host"] {
+            XCTAssertThrowsError(try ESPConnection(host: host))
+        }
+    }
+
+    func testMacESPReadOnlySummary() async throws {
+        let config = try topology()
+        let result = await ESPCheckResult.check { config }
+        XCTAssertEqual(result.state, .connected)
+        XCTAssertEqual(result.detail, "Revision 12 · Lamps: 3")
+        let empty = try decoder.decode(ESPRevisionResponse.self, from: Data(#"{"revision":"0","topology":null}"#.utf8))
+        let initial = await ESPCheckResult.check { empty }
+        XCTAssertEqual(initial.detail, "Revision 0 · No saved configuration")
+    }
+
+    func testMacESPFailureAndRetry() async throws {
+        let malformed = try topology("01")
+        let invalid = await ESPCheckResult.check { malformed }
+        XCTAssertEqual(invalid, .init(state: .unexpected, detail: nil))
+        let trust = await ESPCheckResult.check { throw ESPClientError.transport(.serverCertificateUntrusted) }
+        XCTAssertEqual(trust, .init(state: .trust, detail: nil))
+        let unavailable = await ESPCheckResult.check { throw ESPClientError.http(status: 503, code: nil) }
+        XCTAssertEqual(unavailable.state, .unavailable)
+        let valid = try topology()
+        let retry = await ESPCheckResult.check { valid }
+        XCTAssertEqual(retry.state, .connected)
+    }
+}
+#endif
+
+extension ESPContractTests {
+    func testScanCancellationDiscardsLateResult() {
+        var scan = ESPScan()
+        let dismissed = scan.begin()
+        scan.cancel()
+        XCTAssertFalse(scan.finish(dismissed, code: "discard"))
+        XCTAssertNil(scan.payload)
+        XCTAssertNil(scan.attempt)
+    }
+
+    func testScanRetryClearsStaleSelectionAndRejectsDuplicateEvents() {
+        var scan = ESPScan()
+        let first = scan.begin()
+        XCTAssertTrue(scan.finish(first, code: "selection"))
+        XCTAssertFalse(scan.finish(first, code: nil))
+        XCTAssertNotNil(scan.payload)
+        let retry = scan.begin()
+        XCTAssertNil(scan.payload)
+        XCTAssertFalse(scan.finish(first, code: "stale"))
+        XCTAssertTrue(scan.finish(retry, code: nil))
+        XCTAssertNil(scan.payload)
+        XCTAssertNil(scan.attempt)
+        let next = scan.begin()
+        XCTAssertTrue(scan.finish(next, code: "new selection"))
+        XCTAssertNotNil(scan.payload)
+    }
+}
+
+extension ESPContractTests {
+    func testManualRequiresAdvertisedSupport() throws {
+        XCTAssertNil(try topology().manual11)
+        let config = try decoder.decode(ESPRevisionResponse.self, from: Data(#"{"manual11":true,"revision":"1","topology":null}"#.utf8))
+        XCTAssertTrue(config.manual11 == true)
+    }
+
+    func testManualEnvelopeAndCheckDigit() throws {
+        guard #available(iOS 17.6, macOS 14.6, *) else { throw XCTSkip("Requires the Matter payload parser") }
+        let synthetic = MTRSetupPayload(setupPasscode: MTRSetupPayload.generateRandomSetupPasscode(), discriminator: 0)
+        guard let digits = synthetic.manualEntryCode(), digits.count == 11 else { return XCTFail("Fixture unavailable") }
+        let id = ESPClient.operationID()
+        let input = String(digits.prefix(4)) + "-" + String(digits.dropFirst(4))
+        let request = try ESPManualPair(id: id, input: input, supported: true)
+        let data = try JSONEncoder().encode(request)
+        let fields = try decoder.decode([String: String].self, from: data)
+        XCTAssertTrue(fields.count == 3 && fields["id"] == id && fields["mode"] == "network" && fields["manual"] == digits)
+        let wrong = String(digits.dropLast()) + (digits.last == "0" ? "1" : "0")
+        for (text, supported) in [(digits, false), (wrong, true), (digits + digits.dropLast(), true), ("bad", true)] {
+            let rejected = (try? ESPManualPair(id: id, input: text, supported: supported)) == nil
+            XCTAssertTrue(rejected)
         }
     }
 }

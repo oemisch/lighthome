@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Matter
 
 enum ESPClientError: LocalizedError {
     case invalidEndpoint, invalidCertificate, invalidIdentity, missingCredentials
@@ -114,6 +115,7 @@ struct ESPRegistrationPlan: Decodable {
 }
 
 struct ESPRevisionResponse: Decodable {
+    let manual11: Bool?
     let revision: String
     let topology: Topology?
 
@@ -219,5 +221,50 @@ enum ESPAddressHint {
                   (48...57).contains($0) || (97...102).contains($0)
               }) else { return nil }
         return value
+    }
+}
+
+// Each rescan invalidates the previous payload before requesting camera access.
+// Late callbacks after dismissal or from an older scanner cannot arm pairing.
+struct ESPScan {
+    private(set) var attempt: UUID?
+    private(set) var payload: String?
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        payload = nil
+        attempt = id
+        return id
+    }
+
+    mutating func cancel() {
+        attempt = nil
+        payload = nil
+    }
+
+    @discardableResult
+    mutating func finish(_ id: UUID, code: String?) -> Bool {
+        guard id == attempt else { return false }
+        attempt = nil
+        payload = code
+        return true
+    }
+}
+
+@available(iOS 17.6, macOS 14.6, *)
+struct ESPManualPair: Encodable {
+    let id: String
+    let mode = "network"
+    private let manual: String
+
+    init(id: String, input: String, supported: Bool) throws {
+        guard supported, input.utf8.count <= 32 else { throw ESPClientError.invalidInput }
+        let digits = input.filter { $0 != " " && $0 != "-" }
+        guard digits.utf8.count == 11, digits.utf8.allSatisfy({ (48...57).contains($0) }),
+              let payload = MTRSetupPayload(payload: digits), payload.commissioningFlow == .standard else {
+            throw ESPClientError.invalidInput
+        }
+        manual = digits
+        self.id = id
     }
 }

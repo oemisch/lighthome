@@ -16,3 +16,9 @@ LightHome uses the existing SSH service and runs the existing agent CLI on deman
 Use **Add Device** to register a light, outlet, or dimmer and review it before saving. For Matter, the app opens a pairing sheet where you can enter a fresh Apple Home sharing code or read a Matter QR code from an image. Retry a saved accessory from **Add Device → Pair a Registered Matter Device**. You can scan directly with the camera in the [iPhone and iPad app](../ios/README.md).
 
 The Pi needs a LightHome release with the `paaren-app` helper. It uses its existing on-network commissioner, so accessories that require Bluetooth for initial network setup must be put on Wi-Fi or Thread first. Native Pi releases still need a separately prepared snapshot to use the new pairing. For TRÅDFRI, use the device number from an already authorized gateway.
+
+## Check an ESP without a Pi
+
+On macOS 15 or later, choose **Settings → Check ESP…** in the sidebar outside demo mode. Follow the [mobile access setup](../native/esp32/MOBILE_PAIRING.md) over USB first. Enter the host from the server certificate, select the trusted server certificate or CA and your password-protected client PKCS#12, then enter its passphrase. The check reads only HTTPS GET /v1/config on port 8443. A verified response shows the saved revision and lamp count. Enter the passphrase again to retry. Changing the host clears the file selections.
+
+The Mac uses memory-only identity import, available from macOS 15. It does not save credentials or switch the dashboard away from SSH. The check cannot start the firmware listener, pair devices or modify settings.

@@ -79,6 +79,7 @@
 			children = (
 				8DB911738FC4EA7045CADBF3 /* Configuration.swift */,
 				2FDC55CE0000000000000103 /* ESPContract.swift */,
+				2FDC55CE0000000000000100 /* ESPClient.swift */,
 				CF429206B1814C88A50A3433 /* MatterPairingView.swift */,
 				CF429206B1814C88A50A3431 /* AddDeviceView.swift */,
 				2A54B779500008BC14522FD1 /* DeviceAndColorViews.swift */,
@@ -105,7 +106,6 @@
 				D88DAC764ABF6049C1DA2131 /* HomeOverview.swift */,
 				A4B2A05BBDE42C7C382675C8 /* IOSSSHClient.swift */,
 				83F269E21A28AD28BE45DFD2 /* LightHomeApp.swift */,
-				2FDC55CE0000000000000100 /* ESPClient.swift */,
 				2FDC55CE0000000000000101 /* ESPPairing.swift */,
 				2FDC55CE0000000000000102 /* ESPConnectionView.swift */,
 				3E209E89DF70171C705C8F0B /* MobileSession.swift */,

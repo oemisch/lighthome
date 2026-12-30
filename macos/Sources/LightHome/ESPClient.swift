@@ -36,7 +36,7 @@ struct ESPConnection: Equatable, Codable {
             var output = [CChar](repeating: 0, count: Int(capacity))
             if inet_pton(AF_INET6, text, &address) == 1,
                inet_ntop(AF_INET6, &address, &output, capacity) != nil {
-                return String(cString: output)
+                return String(decoding: output.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             }
         }
         return text
@@ -80,6 +80,7 @@ enum ESPCredentials {
         let chain: [SecCertificate]
     }
 
+    #if os(iOS)
     private static func query(_ connection: ESPConnection) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -136,7 +137,9 @@ enum ESPCredentials {
         return TLSMaterial(anchor: anchor, identity: identity, chain: chain)
     }
 
-    private static func certificate(from input: Data) throws -> SecCertificate {
+    #endif
+
+    fileprivate static func certificate(from input: Data) throws -> SecCertificate {
         guard !input.isEmpty, input.count <= 16_384 else { throw ESPClientError.invalidCertificate }
         let start = "-----BEGIN CERTIFICATE-----"
         let end = "-----END CERTIFICATE-----"
@@ -156,11 +159,15 @@ enum ESPCredentials {
         return certificate
     }
 
-    private static func importIdentity(_ data: Data, passphrase: String)
+    fileprivate static func importIdentity(_ data: Data, passphrase: String)
         throws -> (SecIdentity, [SecCertificate]) {
         guard !data.isEmpty, data.count <= 65_536 else { throw ESPClientError.invalidIdentity }
         var result: CFArray?
-        let options = [kSecImportExportPassphrase as String: passphrase]
+        var options: [String: Any] = [kSecImportExportPassphrase as String: passphrase]
+        #if os(macOS)
+        guard #available(macOS 15, *) else { throw ESPClientError.invalidIdentity }
+        options[kSecImportToMemoryOnly as String] = true
+        #endif
         guard SecPKCS12Import(data as CFData, options as CFDictionary, &result) == errSecSuccess,
               let items = result as? [[String: Any]], items.count == 1,
               let value = items[0][kSecImportItemIdentity as String],
@@ -188,10 +195,21 @@ final class ESPClient {
     private let connection: ESPConnection
     private let material: ESPCredentials.TLSMaterial
 
+    #if os(macOS)
+    @available(macOS 15, *)
+    init(connection: ESPConnection, certificate: Data, identity: Data, password: String) throws {
+        self.connection = connection
+        let anchor = try ESPCredentials.certificate(from: certificate)
+        let (key, chain) = try ESPCredentials.importIdentity(identity, passphrase: password)
+        material = .init(anchor: anchor, identity: key, chain: chain)
+    }
+    #else
     init(connection: ESPConnection) throws {
         self.connection = connection
         material = try ESPCredentials.load(for: connection)
     }
+
+    #endif
 
     static func operationID() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -224,6 +242,12 @@ final class ESPClient {
         return try await postOperation("/v1/pair", id: id, body: payload)
     }
 
+    @available(iOS 17.6, macOS 14.6, *)
+    func pairManual(_ request: ESPManualPair) async throws -> ESPOperation {
+        try validateID(request.id)
+        return try await postOperation("/v1/pair", id: request.id, body: request)
+    }
+
     func operation(id: String) async throws -> ESPOperation {
         try validateID(id)
         let url = try connection.url(path: "/v1/operation", operationID: id)
@@ -251,8 +275,11 @@ final class ESPClient {
     }
 
     func revision() async throws -> String {
-        let result: ESPRevisionResponse = try await request(connection.url(path: "/v1/config"))
-        return result.revision
+        try await configuration().revision
+    }
+
+    func configuration() async throws -> ESPRevisionResponse {
+        try await request(connection.url(path: "/v1/config"))
     }
 
     func planRegistration(revision: String, node: String, endpoint: Int,
