@@ -1,5 +1,6 @@
 #include "radio_log.h"
 #include "matter.h"
+#include "mobile_setup.h"
 #include "wifi.h"
 #include "wifi_recovery_policy.h"
 #include "wheel_trial_policy.h"
@@ -441,10 +442,11 @@ static bool start_pair(const lh_matter_request_t *r,const uint8_t issuer[32],uin
     j->recover=recover;j->mode=mode;j->fd=-1;
     if(mobile){
         if(!recover){
-            size_t len=mobile->qr?strlen(mobile->qr):0;
-            if(len<4||len>=sizeof(j->code)||strncmp(mobile->qr,"MT:",3)||
+            size_t len=mobile->setup?strlen(mobile->setup):0;
+            if(len<4||len>=sizeof(j->code)||
+               (strncmp(mobile->setup,"MT:",3)&&(mode!=PAIR_NETWORK||!lh_manual11(mobile->setup)))||
                mobile->network_len>sizeof(j->net)||mobile->password_len>=sizeof(j->password))goto failed;
-            memcpy(j->code,mobile->qr,len);
+            memcpy(j->code,mobile->setup,len);
             if(mobile->network_len)memcpy(j->net,mobile->network,mobile->network_len);
             if(mobile->password_len)memcpy(j->password,mobile->password,mobile->password_len);
             j->net_len=mobile->network_len;j->password_len=mobile->password_len;

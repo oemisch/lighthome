@@ -11,6 +11,8 @@
 #define ID_B "22222222222222222222222222222222"
 #define DIGEST "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 static unsigned starts, wipes;
+static bool manual_started;
+#define ID_C "33333333333333333333333333333333"
 static bool running, registered, owned=true;
 static int64_t now;
 
@@ -39,11 +41,20 @@ int httpd_req_recv(httpd_req_t *r,char *p,size_t n){
     memcpy(p,r->body+r->offset,n);r->offset+=n;return (int)n;
 }
 bool lh_vault_mobile_pair(const lh_matter_mobile_request_t *r){
+    if(!strcmp(r->id,ID_C)){
+        assert(!manual_started&&r->mode==PAIR_NETWORK&&strlen(r->setup)==11);
+        manual_started=true;
+        return true;
+    }
     assert(!strcmp(r->id,ID_A)&&r->mode==PAIR_WIFI);
     assert(r->network_len==4&&!memcmp(r->network,"A\"BC",4));
     starts++;running=true;return true;
 }
 bool lh_matter_operation(const char *id,lh_matter_operation_t *out){
+    if(!strcmp(id,ID_C)&&manual_started){
+        *out=(lh_matter_operation_t){.mode=PAIR_NETWORK,.state=PAIR_RUNNING};
+        return true;
+    }
     if(!strcmp(id,ID_A)&&starts){
         *out=(lh_matter_operation_t){.mode=PAIR_WIFI,.state=running?PAIR_RUNNING:PAIR_CANCELLED};
         return true;
@@ -118,6 +129,21 @@ int main(void){
     check("/v1/pair","{\"id\":\"" ID_A "\",\"mode\":\"wifi\",\"qr\":\"MT:X\","
         "\"ssid\":\"A\\\"BC\",\"password\":\"synthetic-private\"}","200","running");
     assert(starts==1&&wipes==4);
+    check("/v1/config",NULL,"200","\"manual11\":true");
+    char manual[12]={0},body[192];
+    memset(manual,'0',11); // Deliberately invalid PIN. Only the envelope reaches the mock.
+    const char *format="{\"id\":\"" ID_C "\",\"mode\":\"%s\",\"manual\":\"%s\"%s}";
+    snprintf(body,sizeof(body),format,"wifi",manual,"");
+    check("/v1/pair",body,"400","invalid_request");
+    snprintf(body,sizeof(body),format,"network",manual,",\"qr\":\"MT:X\"");
+    check("/v1/pair",body,"400","invalid_request");
+    snprintf(body,sizeof(body),format,"network","bad","");
+    check("/v1/pair",body,"400","invalid_request");
+    assert(!manual_started);
+    snprintf(body,sizeof(body),format,"network",manual,"");
+    check("/v1/pair",body,"202","running");
+    check("/v1/pair",body,"200","running");
+    assert(manual_started);
     check("/v1/operation?id=" ID_A,NULL,"200","running");
     check("/v1/cancel","{\"id\":\"" ID_A "\"}","200","cancelled");
     check("/v1/operation?id=" ID_B,NULL,"200","\"profile\":\"white\"");

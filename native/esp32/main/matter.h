@@ -46,7 +46,7 @@ typedef struct {
     lh_matter_endpoint_t endpoints[LH_MATTER_INVENTORY_MAX];
 } lh_matter_operation_t;
 typedef struct {
-    const char *id, *qr;
+    const char *id, *setup;
     const uint8_t *network, *password;
     size_t network_len, password_len;
     uint64_t node;

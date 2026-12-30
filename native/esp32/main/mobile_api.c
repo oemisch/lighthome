@@ -1,4 +1,5 @@
 #include "mobile_https.h"
+#include "mobile_setup.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -16,11 +17,11 @@
 #define INSPECTION_LIFETIME_US (300LL * 1000000)
 
 enum field {ID, MODE, QR, SSID, PASSWORD, DATASET, NODE, REVISION, ENDPOINT,
-            PROFILE, NAME, INSPECTION, DIGEST, FIELD_COUNT};
+            PROFILE, NAME, INSPECTION, DIGEST, MANUAL, FIELD_COUNT};
 #define KEY(field) (1u << (field))
 static const char *const keys[]={
     "id","mode","qr","ssid","password","dataset","node","revision","endpoint",
-    "profile","name","inspection","digest"
+    "profile","name","inspection","digest","manual"
 };
 typedef struct {char *value[FIELD_COUNT]; unsigned fields; uint16_t endpoint;} body_t;
 
@@ -182,10 +183,15 @@ static esp_err_t start_operation(httpd_req_t *r,const body_t *body){
     lh_matter_mobile_request_t op={.id=id};
     const bool enroll=!strcmp(r->uri,"/v1/pair");
     if(enroll){
-        const unsigned required=KEY(ID)|KEY(MODE)|KEY(QR);
-        if((body->fields&required)!=required||!qr_text(body->value[QR]))return bad_request(r);
-        op.qr=body->value[QR];
+        const bool manual=(body->fields&KEY(MANUAL))!=0;
+        const unsigned required=KEY(ID)|KEY(MODE)|(manual?KEY(MANUAL):KEY(QR));
+        if((body->fields&required)!=required)return bad_request(r);
         const char *mode=body->value[MODE];
+        if(manual){
+            if(body->fields!=required||strcmp(mode,"network")||
+               !lh_manual11(body->value[MANUAL]))return bad_request(r);
+        }else if(!qr_text(body->value[QR]))return bad_request(r);
+        op.setup=body->value[manual?MANUAL:QR];
         if(!strcmp(mode,"wifi")&&body->fields==(required|KEY(SSID)|KEY(PASSWORD))){
             op.mode=PAIR_WIFI;
             op.network=(const uint8_t *)body->value[SSID];
@@ -249,8 +255,8 @@ static esp_err_t revision(httpd_req_t *r){
     uint64_t rev=0;
     int len=lh_config_load(current,LH_CONFIG_MAX,&rev);
     if(len<0){free(current);return unavailable(r);}
-    char prefix[60];
-    snprintf(prefix,sizeof(prefix),"{\"revision\":\"%" PRIu64 "\",\"topology\":",rev);
+    char prefix[96];
+    snprintf(prefix,sizeof(prefix),"{\"manual11\":true,\"revision\":\"%" PRIu64 "\",\"topology\":",rev);
     response_headers(r,"200 OK");
     esp_err_t result=httpd_resp_sendstr_chunk(r,prefix);
     if(result==ESP_OK)result=len?httpd_resp_send_chunk(r,(const char *)current,len):

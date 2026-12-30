@@ -121,3 +121,15 @@ These operations require the bench listener described above. They do not
 provide initial network formation, install-code entry, automatic controller
 pause/restart or a Zigbee registration screen. Use the existing migration
 review process for role changes. Matter registration remains Matter-only.
+
+### Optional manual entry for devices already on the network
+
+An authenticated GET /v1/config may advertise the boolean manual11. Only
+when true, POST /v1/pair can carry exactly id, mode "network", and manual
+instead of qr. The manual field is a string of 11 ASCII digits preserving
+leading zeros. Never put it in a URL, log, command line or durable store.
+The Rust parser validates the checksum, passcode and standard commissioning
+flow before discovery using a short discriminator. No QR conversion.
+Long codes, mixed fields, Wi-Fi and Thread provisioning are excluded from
+this extension. An accepted operation still requires status confirmation.
+After a lost response check the existing operation ID before any new attempt.
