@@ -146,6 +146,18 @@ rustup target add riscv32imac-unknown-none-elf
 native/esp32/build.sh
 ```
 
+For rapid feedback from the repository root, run
+`python3 native/esp32/dev-rules.py --watch` (omit `--watch` for one run).
+This uses cached dependencies offline and a separate host target directory.
+It runs Rust library tests including synthetic wheel events. The C adapters,
+full radio stacks and hardware still need their own tests.
+
+For firmware iterations use `native/esp32/build-local.sh --dev --homekit-ota`
+or put `--dev` before any other profile. This skips only the optional size
+report. The full build, SDK size limits and offline flash-plan checks remain
+enabled. Omit `--dev` for the regular report. Run one firmware build at a
+time since the standard, OTA and HomeKit profiles share a build directory.
+
 Run the host tests independently of ESP-IDF:
 
 ```sh

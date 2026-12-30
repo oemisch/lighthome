@@ -5,6 +5,11 @@ cd "$(dirname "$0")"
 command -v idf.py >/dev/null || { echo "Activate ESP-IDF 5.5.x first (source export.sh)." >&2; exit 1; }
 command -v cargo >/dev/null || { echo "Install Rust and add riscv32imac-unknown-none-elf." >&2; exit 1; }
 verify=
+report_size=1
+if [[ "${1:-}" == --dev ]]; then
+    report_size=0
+    shift
+fi
 export LIGHTHOME_HAP=0
 if [[ "${1:-}" == --homekit-ota ]]; then
     [[ $# -eq 1 ]] || exit 2
@@ -39,7 +44,9 @@ case "${1:-}" in
         idf.py -B "$build" -D IDF_TARGET=esp32c5 \
             -D "SDKCONFIG=$PWD/$build/sdkconfig" \
             -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.matter-ble.defaults" build ;;
-    *) echo "Usage: $0 [--ble|--ota|--homekit-ota]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--dev] [--ble|--ota|--homekit-ota]" >&2; exit 2 ;;
 esac
-idf.py -B "$build" size
+if (( report_size )); then
+    idf.py -B "$build" size
+fi
 python3 verify-flash-plan.py "$build" ${verify:+"$verify"}
