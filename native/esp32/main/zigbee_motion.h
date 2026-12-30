@@ -247,7 +247,7 @@ static bool sink_apply(const uint8_t wire[35],uint64_t revision,bool *locked){
 }
 
 bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],char out[200]){
-    if(!wire || !out || wire[34]>8 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
+    if(!wire || !out || wire[34]>9 || !wire[24] || wire[24]>240 || !wire[33] || wire[33]>240 ||
        !memcmp(wire+16,wire+25,8) || !memcmp(wire,wire+16,8) || !memcmp(wire,wire+25,8) ||
        !lock_ready())return false;
     bool locked=true,ok=false;
@@ -296,12 +296,13 @@ bool lh_zigbee_motion_check(uint8_t op,uint64_t revision,const uint8_t wire[35],
             goto done;
         }
     }else if(!motion_armed || memcmp(motion.wire,wire,34))goto done;
-    if(wire[34]==6 || wire[34]==8){
+    if(wire[34]==6 || wire[34]>=8){
         if(!motion.child || esp_timer_get_time()>=motion.until ||
            !router_neighbors(wire,&locked,NULL,esp_timer_get_time()+15000000LL) ||
            !motion_armed || motion.child!=router_view.child || !child_matches(motion.child,motion.source) ||
            esp_timer_get_time()>=motion.until)goto done;
     }else if(!wire[34] && motion.child)goto done;
+    if(wire[34]==9){ok=air_header(out);goto done;}
     if(wire[34]==8){ok=air_read(out);goto done;}
     int n=snprintf(out,200,"\"count\":%u,\"group\":%u,\"direct\":%s,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         r->count,r->group,r->direct?"true":"false",r->ctrl,r->ontime,r->ambiguous?"true":"false");

@@ -35,6 +35,32 @@ static inline __attribute__((always_inline)) size_t lh_motion_aux(const uint8_t 
 }
 
 typedef struct {
+    uint16_t group,cluster,profile;
+    uint8_t aps,len,source,flags,command,destination;
+} lh_motion_header_t;
+
+// Keep only protocol metadata, never raw payloads or device addresses.
+// Prefer On/Off over unrelated traffic in the same polling interval.
+static inline void lh_motion_header(lh_motion_header_t *r,const uint8_t *p,size_t n,uint16_t dst){
+    if(!n || n>127)return;
+    lh_motion_header_t h={.aps=p[0],.len=n,.destination=dst==0?0:dst>=0xfff8?2:1};
+    unsigned mode=(p[0]>>2)&3;
+    unsigned i=mode==3?3:2;
+    if((p[0]&3)==0 && mode!=1 && n>=i+6){
+        h.group=mode==3?lh_frame_u16(p+1):0;
+        h.cluster=lh_frame_u16(p+i);
+        h.profile=lh_frame_u16(p+i+2);
+        h.source=p[i+4];
+        if(!(p[0]&0xa0) && h.profile && n>=i+9){
+            h.flags=p[i+6];
+            unsigned cmd=i+8+((h.flags&4)?2:0);
+            if(cmd<n)h.command=p[cmd];
+        }
+    }
+    if(r->cluster!=6 || h.cluster==6)*r=h;
+}
+
+typedef struct {
     uint16_t count,group,ontime;
     uint8_t ctrl,tsn;
     bool ambiguous;

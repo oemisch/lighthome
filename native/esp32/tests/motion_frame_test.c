@@ -22,6 +22,11 @@ int main(void){
     assert(!lh_motion_aux(f+10,49,child));
     lh_motion_air_t r={0};
     uint8_t aps[]={0x0c,0x34,0x12,6,0,4,1,1,11,0x11,1,0x42,0,8,7,0,0};
+    lh_motion_header_t h={0};
+    for(size_t n=0;n<sizeof(aps);n++)lh_motion_header(&h,aps,n,0xfffd);
+    lh_motion_header(&h,aps,sizeof(aps),0xfffd);
+    assert(h.group==0x1234 && h.cluster==6 && h.profile==260 && h.source==1);
+    assert(h.flags==0x11 && h.command==0x42 && h.destination==2);
     for(size_t n=0;n<sizeof(aps);n++)lh_motion_aps(&r,aps,n,1,0xfffd);
     lh_motion_aps(&r,aps,sizeof(aps),2,0xfffd);
     lh_motion_aps(&r,aps,sizeof(aps),1,0);

@@ -456,3 +456,10 @@ walk after the cooldown. Poll regularly to avoid dropping candidates.
 This is diagnostic evidence only. A network key is shared, so the counters
 alone cannot authorize actuation. Confirm repeatability, check for conflicts
 and verify the target independently before changing group membership.
+
+Use `air-header` (9) after `air-read` to inspect the most recent authenticated
+protocol header, preferring On/Off frames during the window. Destination
+classes 0, 1 and 2 mean coordinator, other unicast and broadcast. The
+group is the little-endian APS group field decoded as a number, including
+zero if transmitted. Only group delivery mode identifies a group. No
+command arguments or raw addresses are returned.

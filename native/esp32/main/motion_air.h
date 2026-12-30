@@ -17,6 +17,7 @@ static struct {
 } air;
 static struct {
     lh_motion_air_t result;
+    lh_motion_header_t header;
     uint16_t valid,verified_controls;
     bool installed;
 } air_stats;
@@ -62,6 +63,7 @@ static bool air_start(uint16_t lamp){
     if(!air_stats.installed || !motion.child || !lamp || lamp>=0xfff8 || lamp==motion.child)return false;
     const uint16_t pan=esp_zb_get_pan_id();
     air_stats.result=(lh_motion_air_t){0};
+    air_stats.header=(lh_motion_header_t){0};
     air_stats.valid=air_stats.verified_controls=0;
     portENTER_CRITICAL_SAFE(&air_lock);
     air.pan=pan;
@@ -96,6 +98,7 @@ static bool air_verify(mbedtls_ccm_context *ccm,air_packet_t *packet,bool contro
     nonce[12]=aux[0]=0x2d;
     size_t aad=off+14,n=len-aad-4;
     int rc=mbedtls_ccm_auth_decrypt(ccm,n,nonce,sizeof(nonce),nwk,aad,nwk+aad,plain,nwk+len-4,4);
+    if(!rc && !control)lh_motion_header(&air_stats.header,plain,n,lh_frame_u16(nwk+2));
     if(!rc && !control)lh_motion_aps(&air_stats.result,plain,n,motion.wire[24],lh_frame_u16(nwk+2));
     lh_wipe(plain,sizeof(plain));
     return rc==0;
@@ -137,5 +140,15 @@ static bool air_read(char out[200]){
         "\"count\":%u,\"group\":%u,\"ctrl\":%u,\"ontime\":%u,\"ambiguous\":%s",
         frames,air_stats.valid,controls,air_stats.verified_controls,dropped,r->count,r->group,
         r->ctrl,r->ontime,r->ambiguous?"true":"false");
+    return n>0 && n<200;
+}
+
+
+static bool air_header(char out[200]){
+    if(air.child!=motion.child || air.until!=motion.until || air.pan!=esp_zb_get_pan_id())return false;
+    const lh_motion_header_t *h=&air_stats.header;
+    int n=snprintf(out,200,"\"aps\":%u,\"len\":%u,\"destination\":%u,\"group\":%u,\"cluster\":%u,"
+        "\"profile\":%u,\"source\":%u,\"flags\":%u,\"command\":%u,\"valid\":%u",
+        h->aps,h->len,h->destination,h->group,h->cluster,h->profile,h->source,h->flags,h->command,air_stats.valid);
     return n>0 && n<200;
 }

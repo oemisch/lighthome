@@ -90,7 +90,7 @@ export function request([command, ...args]) {
                 header.write(value,13,32,"hex");
                 break;
             case "motion": {
-                const mode=["read","observe","table","router","child-table","child-observe","child-read","air-observe","air-read"].indexOf(value?.mode);
+                const mode=["read","observe","table","router","child-table","child-observe","child-read","air-observe","air-read","air-header"].indexOf(value?.mode);
                 check(mode>=0 && (command==="zigbee-motion" || mode===4));
                 body=bindingFrame({...value,kind:"motion",mask:1,cluster:6,group:0}).subarray(0,35);
                 body[34]=mode;
@@ -157,6 +157,15 @@ function response(line, {command,header,body,keepSource}) {
     if (command==="zigbee-motion" || command==="motion-sink-plan") {
         const {count,group,direct,ctrl,ontime,ambiguous}=reply;
         const uint=(n,max)=>Number.isInteger(n) && n>=0 && n<=max;
+        if(body[34]===9){
+            const {aps,len,destination,cluster,profile,source,flags,command:cmd,valid}=reply;
+            check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
+                uint(aps,255) && uint(len,127) && uint(destination,2) && uint(group,65535) &&
+                uint(cluster,65535) && uint(profile,65535) && uint(source,255) &&
+                uint(flags,255) && uint(cmd,255) && uint(valid,65535) &&
+                (!group || (valid && (aps&15)===12)));
+            return {revision,aps,len,destination,group,cluster,profile,source,flags,command:cmd,valid};
+        }
         if(body[34]===7 || body[34]===8){
             const {frames,valid,controls,verified,dropped}=reply;
             check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest &&
