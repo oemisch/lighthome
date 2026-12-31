@@ -132,28 +132,34 @@ advertisement does not authorize an action in LightHome.
 
 ## Isolated power experiment
 
-Only the simulator can decode the experimental per-role permission list.
-Controls are confined to loopback, a connected inventory and supported,
-enabled Zigbee lamps and outlets. The test service accepts explicit on/off
-requests for an authorized target and configuration revision. A dispatch
+The new client shows Turn on and Turn off in a device sheet only for
+supported direct Zigbee roles listed in the authenticated hub response
+under powerTargets. The firmware contract is confined to the separate
+[power test build](../native/esp32/ADMIN.md#scoped-phone-power-test-build).
+Existing hubs omit the list. An offline sheet disables commands. A dispatch
 receipt never updates the displayed lamp state. No automatic retry occurs.
+
+In a verified persistent connection, Settings → ESP Connection → Manage
+Connection offers the public access ID of the installed phone certificate.
+Share this only with the intended owner. It proves no authority on its own.
+No private key or hub password is shared.
 
 With the existing host Mbed TLS build and a booted simulator, run from
 the repository root using the toolchain Python.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror native/esp32/tests/power_lab_test.c \
-  native/esp32/lab/power.c -o "$TMPDIR/lh-power-test"
+  native/esp32/main/power_route.c -o "$TMPDIR/lh-power-test"
 "$TMPDIR/lh-power-test"
 LH_TEST_POWER=1 LH_TEST_RENEW=1 python native/esp32/tests/run_hub_simulator.py "$SIMULATOR_ID"
 ```
 
 Set LH_MBED_BUILD to the host build directory first. The fixture authenticates
 the phone through mutual TLS. Its synthetic owner grants and revokes access
-between requests. The radio callback is a stub. A real release would require
-an owner-authorized per-client, per-device permission lifecycle, a production
-endpoint and verified routing, feedback and wheel latency on hardware.
-Existing read-only credentials must remain read-only by default.
+between requests. The firmware C grant, parser and route checks run in
+the fixture. The radio, vault and projection callbacks are stubs. The
+separate vault tests exercise the sealed records. Real routing, feedback,
+internal heap and wheel latency still need hardware verification.
 
 The lab returns HTTP 409 with `scope_changed` when a valid phone submits
 a previously granted action after the owner has withdrawn permission.

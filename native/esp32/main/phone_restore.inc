@@ -94,7 +94,7 @@ static bool restore_access(mobile_credentials_t *profile)
     synced=true;
     time_failures=0;
     if (mobile_server) return mobile_port==PHONE_PORT && accepting_requests;
-    if (!load_snapshot() || start_server(profile,true)!=ESP_OK) {
+    if (!load_snapshot() || start_server(profile,true,true)!=ESP_OK) {
         if (!mobile_server) clear_snapshot();
         return false;
     }

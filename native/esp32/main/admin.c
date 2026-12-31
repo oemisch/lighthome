@@ -11,6 +11,9 @@ bool lh_admin_pending(void){return false;}
 void lh_scroll_metric(_Bool hub,unsigned phase,unsigned ms) {}
 #else
 #include "config.h"
+#ifdef LIGHTHOME_PHONE_POWER
+#include "phone_power.h"
+#endif
 #include "dcl.h"
 #include "radio_log.h"
 #include "vault.h"
@@ -175,7 +178,12 @@ static bool dispatch(client_t *c,uint8_t *buf) {
     bool ok=false,reboot=false;
     char result[320],hex[65];
     uint64_t saved=0;
-    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 && hdr[0]!=29 && hdr[0]!=30 && hdr[0]!=32 && hdr[0]!=34 && hdr[0]!=35)return false;
+    if(len && hdr[0]!=3 && hdr[0]!=8 && hdr[0]!=18 && hdr[0]!=26 && hdr[0]!=27 &&
+       hdr[0]!=29 && hdr[0]!=30 && hdr[0]!=32 && hdr[0]!=34 && hdr[0]!=35
+#ifdef LIGHTHOME_PHONE_POWER
+       && hdr[0]!=36
+#endif
+    )return false;
     switch(hdr[0]){
     case 1:
     case 2:{
@@ -219,6 +227,33 @@ static bool dispatch(client_t *c,uint8_t *buf) {
         if(reply(c,"{\"ok\":true,\"radio\":[") && reply(c,(char*)buf))reply(c,"]}\n");
         return false;
     case 13:ok=lh_remote_resume(rev);break;
+#ifdef LIGHTHOME_PHONE_POWER
+    // Only the PSK-authenticated owner can delegate phone control. The wire
+    // contains a SHA-256 certificate fingerprint followed by the exact ID.
+    case 36:{
+        uint8_t grant[32+40+1]={0};
+        if(!rev || rev==UINT64_MAX || lh_admin_pending() || len<33 || len>=sizeof(grant) ||
+           !transfer(c,grant,len,false) || mbedtls_sha256(grant,len,hash,0) ||
+           memcmp(hash,digest,32) || !memcmp(grant,(uint8_t[32]){0},32))break;
+        bool valid=true;
+        for(uint32_t i=32;i<len;i++){
+            uint8_t b=grant[i];
+            if((b<'a'||b>'z') && (i==32 || ((b<'0'||b>'9') && b!='-'))){
+                valid=false;
+                break;
+            }
+        }
+        if(!valid || lh_config_load(buf,LH_CONFIG_MAX,&saved)<=0 || saved!=rev ||
+           !lh_power_authorize(rev,grant,(const char *)(grant+32)))break;
+        for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);
+        snprintf(result,sizeof(result),"{\"ok\":true,\"revision\":\"%" PRIu64 "\",\"digest\":\"%s\",\"granted\":true}\n",rev,hex);
+        reply(c,result);return false;
+    }
+    case 37:
+        // Revocation must also work during a routing outage or topology change.
+        if(rev || len || memcmp(digest,(uint8_t[32]){0},32) || !lh_power_revoke())break;
+        reply(c,"{\"ok\":true,\"revoked\":true}\n");return false;
+#endif
     case 34: // short-lived motion receiver plan
     case 35: // consume one matching plan
     case 30:{

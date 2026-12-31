@@ -40,7 +40,7 @@ static size_t claim_size,claim_pending_size;
 static uint8_t enroll[BRIDGE_MAX+32],enroll_pending[BRIDGE_MAX+32];
 static size_t enroll_size,enroll_pending_size;
 typedef struct { uint8_t data[BRIDGE_MAX+32]; size_t size; } test_slot_t;
-static test_slot_t extra[6],writes[6];
+static test_slot_t extra[7],writes[7];
 static bool fail_phone_profile;
 static int owner_index(const char *k){
     if(!strcmp(k,owner_slot.key))return 0;
@@ -49,6 +49,7 @@ static int owner_index(const char *k){
     if(!strcmp(k,phone_slot.key))return 3;
     if(!strcmp(k,phone_time.key))return 4;
     if(!strcmp(k,phone_revoked.key))return 5;
+    if(!strcmp(k,power_slot.key))return 6;
     return -1;
 }
 static bool valid_admin;
@@ -285,6 +286,11 @@ esp_err_t nvs_set_blob(nvs_handle_t h,const char *k,const void *in,size_t size){
 }
 esp_err_t nvs_erase_key(nvs_handle_t h,const char *k){
     assert(h==NVS_READWRITE);
+    if(!strcmp(k,power_slot.key)){
+        if(!extra[6].size)return ESP_ERR_NVS_NOT_FOUND;
+        writes[6].size=0;
+        return ESP_OK;
+    }
     if(!strcmp(k,PROBE_KEY)){
         if(!probe_size)return ESP_ERR_NVS_NOT_FOUND;
         probe_pending_size=0;return ESP_OK;
@@ -393,6 +399,53 @@ static void test_accessory(void){
     assert(lh_bridge_probe_clear() && lh_accessory_load(out,sizeof(out))==sizeof(data));
 }
 
+static void test_power_grant(void){
+    const uint8_t phone[]="synthetic profile";
+    const uint8_t grant[]="synthetic scoped grant";
+    uint8_t out[128],zeros[128]={0},full[129];
+    memset(full,0xab,sizeof full);
+    assert(lh_power_grant_load(out,sizeof out)==0 && !lh_power_grant_save(grant,sizeof grant));
+    assert(lh_phone_create(phone,sizeof phone,100));
+    assert(!lh_power_grant_save(NULL,1) && !lh_power_grant_save(grant,0) &&
+           !lh_power_grant_save(full,sizeof full));
+    assert(lh_power_grant_save(full,128));
+    assert(lh_power_grant_load(out,sizeof out)==128 && !memcmp(out,full,128));
+    assert(lh_power_grant_load(out,127)<0 && !memcmp(out,zeros,127));
+    assert(lh_power_grant_save(grant,sizeof grant));
+    assert(!contains(extra[6].data,extra[6].size,(const char*)grant));
+    assert(lh_phone_advance(101));
+    assert(lh_power_grant_load(out,sizeof out)==sizeof grant && !memcmp(out,grant,sizeof grant));
+    fail_commit=true;
+    assert(!lh_power_grant_save(full,1) && !lh_power_grant_revoke());
+    fail_commit=false;
+    assert(lh_power_grant_load(out,sizeof out)==sizeof grant && !memcmp(out,grant,sizeof grant));
+    assert(!atomic_flag_test_and_set(&phone_busy));
+    assert(lh_power_grant_load(out,sizeof out)<0 && !lh_power_grant_save(full,1) && !lh_power_grant_revoke());
+    atomic_flag_clear(&phone_busy);
+    for(int i=3;i<=6;i++){
+        if(i==5)continue; // no revocation record yet
+        extra[i].data[16]^=1;
+        memset(out,1,sizeof out);
+        assert(lh_power_grant_load(out,sizeof out)<0 && !memcmp(out,zeros,sizeof out));
+        assert(!lh_power_grant_save(full,1));
+        extra[i].data[16]^=1;
+    }
+    assert(lh_phone_revoke());
+    assert(lh_power_grant_load(out,sizeof out)<0 && !lh_power_grant_save(full,1));
+    // Simulate a later lifecycle with identical plaintext but a fresh seal.
+    // The old authorized blob must not reappear under that profile.
+    memset(extra+3,0,3*sizeof *extra);
+    assert(lh_phone_create(phone,sizeof phone,102));
+    assert(lh_power_grant_load(out,sizeof out)<0 && !lh_power_grant_save(full,1));
+    assert(lh_power_grant_revoke() && lh_power_grant_revoke());
+    assert(lh_power_grant_load(out,sizeof out)==0 && lh_power_grant_save(full,1));
+    assert(lh_power_grant_load(out,sizeof out)==1 && out[0]==full[0]);
+    extra[6].data[16]^=1;
+    assert(lh_power_grant_revoke() && lh_power_grant_load(out,sizeof out)==0);
+    assert(lh_phone_load(out,sizeof out)==sizeof phone && !memcmp(out,phone,sizeof phone));
+    memset(extra+3,0,4*sizeof *extra); // independent phone fixture follows
+    puts("Scoped power grant isolation, bounds, revocation and phone lifecycle checks passed");
+}
 static void test_phone(void){
     const uint8_t data[]="synthetic phone profile";
     uint8_t out[sizeof data],zeros[sizeof data]={0};
@@ -643,6 +696,7 @@ int main(void){
     extra[0].data[0]^=1;
     assert(lh_owner_load(restored,sizeof restored)<0);
     extra[0].data[0]^=1;
+    test_power_grant();
     test_phone();
     assert(lh_owner_floor(&floor) && floor==124 && lh_claim_committed());
     assert(lh_owner_load(restored,sizeof restored)==sizeof record && !memcmp(record,restored,sizeof record));

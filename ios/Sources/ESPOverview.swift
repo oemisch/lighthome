@@ -63,6 +63,12 @@ struct NetworkSettingsButton: View {
 extension ESPConnection {
     static let persistentPort = 8445
     var isPersistent: Bool { port == Self.persistentPort }
+    var supportsPowerRoute: Bool {
+        #if targetEnvironment(simulator)
+        if host == "127.0.0.1" { return true }
+        #endif
+        return isPersistent
+    }
 }
 
 // Only the persistent inventory service supports background retries while
@@ -149,7 +155,7 @@ struct ESPOverview: View {
                         group("Lights & outlets", rest.filter { [.lamp, .outlet, .unknown].contains($0.kind) })
                         group("Dimmers & sensors", rest.filter { [.sensor, .dimmer].contains($0.kind) })
                         group("Disabled", inventory.items.filter { !$0.enabled })
-                        Text("Saved setup only. Your hub doesn’t report live power or brightness.")
+                        Text("Your hub doesn’t report live power or brightness.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -168,13 +174,11 @@ struct ESPOverview: View {
         .sheet(item: $selected) { item in
             NavigationStack {
                 List {
-                    #if targetEnvironment(simulator)
-                    if let inventory, connection.host == "127.0.0.1", inventory.allowsPower(item.id) {
-                        LabPowerButtons(connection: connection, inventory: inventory, id: item.id,
+                    if let inventory, connection.supportsPowerRoute, inventory.allowsPower(item.id) {
+                        PowerButtons(connection: connection, inventory: inventory, id: item.id,
                                         online: status == .connected && phase == .active)
                             .id(inventory.revision)
                     }
-                    #endif
                     if item.enabled || favorite(item) {
                         Section {
                             Button {
@@ -278,8 +282,7 @@ struct ESPOverview: View {
     }
 }
 
-#if targetEnvironment(simulator)
-private struct LabPowerButtons: View {
+private struct PowerButtons: View {
     let connection: ESPConnection
     let inventory: ESPInventory
     let id: String
@@ -308,7 +311,7 @@ private struct LabPowerButtons: View {
         Task { @MainActor in
             defer { sending = false }
             do {
-                try await ESPClient(connection: connection).labPower(id, on: on, inventory: inventory)
+                try await ESPClient(connection: connection).setPower(id, on: on, inventory: inventory)
                 feedback = "Request accepted. Live status is unavailable."
             } catch ESPClientError.http(409, "scope_changed"), ESPClientError.http(403, _) {
                 blocked = true
@@ -319,4 +322,3 @@ private struct LabPowerButtons: View {
         }
     }
 }
-#endif

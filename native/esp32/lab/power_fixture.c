@@ -1,31 +1,44 @@
-// Simulator only. The mTLS fixture verifies the connection and resolves
-// the grant before invoking this wrapper. There is no radio or HTTP route.
+// Simulator adapters only. Firmware owns validation and command parsing.
 #ifdef ESP_PLATFORM
 #error "Synthetic power fixture cannot run on a board"
 #endif
-#include "power.c"
+#include "../main/power_route.h"
+#include <string.h>
 
-static const lab_power_route_t desk = {
-    .enabled=true,
-    .device={.aid=2, .slot=0, .endpoint=1, .profile=4, .name="desk",
-             .ieee={0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88}}
+static const lh_power_device_t desk={
+    .aid=2, .slot=0, .endpoint=1, .profile=4, .name="desk",
+    .ieee={0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88}
 };
 
-bool lh_admin_live_slot(uint64_t revision, unsigned slot)
+bool lh_admin_pending(void) { return false; }
+bool lh_admin_live_revision(uint64_t revision) { return revision==8; }
+bool lh_admin_live_slot(uint64_t revision,unsigned slot) { return revision==8 && slot==desk.slot; }
+int32_t lh_hap_devices(uint64_t revision,lh_power_device_t *out,size_t cap)
 {
-    return revision == 8 && slot == desk.device.slot;
+    if (!cap || revision!=8) return -1;
+    *out=desk;
+    return 1;
 }
 
-uint8_t lh_hap_write(const lab_hap_device_t *device, int16_t on, int16_t percent)
+uint8_t lh_hap_write(const lh_power_device_t *device,int16_t on,int16_t percent)
 {
-    return device == &desk.device && (on == 0 || on == 1) && percent == -1;
+    return !memcmp(device,&desk,sizeof desk) && (on==0 || on==1) && percent==-1;
 }
 
-int lab_power(int granted, const char *target, const char *revision, int on)
+// Supervisor moves this opaque record into the encrypted worker snapshot.
+static unsigned char record[128];
+static size_t used;
+int lh_power_grant_load(uint8_t *out,size_t cap)
 {
-    const uint8_t peer[32] = {1};
-    const lab_power_grant_t grant = {
-        .principal={1}, .revision=8, .target="desk", .allow_power=granted==1
-    };
-    return lh_lab_power(peer, &grant, 8, &desk, 1, target, revision, on);
+    if (used>cap) return -1;
+    memcpy(out,record,used);
+    return (int)used;
 }
+bool lh_power_grant_save(const uint8_t *in,size_t len)
+{
+    if (!len || len>sizeof record) return false;
+    memcpy(record,in,len);
+    used=len;
+    return true;
+}
+bool lh_power_grant_revoke(void) { used=0; return true; }

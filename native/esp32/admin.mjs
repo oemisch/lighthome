@@ -18,6 +18,7 @@ const commands = [
     ["binding-apply","rev","binding"], ["binding-support","rev"], ["zigbee-power","rev","power"],
     ["zigbee-motion","rev","motion"], ["homekit-status","rev"], ["homekit-setup","rev"], ["homekit-open","rev"],
     ["motion-sink-plan","rev","motion"], ["motion-sink-apply","rev","motion"],
+    ["phone-power-grant","rev","fingerprint","device"], ["phone-power-revoke"],
 ];
 
 class AdminError extends Error {}
@@ -89,6 +90,15 @@ export function request([command, ...args]) {
                 check(/^[a-fA-F0-9]{64}$/.test(value), "Expected SHA-256 digest");
                 header.write(value,13,32,"hex");
                 break;
+            case "fingerprint":
+                check(typeof value==="string" && /^[a-fA-F0-9]{64}$/.test(value) && !/^0+$/.test(value),
+                    "Expected the phone certificate SHA-256 fingerprint in hex");
+                body=Buffer.from(value,"hex");
+                break;
+            case "device":
+                check(typeof value==="string" && /^[a-z][a-z0-9-]{0,39}$/.test(value),"Invalid device ID");
+                body=Buffer.concat([body,Buffer.from(value,"ascii")]);
+                break;
             case "motion": {
                 const mode=["read","observe","table","router","child-table","child-observe","child-read","air-observe","air-read","air-header"].indexOf(value?.mode);
                 check(mode>=0 && (command==="zigbee-motion" || mode===4));
@@ -134,6 +144,15 @@ function response(line, {command,header,body,keepSource}) {
         return {revision,changed:reply.changed,lamps,wheels,"diff.colorProfile":reply["diff.colorProfile"],digest};
     }
     check(reply.ok === true);
+    if (command==="phone-power-grant") {
+        check(revision===header.readBigUInt64BE(1).toString() && reply.digest===digest && reply.granted===true,
+            "Unverified phone power grant");
+        return {ok:true,revision,digest,granted:true};
+    }
+    if (command==="phone-power-revoke") {
+        check(reply.revoked===true,"Unverified phone power revocation");
+        return {ok:true,revoked:true};
+    }
     if (command==="homekit-status" || command==="homekit-setup" || command==="homekit-open") {
         const {phase,devices,paired}=reply;
         check(revision===header.readBigUInt64BE(1).toString() &&

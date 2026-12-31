@@ -483,3 +483,46 @@ No binding or group membership changes. While active, only matching
 The timeout is 30–3600 seconds. Motion extends the local timer. A lamp
 already on at first motion stays under manual control. Manual off cancels
 the timer when observed. Restart clears timers without switching the lamp.
+
+## Scoped phone power test build
+
+Only `./build-local.sh --dev --phone-power-lab` includes the owner operations
+and phone route. It has a separate output directory. No build command
+installs it. The regular HomeKit build retains read-only phone access.
+
+The existing authenticated owner channel on 8444 supports these operations
+in the test build. The phone listener cannot grant or revoke permissions.
+
+* `phone-power-grant REV ACCESS_ID DEVICE` (36) binds one exact client
+  certificate SHA-256 fingerprint, current revision and direct enabled
+  Zigbee lamp or outlet already projected by Rust. Verify the public
+  access ID with the intended phone through a trusted channel. The ID
+  alone does not grant access. The sealed record also binds the phone
+  profile, IEEE address, slot, endpoint and profile. An identical request
+  is idempotent. Revoke before changing any part of the grant.
+* `phone-power-revoke` (37) clears the grant, including when routing is
+  stopped. It does not remove a phone identity or change a pairing. On a
+  failed revoke, retry and verify success. A failed storage operation
+  cannot establish durable revocation across power loss.
+
+Only the persistent 8445 listener in this build registers POST /v1/power.
+The mutual TLS connection supplies the client fingerprint. A valid clock,
+matching socket, configured owner grant, confirmed firmware, matching
+live revision and current Rust projection are required. GET /v1/config
+then includes powerTargets with the one eligible role ID. The client
+sends text/plain with exactly DEVICE/REV/0 or DEVICE/REV/1. IDs start
+with a lowercase letter, followed by lowercase letters, digits or hyphens
+up to a total of 40 bytes. Revisions are canonical unsigned decimal.
+Bodies are at most 63 bytes and the receive budget is two seconds.
+
+HTTP 202 means the existing managed route accepted the absolute command.
+Only an independent observation can confirm physical state. A stale
+scope returns 409, malformed input 400, an unverified session 403 or
+a TLS failure, and unavailable dispatch 503. Recheck the inventory
+after a failure. Do not retry commands automatically. Issuing a new
+client certificate does not transfer a grant.
+
+The opt-in worker uses a 16 KiB internal stack to read NVS. Hardware
+acceptance must measure internal RAM, command latency, wheel priority
+under a slow peer and actual lamp feedback. The owner command is an
+operator interface. A consumer owner approval screen is still pending.

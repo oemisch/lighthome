@@ -156,8 +156,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 lamp = dict(id='desk', peer=dict(type='zigbee', ieee='1122334455667788'),
                             profile='rgb', endpoint=1, enabled=True, appleHome=True, bridgeEndpoint=2)
                 config = dict(revision='8', topology=dict(lamps=[lamp], wheels=[]))
-                if power_granted:
-                    config['labPower'] = ['desk']
+                target = ct.create_string_buffer(41)
+                if lib.lh_power_scope(8, hashlib.sha256(peer).digest(), target):
+                    config['powerTargets'] = [target.value.decode()]
                 self.send(200, json.dumps(config).encode())
                 return
             self.send(200, b'{"revision":"8","topology":{"lamps":[{"id":"desk","peer":{"type":"matter"},"profile":"rgb","endpoint":1}],"wheels":[]}}')
@@ -206,27 +207,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         global first, confirmed, state
-        if power and self.server is admin and self.path == '/lab/power':
+        if power and self.server is admin and self.path == '/v1/power':
             peer = self.connection.getpeercert(binary_form=True)
             if not lib.lh_claim_authorized(peer, len(peer)):
                 return self.send(403, b'{}')
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 256:
+            if not 5 <= size <= 63 or self.headers.get('Content-Type') != 'text/plain':
                 return self.send(400, b'{}')
-            command = json.loads(self.rfile.read(size))
-            if (not isinstance(command, dict) or set(command) != {'id', 'revision', 'on'}
-                    or type(command['on']) is not bool
-                    or any(type(command[k]) is not str or '\0' in command[k] for k in ('id', 'revision'))):
-                return self.send(400, b'{}')
-            accepted = lib.lab_power(power_granted, command['id'].encode(), command['revision'].encode(), command['on'])
-            if not accepted:
-                if not power_granted:
-                    # Valid mTLS identity but its earlier capability is stale.
-                    # A 403 can trigger a new client certificate challenge in URLSession.
-                    print('stale action denied after scope revocation', flush=True)
-                    return self.send(409, b'{"error":"scope_changed"}')
-                return self.send(403, b'{}')
-            return self.send(200, json.dumps(dict(command, accepted=True)).encode())
+            receipt = ct.create_string_buffer(144)
+            result = lib.lh_power_execute(8, hashlib.sha256(peer).digest(), self.rfile.read(size), size, receipt)
+            if result == 0:
+                print('stale action denied after scope revocation', flush=True)
+                return self.send(409, b'{"error":"scope_changed"}')
+            assert result == 1
+            return self.send(202, receipt.value)
         if renew and self.server is admin and self.path in ('/lab/offer', '/lab/commit'):
             self.rotation()
             return
@@ -362,7 +356,12 @@ def load_library():
     lib.lh_claim_confirm.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int64, ct.c_int64]
     lib.lh_claim_confirm.restype = ct.c_bool
     if power:
-        lib.lab_power.argtypes = [ct.c_int, ct.c_char_p, ct.c_char_p, ct.c_int]
+        scope = [ct.c_uint64, ct.c_char_p, ct.c_char_p]
+        lib.lh_power_authorize.argtypes = lib.lh_power_scope.argtypes = scope
+        lib.lh_power_scope.restype = lib.lh_power_authorize.restype = ct.c_bool
+        lib.lh_power_execute.argtypes = scope + [ct.c_size_t, ct.c_char_p]
+        lib.lh_power_grant_load.argtypes = lib.lh_power_grant_save.argtypes = [ct.c_char_p, ct.c_size_t]
+        lib.lh_power_grant_save.restype = lib.lh_power_revoke.restype = ct.c_bool
     if renew:
         base = [ct.POINTER(Grant), ct.c_char_p, ct.c_size_t]
         lib.lab_offer.argtypes = base + [ct.c_char_p, ct.c_size_t, ct.POINTER(Pending)]
@@ -370,7 +369,7 @@ def load_library():
 
 
 def worker():
-    global power_granted, board, issuer, confirmed, state, first, control, admin, setup, sample, clock_key, deadline
+    global board, issuer, confirmed, state, first, control, admin, setup, sample, clock_key, deadline
     load_library()
     boot = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
     assert read_clock(boot, wrong=True) is None
@@ -387,7 +386,9 @@ def worker():
     deadline = boot['deadline']
     state = window()
     confirmed = boot['owner']
-    power_granted = boot.get('desk_grant') is True
+    if power and boot.get('power_record'):
+        saved = base64.b64decode(boot['power_record'])
+        assert lib.lh_power_grant_save(saved, len(saved))
     control = None
     if boot['pending']:
         record = Pending.from_buffer_copy(base64.b64decode(boot['pending']))
@@ -449,7 +450,8 @@ elif __name__ == '__main__':
         lab = source.parents[1]/'lab'
         sources = [str(lab/'renew_fixture.c'), str(lab/'renewal.c')] if renew else [str(source)]
         if power:
-            sources.append(str(lab/'power_fixture.c'))
+            sources += [str(lab/'power_fixture.c'), str(source.with_name('power_route.c')),
+                        str(source.with_name('phone_power.c'))]
         mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
         libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
         subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
@@ -482,7 +484,17 @@ elif __name__ == '__main__':
                 # before the third POST. The phone never sets its own scope.
                 if power and step in (5, 8):
                     record = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
-                    record['desk_grant'] = step == 5
+                    load_library()
+                    if step == 5:
+                        owner = Pending.from_buffer_copy(base64.b64decode(record['pending']))
+                        digest = hashlib.sha256(bytes(owner.leaf[:owner.size])).digest()
+                        assert record['owner'] and lib.lh_power_authorize(8, digest, b'desk')
+                    else:
+                        assert lib.lh_power_revoke()
+                    blob = ct.create_string_buffer(128)
+                    size = lib.lh_power_grant_load(blob, len(blob))
+                    assert size > 0 if step == 5 else size == 0
+                    record['power_record'] = b64(blob.raw[:size])
                     save(record)
                 if step == 5 and os.getenv('LH_TEST_ROAM') == '1':
                     class IPv6Server(http.server.HTTPServer):

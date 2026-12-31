@@ -176,6 +176,16 @@ private struct ESPConnectionForm: View {
                 if hasCredentials {
                     Button(advanced ? "Hide Connection Details" : "Manage Connection") { advanced.toggle() }
                     if advanced {
+                        if status == .connected, let connection, connection.isPersistent,
+                           let identifier = ESPCredentials.phoneAccessID(for: connection) {
+                            Section {
+                                ShareLink(item: identifier) {
+                                    Label("Share this iPhone’s access ID", systemImage: "square.and.arrow.up")
+                                }
+                            } footer: {
+                                Text("The hub owner can use this ID to grant control of a device. Your private key stays on this iPhone.")
+                            }
+                        }
                         Button("Remove Saved Credentials", role: .destructive) { confirmRemoval = true }
                     }
                 }

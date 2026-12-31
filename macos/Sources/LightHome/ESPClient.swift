@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 import Security
+#if os(iOS)
+import CryptoKit
+#endif
 
 struct ESPConnection: Hashable, Codable {
     let host: String
@@ -119,6 +122,13 @@ enum ESPCredentials {
         } else if updated != errSecSuccess {
             throw ESPClientError.keychain(updated)
         }
+    }
+
+    // Identifier only. A matching TLS private key and a separate owner
+    // grant are both required to use it.
+    static func phoneAccessID(for connection: ESPConnection) -> String? {
+        guard let leaf = try? stored(for: connection).phone?.certificate else { return nil }
+        return SHA256.hash(data: leaf).map { String(format: "%02x", $0) }.joined()
     }
 
     static func activate(_ phone: HubEnrollment, for connection: ESPConnection) throws {
@@ -344,15 +354,16 @@ final class ESPClient {
         try await request(connection.url(path: "/v1/config"))
     }
 
-    #if targetEnvironment(simulator)
+    #if os(iOS)
     // An accepted command is not a measurement of the lamp.
-    func labPower(_ id: String, on: Bool, inventory: ESPInventory) async throws {
-        struct Command: Encodable { let id, revision: String; let on: Bool }
+    func setPower(_ id: String, on: Bool, inventory: ESPInventory) async throws {
         struct Response: Decodable { let accepted: Bool; let id, revision: String; let on: Bool }
-        guard connection.host == "127.0.0.1", inventory.allowsPower(id) else {
+        guard material.requiresPinnedLeaf, connection.supportsPowerRoute, inventory.allowsPower(id) else {
             throw ESPClientError.invalidInput
         }
-        let reply: Response = try await post("/lab/power", body: Command(id: id, revision: inventory.revision, on: on))
+        let body = Data("\(id)/\(inventory.revision)/\(on ? 1 : 0)".utf8)
+        let reply: Response = try await request(connection.url(path: "/v1/power"), body: body,
+                                                contentType: "text/plain")
         guard reply.accepted, reply.id == id, reply.revision == inventory.revision, reply.on == on else {
             throw ESPClientError.invalidResponse
         }
@@ -445,12 +456,13 @@ final class ESPClient {
         return try await request(connection.url(path: path), body: payload)
     }
 
-    private func request<Response: Decodable>(_ url: URL, body: Data? = nil) async throws -> Response {
+    private func request<Response: Decodable>(_ url: URL, body: Data? = nil,
+                                               contentType: String = "application/json") async throws -> Response {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
         let configuration = URLSessionConfiguration.ephemeral

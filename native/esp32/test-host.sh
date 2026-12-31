@@ -64,3 +64,10 @@ cargo build --manifest-path rules/Cargo.toml --locked --target-dir "$target_dir"
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/motion_frame_test.c -o "$target_dir/motion-frame-test"
 "$target_dir/motion-frame-test"
+
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/power_lab_test.c main/power_route.c -o "$target_dir/power-route"
+"$target_dir/power-route"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/phone_power_test.c main/phone_power.c main/power_route.c -o "$target_dir/phone-power"
+"$target_dir/phone-power"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/phone_http_test.c -o "$target_dir/phone-http"
+"$target_dir/phone-http"

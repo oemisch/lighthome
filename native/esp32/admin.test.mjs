@@ -542,3 +542,50 @@ test("air observation keeps unauthenticated or ambiguous group results out of th
     stats.count=0;
     await assert.rejects(run("air-read"));
 });
+
+test("owner grants bind the exact certificate fingerprint, ASCII device and revision over PSK",async t=>{
+    const {key,psk}=fixture(t);
+    const revision="9007199254740993";
+    const principal=createHash("sha256").update("synthetic phone certificate").digest();
+    const id="a-"+"9".repeat(38);
+    const payload=Buffer.concat([principal,Buffer.from(id)]);
+    const digest=createHash("sha256").update(payload).digest("hex");
+    const grant={ok:true,revision,digest,granted:true};
+    const revoke={ok:true,revoked:true};
+    let override={};
+    const port=await mock(t,psk,frame=>{
+        if(frame[0]===37){
+            assert.deepEqual(frame.subarray(1),Buffer.alloc(44));
+            return JSON.stringify({...revoke,...override})+"\n";
+        }
+        assert.equal(frame[0],36);
+        assert.equal(frame.readBigUInt64BE(1),BigInt(revision));
+        assert.equal(frame.readUInt32BE(9),72);
+        assert.deepEqual(frame.subarray(45),payload);
+        assert.equal(frame.toString("hex",13,45),digest);
+        return JSON.stringify({...grant,...override})+"\n";
+    });
+    const run=()=>administer(loopback,key,["phone-power-grant",revision,principal.toString("hex").toUpperCase(),id],port);
+    const revokeAll=()=>administer(loopback,key,["phone-power-revoke"],port);
+    override={extra:"filtered"};
+    assert.deepEqual(await run(),grant);
+    assert.deepEqual(await revokeAll(),revoke);
+    for(override of [{revision:"5"},{digest:"0".repeat(64)},{granted:false},{granted:1},{ok:false}])
+        await assert.rejects(run());
+    for(override of [{revoked:false},{revoked:1},{ok:false}])
+        await assert.rejects(revokeAll());
+});
+
+test("phone power admin rejects malformed fingerprints, IDs and unexpected arguments",()=>{
+    const fingerprint="ab".repeat(32);
+    const grant=(hash,id,revision="1")=>request(["phone-power-grant",revision,hash,id]);
+    assert.equal(grant(fingerprint,"a").body.length,33);
+    for(const hash of ["",fingerprint.slice(1),fingerprint+"a","0".repeat(64),"g".repeat(64),null])
+        assert.throws(()=>grant(hash,"lamp"),/fingerprint/);
+    for(const id of ["","-x","0a","LIGHT","a_b","a\0b","a\n","ä","a".repeat(41),null])
+        assert.throws(()=>grant(fingerprint,id),/device ID/);
+    for(const rev of ["0","-1","18446744073709551615"])
+        assert.throws(()=>grant(fingerprint,"desk",rev),/revision/);
+    assert.throws(()=>request(["phone-power-grant","1",fingerprint]),/Usage/);
+    assert.throws(()=>request(["phone-power-revoke","1"]),/Usage/);
+});

@@ -61,3 +61,10 @@ bool lh_phone_create(const uint8_t *data,size_t len,uint64_t utc);
 bool lh_phone_floor(uint64_t *utc);
 bool lh_phone_advance(uint64_t utc);
 bool lh_phone_revoke(void);
+
+// One opaque grant (1..128 bytes), bound to the current phone profile.
+// Load returns bytes, 0 when absent, -1 if invalid, stale or unavailable.
+// Explicit revoke clears only this grant, including a damaged record.
+int lh_power_grant_load(uint8_t *out,size_t cap);
+bool lh_power_grant_save(const uint8_t *data,size_t len);
+bool lh_power_grant_revoke(void);

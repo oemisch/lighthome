@@ -119,20 +119,14 @@ struct ESPRevisionResponse: Decodable {
     let revision: String
     let topology: Topology?
 
-    #if targetEnvironment(simulator)
-    let labPower: [String]
-    private enum LabKeys: CodingKey { case labPower }
-    #endif
-    private enum CodingKeys: CodingKey { case revision, manual11, topology }
+    let powerTargets: [String]
+    private enum CodingKeys: CodingKey { case revision, manual11, topology, powerTargets }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         revision = try values.decode(String.self, forKey: .revision)
         manual11 = try values.decodeIfPresent(Bool.self, forKey: .manual11)
-        #if targetEnvironment(simulator)
-        let lab = try decoder.container(keyedBy: LabKeys.self)
-        labPower = (try? lab.decode([String].self, forKey: .labPower)) ?? []
-        #endif
+        powerTargets = (try? values.decode([String].self, forKey: .powerTargets)) ?? []
         // Explicit null means an empty hub. Missing topology is a broken response.
         topology = try values.decode(Topology?.self, forKey: .topology)
     }
@@ -317,27 +311,26 @@ struct ESPInventory: Sendable {
     }
 
     let items: [Item]
-    #if targetEnvironment(simulator)
     let revision: String
     private let controllable: Set<String>
 
     func allowsPower(_ id: String) -> Bool { controllable.contains(id) }
-    #endif
 
     init(_ response: ESPRevisionResponse) throws {
         guard let revision = UInt64(response.revision), String(revision) == response.revision else {
             throw ESPClientError.invalidResponse
         }
         let lamps = response.topology?.lamps ?? []
-        #if targetEnvironment(simulator)
         self.revision = response.revision
         controllable = Set(lamps.compactMap { lamp in
-            guard response.labPower.contains(lamp.id), lamp.enabled != false,
+            guard revision > 0, response.powerTargets.contains(lamp.id), lamp.enabled != false,
+                  lamp.appleHome == true, lamp.id.utf8.count <= 40,
+                  let first = lamp.id.utf8.first, (97...122).contains(first),
+                  lamp.id.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
                   lamp.peer.type == "zigbee", (1...240).contains(lamp.endpoint),
                   [.rgb, .level, .white, .outlet].contains(lamp.profile) else { return nil }
             return lamp.id
         })
-        #endif
         let wheels = response.topology?.wheels ?? []
         let names = lamps.map(\.id) + wheels.map(\.id)
         guard Set(names).count == names.count, !names.contains("") else { throw ESPClientError.invalidResponse }

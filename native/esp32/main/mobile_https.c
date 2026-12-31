@@ -198,8 +198,15 @@ static bool prepare_phone(const char *stamp)
     return true;
 }
 
+#ifdef LIGHTHOME_PHONE_POWER
+#include "phone_power_http.inc"
+#endif
+
 static esp_err_t phone_request(httpd_req_t *request)
 {
+#ifdef LIGHTHOME_PHONE_POWER
+    if (request->method==HTTP_POST && !strcmp(request->uri,"/v1/power")) return power_post(request);
+#endif
     // Match the complete target as well as the HTTPD route. Never forward a
     // setup POST to the administration API, even if it gains new endpoints.
     if (request->content_len || httpd_req_get_hdr_value_len(request, "Transfer-Encoding")) {
@@ -209,6 +216,18 @@ static esp_err_t phone_request(httpd_req_t *request)
         if (!snapshot || !lh_admin_live_revision(snapshot_revision)) return unavailable(request);
         httpd_resp_set_type(request,"application/json");
         httpd_resp_set_hdr(request,"Cache-Control","no-store");
+#ifdef LIGHTHOME_PHONE_POWER
+        char id[41];
+        if (power_client(request) && lh_power_scope(snapshot_revision,power_peer,id)) {
+            size_t cap=strlen(snapshot)+80;
+            char *scoped=malloc(cap);
+            if (!scoped) return unavailable(request);
+            int n=snprintf(scoped,cap,"{\"powerTargets\":[\"%s\"],%s",id,snapshot+1);
+            esp_err_t result=n>0 && (size_t)n<cap ? httpd_resp_sendstr(request,scoped) : unavailable(request);
+            free(scoped);
+            return result;
+        }
+#endif
         return httpd_resp_sendstr(request,snapshot);
     }
     if (request->method != HTTP_POST || strcmp(request->uri, "/setup/confirm")) {
@@ -242,7 +261,7 @@ static esp_err_t serve(httpd_req_t *request, bool phone)
 static esp_err_t dispatch(httpd_req_t *request) { return serve(request, false); }
 static esp_err_t dispatch_phone(httpd_req_t *request) { return serve(request, true); }
 
-static esp_err_t start_server(const mobile_credentials_t *credentials, bool phone)
+static esp_err_t start_server(const mobile_credentials_t *credentials, bool phone, bool permanent)
 {
     const httpd_uri_t get = {.uri = phone ? "/v1/config" : "/v1/*", .method = HTTP_GET,
                              .handler = phone ? dispatch_phone : dispatch};
@@ -254,15 +273,32 @@ static esp_err_t start_server(const mobile_credentials_t *credentials, bool phon
     settings.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
     settings.session_tickets = false;
     settings.tls_handshake_timeout_ms = 3000;
+#ifdef LIGHTHOME_PHONE_POWER
+    // Only the opt-in persistent profile reads sealed permissions on requests.
+    // NVS must run on internal RAM, never the default external phone stack.
+    persistent_listener=phone && permanent;
+    if (persistent_listener) {
+        settings.user_cb=power_session;
+        settings.httpd.stack_size=16384;
+    }
+#else
+    (void)permanent;
+#endif
     #if CONFIG_SPIRAM && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
     if (phone) {
-        settings.httpd.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#ifdef LIGHTHOME_PHONE_POWER
+        if (!permanent)
+#endif
+            settings.httpd.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
         settings.httpd.stack_size = 16384;
     }
 #endif
     settings.httpd.max_open_sockets = 1;
     settings.httpd.backlog_conn = 2;
     settings.httpd.max_uri_handlers = 2;
+#ifdef LIGHTHOME_PHONE_POWER
+    if (persistent_listener) settings.httpd.max_uri_handlers=3;
+#endif
     settings.httpd.max_uri_len = 128;
     settings.httpd.recv_wait_timeout = 2;
     settings.httpd.send_wait_timeout = 2;
@@ -286,6 +322,12 @@ static esp_err_t start_server(const mobile_credentials_t *credentials, bool phon
         mobile_port = settings.port_secure;
         result = httpd_register_uri_handler(mobile_server, &get);
         if (result == ESP_OK) result = httpd_register_uri_handler(mobile_server, &post);
+#ifdef LIGHTHOME_PHONE_POWER
+        if (result==ESP_OK && persistent_listener) {
+            const httpd_uri_t power={.uri="/v1/power",.method=HTTP_POST,.handler=dispatch_phone};
+            result=httpd_register_uri_handler(mobile_server,&power);
+        }
+#endif
         if (result != ESP_OK && httpd_ssl_stop(mobile_server) == ESP_OK) mobile_server = NULL;
     }
     accepting_requests = result == ESP_OK;
@@ -314,7 +356,7 @@ static int start_listener(int argc, bool phone, const char *stamp, bool remember
         if (!remember || (restore_timer && !lh_admin_pending() && remember_profile(credentials))) {
             persisted=remember;
             paused=!remember;
-            result = start_server(credentials, phone);
+            result = start_server(credentials, phone, remember);
             if (remember) schedule_read(5);
         }
     }
