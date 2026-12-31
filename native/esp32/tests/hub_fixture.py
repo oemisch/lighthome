@@ -80,6 +80,7 @@ class Profile(ct.Structure):
     _fields_ = [('server', Der), ('key', Der), ('clients', Der), ('clock', Clock)]
 
 
+renew = os.getenv('LH_TEST_RENEW') == '1'
 host = '127.0.0.1'
 token = secrets.token_hex(32)
 board, issuer, server_root = create(host)
@@ -145,7 +146,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             wrong = fields.copy()
             wrong[3] = base64.b64encode(other[0]).decode()
             self.send(200, json.dumps(dict(label=':'.join(fields), wrong=':'.join(wrong),
-                                          admin=admin.server_port, root=b64(server_root))).encode())
+                                          admin=admin.server_port, renewal=renew, root=b64(server_root))).encode())
         elif self.server is admin and self.path == '/v1/config':
             peer = self.connection.getpeercert(binary_form=True)
             assert lib.lh_claim_authorized(peer, len(peer))
@@ -154,8 +155,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.send(404, b'')
 
+    def rotation(self):
+        peer = self.connection.getpeercert(binary_form=True)
+        boot = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
+        candidate = Pending.from_buffer_copy(base64.b64decode(boot['candidate'])) if boot.get('candidate') else Pending()
+        if self.path == '/lab/offer':
+            csr = self.rfile.read(int(self.headers['Content-Length']))
+            signer = vault.decrypt((folder/'test-issuer').read_bytes())
+            grant.key, grant.size = signer, len(signer)
+            grant.end = (utc + timedelta(days=14)).strftime('%Y%m%d%H%M%S').encode()
+            assert not lib.lab_offer(grant, peer, len(peer), csr[:-1], len(csr)-1, candidate)
+            assert lib.lab_offer(grant, peer, len(peer), csr, len(csr), candidate)
+            if not boot.get('candidate'):
+                boot.update(candidate=b64(bytes(candidate)), issued=sample)
+                save(boot)
+                print('offer durable, response lost', flush=True)
+                self.send(503, b'')
+                return
+            assert sample < boot['issued'] + 600
+            self.send(200, bytes(candidate.leaf[:candidate.size]), 'application/pkix-cert')
+            return
+        issued = boot.get('issued', 0)
+        def commit(at):
+            return lib.lab_commit(grant, peer, len(peer), candidate, at, issued)
+        if candidate.size:
+            assert not commit(issued-1) and not commit(issued+600)
+            lib.lh_test_fault(1)
+            assert not commit(sample) and lib.lh_claim_authorized(first, len(first))
+            lib.lh_test_fault(0)
+            assert not lib.lh_claim_authorized(peer, len(peer))
+            assert commit(sample) and not lib.lh_claim_authorized(first, len(first))
+            record = Pending()
+            lib.lh_test_snapshot(record)
+            boot.update(pending=b64(bytes(record)), candidate='', retired=b64(first))
+            save(boot)
+            print('renewed owner durable, confirmation lost', flush=True)
+            self.send(503, b'')
+        else:
+            assert boot.get('retired') and commit(sample)
+            self.send(204, b'')
+
     def do_POST(self):
         global first, confirmed, state
+        if renew and self.server is admin and self.path in ('/lab/offer', '/lab/commit'):
+            self.rotation()
+            return
         if self.server is setup and self.path == '/setup/claim':
             csr = self.rfile.read(int(self.headers['Content-Length']))
             proof = self.headers.get('Authorization', '').encode()
@@ -287,6 +331,10 @@ def load_library():
     lib.lh_claim_authorized.restype = ct.c_bool
     lib.lh_claim_confirm.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int64, ct.c_int64]
     lib.lh_claim_confirm.restype = ct.c_bool
+    if renew:
+        base = [ct.POINTER(Grant), ct.c_char_p, ct.c_size_t]
+        lib.lab_offer.argtypes = base + [ct.c_char_p, ct.c_size_t, ct.POINTER(Pending)]
+        lib.lab_commit.argtypes = base + [ct.POINTER(Pending), ct.c_uint64, ct.c_uint64]
 
 
 def worker():
@@ -313,6 +361,10 @@ def worker():
         first = bytes(record.leaf[:record.size])
         lib.lh_test_reload(record, confirmed)
         assert lib.lh_claim_authorized(first, len(first)) == confirmed
+        if boot.get('retired'):
+            retired = base64.b64decode(boot['retired'])
+            assert not lib.lh_claim_authorized(retired, len(retired))
+            assert not lib.lab_commit(grant, retired, len(retired), Pending(), sample, 0)
         profile = Profile()
         for der, value in zip([profile.server, profile.clients, profile.key], board):
             der.data[:len(value)] = value
@@ -361,10 +413,12 @@ elif __name__ == '__main__':
     with tempfile.TemporaryDirectory() as path:
         folder = pathlib.Path(path)
         source = pathlib.Path(__file__).resolve().parents[1]/'main'/'hub_claim.c'
+        lab = source.parents[1]/'lab'
+        sources = [str(lab/'renew_fixture.c'), str(lab/'renewal.c')] if renew else [str(source)]
         mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
         libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
         subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
-                        '-I'+str(pathlib.Path(__file__).parent), str(source),
+                        '-I'+str(pathlib.Path(__file__).parent), *sources,
                         str(source.with_name('hub_boot.c')), str(source.with_name('hub_clock.c')),
                         str(libs/'libmbedtls.a'), str(libs/'libmbedx509.a'), str(libs/'libmbedcrypto.a'),
                         '-o', str(folder/'claim.so')], check=True)
@@ -385,7 +439,10 @@ elif __name__ == '__main__':
             save(dict(board=[b64(x) for x in board], issuer=b64(issuer),
                       digest=b64(bytes(grant.digest)), owner=False, pending='',
                       clock=b64(clock_key), floor=int(time.time())-10, deadline=now()+120000000))
-            for step in range(6):
+            if renew:
+                # A separate synthetic issuer, never part of the controller record.
+                (folder/'test-issuer').write_bytes(vault.encrypt(issuer))
+            for step in range(13 if renew else 6):
                 if step == 5 and os.getenv('LH_TEST_ROAM') == '1':
                     class IPv6Server(http.server.HTTPServer):
                         address_family = socket.AF_INET6
@@ -400,11 +457,14 @@ elif __name__ == '__main__':
             admin.server_close()
             final = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
             assert final['owner'] and not final['issuer']
+            if renew:
+                assert final['retired'] and not final['candidate']
+                print('PASS: renewed phone authenticated after restart, old leaf rejected', flush=True)
             final['revoked'] = True
             save(final)
             subprocess.run([sys.executable, __file__, str(folder), str(clock_port)],
                            input=secret, check=True, timeout=30)
-            print('PASS: seven workers, two lost responses, two authenticated reads and revocation', flush=True)
+            print('PASS: authenticated reads and revocation', flush=True)
         finally:
             clock.terminate()
             assert clock.wait(timeout=5) == 0

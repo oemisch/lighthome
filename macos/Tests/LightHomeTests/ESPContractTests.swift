@@ -1,3 +1,4 @@
+import Security
 import Matter
 import XCTest
 @testable import LightHome
@@ -323,7 +324,7 @@ extension ESPContractTests {
     func testHubLoopback() async throws {
         guard let port = ProcessInfo.processInfo.environment["LH_HUB_TEST_PORT"].flatMap(Int.init),
               (1024...65535).contains(port) else { throw XCTSkip("Requires hub_fixture.py") }
-        struct Fixture: Decodable { let label, wrong: String; let admin: Int }
+        struct Fixture: Decodable { let label, wrong: String; let admin: Int; let renewal: Bool }
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/fixture"))
         let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
@@ -361,6 +362,21 @@ extension ESPContractTests {
         for _ in 0..<2 {
             let config = try await ESPClient(connection: target).configuration()
             XCTAssertEqual(try ESPInventory(config).items.first?.name, "Desk")
+        }
+        if fixture.renewal {
+            for _ in 0..<2 {
+                do {
+                    try await ESPCredentials.renewalStep(target)
+                    XCTFail("Expected lost reply")
+                } catch ESPClientError.invalidResponse { }
+                do {
+                    try await ESPCredentials.renewalStep(target, failWrite: true)
+                    XCTFail("Expected interrupted Keychain write")
+                } catch ESPClientError.keychain(errSecNotAvailable) { }
+                try await ESPCredentials.renewalStep(target)
+            }
+            let renewed = try await ESPClient(connection: target).configuration()
+            XCTAssertEqual(try ESPInventory(renewed).items.first?.name, "Desk")
         }
     }
 }

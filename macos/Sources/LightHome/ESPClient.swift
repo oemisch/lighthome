@@ -74,6 +74,9 @@ enum ESPCredentials {
         var pkcs12: Data
         var passphrase: String
         var phone: HubEnrollment? = nil
+        #if targetEnvironment(simulator)
+        var renewal: Data? = nil
+        #endif
     }
 
     #endif
@@ -126,6 +129,44 @@ enum ESPCredentials {
         let status = SecItemAdd(item as CFDictionary, nil)
         guard status == errSecSuccess else { throw ESPClientError.keychain(status) }
     }
+
+    #if targetEnvironment(simulator)
+    // Only the serialized loopback test drives this transaction. Each step
+    // starts from the Keychain, never from an in-memory enrollment session.
+    static func renewalStep(_ connection: ESPConnection, failWrite: Bool = false) async throws {
+        var record = try stored(for: connection)
+        guard var phone = record.phone, let old = phone.certificate,
+              connection.host == "127.0.0.1", phone.anchor == record.certificate else {
+            throw ESPClientError.invalidIdentity
+        }
+        let previous = record.renewal
+        if let next = previous {
+            phone.certificate = next
+            _ = try phone.material(install: true)
+            _ = try await phone.renewalRequest(connection, confirm: true)
+            record.phone = phone
+            record.renewal = nil
+        } else {
+            let next = try await phone.renewalRequest(connection, confirm: false)
+            guard next != old else { throw ESPClientError.invalidCertificate }
+            phone.certificate = next
+            _ = try phone.material(install: true)
+            record.renewal = next
+        }
+        let current = try stored(for: connection)
+        guard current.phone?.tag == phone.tag, current.phone?.certificate == old,
+              current.certificate == phone.anchor, current.renewal == previous else {
+            throw ESPClientError.invalidIdentity
+        }
+        if failWrite { throw ESPClientError.keychain(errSecNotAvailable) }
+        let update = [kSecValueData as String: try JSONEncoder().encode(record)]
+        let result = SecItemUpdate(query(connection) as CFDictionary, update as CFDictionary)
+        guard result == errSecSuccess else { throw ESPClientError.keychain(result) }
+        if previous != nil, let retired = SecCertificateCreateWithData(nil, old as CFData) {
+            SecItemDelete([kSecClass as String: kSecClassCertificate, kSecValueRef as String: retired] as CFDictionary)
+        }
+    }
+    #endif
 
     static func remove(for connection: ESPConnection) throws {
         let phone = try? stored(for: connection).phone

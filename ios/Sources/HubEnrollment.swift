@@ -150,6 +150,19 @@ struct HubEnrollment: Codable {
     }
 
     #if targetEnvironment(simulator)
+    // Simulator only. Same signed CSR, device key and pinned server leaf.
+    func renewalRequest(_ connection: ESPConnection, confirm: Bool) async throws -> Data {
+        guard connection.host == "127.0.0.1" else { throw ESPClientError.invalidInput }
+        var request = URLRequest(url: try connection.url(path: confirm ? "/lab/commit" : "/lab/offer"))
+        request.httpMethod = "POST"
+        if !confirm {
+            request.httpBody = csr
+            request.setValue("application/pkcs10", forHTTPHeaderField: "Content-Type")
+        }
+        let delegate = TLSDelegate(connection: connection, material: try material())
+        return try await Self.exchange(request, delegate, status: confirm ? 204 : 200)
+    }
+
     static func removePendingFixture(_ anchor: Data) {
         var query = pending(anchor)
         query[kSecReturnData as String] = true

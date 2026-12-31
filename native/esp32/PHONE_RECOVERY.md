@@ -45,3 +45,51 @@ separate from Matter commissioning and reject unverifiable time.
 Run the synthetic checks from the repository root with the ESP toolchain
 Python and `native/esp32/tests/test_phone_renewal.py`. No board or network
 is required.
+
+## Simulator-only phone leaf renewal
+
+This experiment covers only the client leaf. It is absent from device builds
+and the C5 component list. The server leaf and pinned CA never change.
+The loopback fixture uses its own ephemeral issuer and the firmware CSR
+signer. A real enrolled Mac currently holds the issuing key. The household
+hub has no signing service and cannot run this experiment.
+
+1. An existing, unrevoked mutual TLS peer sends its original signed CSR.
+   The firmware checks the exact authorized certificate and CSR digest.
+   Reusing the signed CSR is safe here because a fresh authenticated TLS
+   connection proves possession. A CSR alone cannot authorize renewal.
+2. With trusted time and at most 30 days remaining, validate both chains,
+   key, identity, scope, validity and new serial. Save the offer in the
+   encrypted fixture record before replying. Retries return identical DER.
+3. The app adds the certificate for the existing key and stores the pending
+   DER in the same Keychain item as its active selection. General requests
+   still select the old leaf. Only the confirmation uses the candidate.
+4. For less than 600 seconds from staging, the hub accepts confirmation by
+   that candidate over mutual TLS. It replaces its owner record in a single
+   file rename before acknowledging. The old leaf immediately loses access.
+   Only the exact active leaf can repeat a successful confirmation.
+5. The phone retries from the pending Keychain item if the reply was lost.
+   One Keychain update selects the new certificate and clears pending state.
+   Deleting the obsolete public certificate is separate from selecting it.
+
+Run with a booted simulator, the toolchain Python, and LH_MBED_BUILD set
+to the existing host Mbed TLS build directory.
+
+```sh
+python native/esp32/tests/renewal_checks.py
+LH_TEST_RENEW=1 python native/esp32/tests/run_hub_simulator.py "$SIMULATOR_ID"
+```
+
+These tests serialize writers. Each request gets a fresh hub process. The
+phone reloads Keychain records in one app process. Faults are injected
+before writes and missing acknowledgements are represented by HTTP 503.
+The simulator uses a software key. It does not test Secure Enclave,
+flash power loss, or app termination.
+
+Before production, provide a protected per-hub issuer and a migration for
+existing enrollments without the CSR digest. Implement a versioned sealed
+transaction with rollback protection, single-writer synchronization, safe
+expiration and abandonment of pending offers, and orphan cleanup. A timed-out
+offer fails closed in this experiment. Implement separate authenticated
+server pin rollover before the earliest expiry and schedule both renewals.
+Do not enable these routes on deployed hubs.
