@@ -196,7 +196,7 @@ extension ESPClientError {
 }
 
 enum ESPConnectionState: Equatable, Sendable {
-    case unconfigured, ready, checking, connected, offline, credentials, trust, unavailable, unexpected
+    case unconfigured, ready, checking, connected, offline, localNetworkDenied, credentials, trust, unavailable, unexpected
 
     static func check(_ readRevision: () async throws -> String) async -> Self {
         do {
@@ -226,6 +226,7 @@ enum ESPConnectionState: Equatable, Sendable {
         case .ready: "Ready to check the saved connection."
         case .checking: "Checking your controller…"
         case .connected: "Connection verified"
+        case .localNetworkDenied: "Turn on Local Network for LightHome in Settings to reach your hub."
         case .offline: "No response. Check Wi-Fi and mobile access on the ESP."
         case .credentials: "Import the server certificate and your client identity."
         case .trust: "Secure connection failed. Check the address, certificates and client identity."

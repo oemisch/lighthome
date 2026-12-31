@@ -59,6 +59,7 @@ private struct ESPConnectionForm: View {
     @State private var scanHub = false
     @State private var claiming = false
     @State private var verifyAfterScan: ESPConnection?
+    @Environment(\.scenePhase) private var phase
     @State private var advanced = false
     @State private var hasCredentials = false
     @StateObject private var discovery = BridgeSearch()
@@ -93,83 +94,90 @@ private struct ESPConnectionForm: View {
                     }
                 }
             }
-            Section {
-                Button("Scan Hub QR Code", systemImage: "qrcode.viewfinder") {
-                    Task { await openHubScanner() }
+            if status == .localNetworkDenied || discovery.denied {
+                Section("Local Network access is off") {
+                    Text(ESPConnectionState.localNetworkDenied.message)
+                    NetworkSettingsButton()
                 }
-                if claiming { ProgressView("Connecting to hub…") }
-            } footer: {
-                Text("Scan the setup code on your Mac or the LightHome label on your hub. Your saved connections will be kept.")
-            }
-            if !hasCredentials || advanced {
+            } else {
                 Section {
-                    Button(action: discovery.search) {
-                        Label(discovery.searching ? "Looking nearby…" : "Find a nearby bridge",
-                              systemImage: "house.and.flag")
-                    }.disabled(discovery.searching || status == .checking)
-                    ForEach(discovery.hosts, id: \.self) { address in
-                        Button {
-                            if host != address { clearImports() }
-                            host = address
-                        } label: {
-                            Label(address, systemImage: "house")
+                    Button("Scan Hub QR Code", systemImage: "qrcode.viewfinder") {
+                        Task { await openHubScanner() }
+                    }
+                    if claiming { ProgressView("Connecting to hub…") }
+                } footer: {
+                    Text("Scan the setup code on your Mac or the LightHome label on your hub. Your saved connections will be kept.")
+                }
+                if !hasCredentials || advanced {
+                    Section {
+                        Button(action: discovery.search) {
+                            Label(discovery.searching ? "Looking nearby…" : "Find a nearby bridge",
+                                  systemImage: "house.and.flag")
+                        }.disabled(discovery.searching || status == .checking)
+                        ForEach(discovery.hosts, id: \.self) { address in
+                            Button {
+                                if host != address { clearImports() }
+                                host = address
+                            } label: {
+                                Label(address, systemImage: "house")
+                            }.disabled(status == .checking)
+                        }
+                        if let note = discovery.note {
+                            Text(note).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        TextField("Host or IP address", text: $host)
+                            .textContentType(.URL).keyboardType(.URL)
+                        TextField("HTTPS port", text: $port)
+                            .keyboardType(.numberPad)
+                    } header: {
+                        Text("ESP Controller")
+                    } footer: {
+                        Text("Nearby hubs are suggestions. Use the address and HTTPS port that match your hub’s mobile setup.")
+                    }
+
+                    Section {
+                        Button(serverCertificate == nil ? "Import Server Trust Certificate…" : "Replace Selected Certificate…",
+                               systemImage: serverCertificate == nil ? "doc.badge.plus" : "checkmark.circle") {
+                            importFile(.serverCertificate)
+                        }
+                        Button(clientIdentity == nil ? "Import Client Identity…" : "Replace Selected Client Identity…",
+                               systemImage: clientIdentity == nil ? "key" : "checkmark.circle") {
+                            importFile(.clientIdentity)
+                        }
+                        if clientIdentity != nil {
+                            SecureField("PKCS#12 passphrase", text: $passphrase)
+                        }
+
+                    } header: {
+                        Text("Mutual TLS")
+                    } footer: {
+                        Text("Import a trusted server CA or pinned server certificate and the client’s PKCS#12 identity. LightHome stores the credentials in this device’s Keychain.")
+                    }
+
+                    Button("Save and Connect") { save() }
+                        .disabled(hasCredentials || connection == nil || serverCertificate == nil || clientIdentity == nil || status == .checking)
+                }
+
+                Section("Connection") {
+                    if status == .checking {
+                        ProgressView(status.message)
+                    } else {
+                        Label(status.message, systemImage: status == .connected ? "checkmark.shield.fill" : "info.circle")
+                            .foregroundStyle(status == .connected ? Color.green : Color.secondary)
+                    }
+                    if hasCredentials {
+                        Button(connection?.isPersistent == true ? "Reconnect" :
+                               (status == .ready || status == .connected ? "Check Saved Connection" : "Try Again")) {
+                            verify()
                         }.disabled(status == .checking)
                     }
-                    if let note = discovery.note {
-                        Text(note).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    TextField("Host or IP address", text: $host)
-                        .textContentType(.URL).keyboardType(.URL)
-                    TextField("HTTPS port", text: $port)
-                        .keyboardType(.numberPad)
-                } header: {
-                    Text("ESP Controller")
-                } footer: {
-                    Text("Nearby hubs are suggestions. Use the address and HTTPS port that match your hub’s mobile setup.")
                 }
 
-                Section {
-                    Button(serverCertificate == nil ? "Import Server Trust Certificate…" : "Replace Selected Certificate…",
-                           systemImage: serverCertificate == nil ? "doc.badge.plus" : "checkmark.circle") {
-                        importFile(.serverCertificate)
-                    }
-                    Button(clientIdentity == nil ? "Import Client Identity…" : "Replace Selected Client Identity…",
-                           systemImage: clientIdentity == nil ? "key" : "checkmark.circle") {
-                        importFile(.clientIdentity)
-                    }
-                    if clientIdentity != nil {
-                        SecureField("PKCS#12 passphrase", text: $passphrase)
-                    }
-
-                } header: {
-                    Text("Mutual TLS")
-                } footer: {
-                    Text("Import a trusted server CA or pinned server certificate and the client’s PKCS#12 identity. LightHome stores the credentials in this device’s Keychain.")
-                }
-
-                Button("Save and Connect") { save() }
-                    .disabled(hasCredentials || connection == nil || serverCertificate == nil || clientIdentity == nil || status == .checking)
-            }
-
-            Section("Connection") {
-                if status == .checking {
-                    ProgressView(status.message)
-                } else {
-                    Label(status.message, systemImage: status == .connected ? "checkmark.shield.fill" : "info.circle")
-                        .foregroundStyle(status == .connected ? Color.green : Color.secondary)
-                }
                 if hasCredentials {
-                    Button(connection?.isPersistent == true ? "Reconnect" :
-                           (status == .ready || status == .connected ? "Check Saved Connection" : "Try Again")) {
-                        verify()
-                    }.disabled(status == .checking)
-                }
-            }
-
-            if hasCredentials {
-                Button(advanced ? "Hide Connection Details" : "Manage Connection") { advanced.toggle() }
-                if advanced {
-                    Button("Remove Saved Credentials", role: .destructive) { confirmRemoval = true }
+                    Button(advanced ? "Hide Connection Details" : "Manage Connection") { advanced.toggle() }
+                    if advanced {
+                        Button("Remove Saved Credentials", role: .destructive) { confirmRemoval = true }
+                    }
                 }
             }
         }
@@ -223,6 +231,11 @@ private struct ESPConnectionForm: View {
             refreshCredentials()
             if host.isEmpty { discovery.search() }
             else if hasCredentials { verify(selectHub: false) }
+        }
+        .onChange(of: phase) { _, current in
+            guard current == .active else { return }
+            if discovery.denied { discovery.search() }
+            if status == .localNetworkDenied { verify(selectHub: false) }
         }
         .onChange(of: connection) { _, selected in
             clearImports()
@@ -312,9 +325,10 @@ private struct ESPConnectionForm: View {
         check?.cancel()
         status = .checking
         check = Task { @MainActor in
-            let result = await ESPConnectionState.check {
+            let initial = await ESPConnectionState.check {
                 try await ESPClient(connection: connection).revision()
             }
+            let result = await LocalAccess.diagnose(initial)
             guard !Task.isCancelled, self.connection == connection else { return }
             if selectHub && result == .connected { onSave(connection) }
             status = result
@@ -353,6 +367,7 @@ private struct ESPConnectionForm: View {
 @MainActor
 private final class BridgeSearch: NSObject, ObservableObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
     @Published private(set) var hosts: [String] = []
+    @Published private(set) var denied = false
     @Published private(set) var searching = false
     @Published private(set) var note: String?
     private var browser: NetServiceBrowser?
@@ -363,6 +378,7 @@ private final class BridgeSearch: NSObject, ObservableObject, @preconcurrency Ne
         stop()
         hosts = []
         note = nil
+        denied = false
         searching = true
         let browser = NetServiceBrowser()
         self.browser = browser
@@ -407,6 +423,7 @@ private final class BridgeSearch: NSObject, ObservableObject, @preconcurrency Ne
 
     func netServiceBrowser(_ sender: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
         guard sender === browser else { return }
+        denied = LocalAccess.denied(errorDict[NetService.errorCode]?.intValue)
         note = "Search unavailable. Check Local Network access or enter the address manually."
         stop()
     }

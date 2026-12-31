@@ -97,3 +97,19 @@ xcodebuild -project ios/LightHome.xcodeproj -scheme LightHome \
   -derivedDataPath ios/.build/DerivedData \
   -clonedSourcePackagesDirPath ios/.build/SourcePackages test
 ```
+
+## Local Network recovery on iPhone
+
+Follow [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+Only an explicit Bonjour policy denial shows the Settings action. A timeout,
+generic offline error or zero search results does not prove a denial. The
+diagnostic browse uses the declared service type and ignores all results.
+The app retains the last inventory and keys. Only a successful authenticated
+response can show an empty hub.
+
+For physical acceptance on an already connected test iPhone, disable Local
+Network for LightHome, return to Devices and refresh. Expect the Settings
+action without a pairing prompt. Enable Local Network through that action
+and return to the app. Expect the saved inventory to refresh automatically,
+without scanning again. The simulator tests cover the decision and retry
+policy only. They cannot validate the iOS privacy switch.

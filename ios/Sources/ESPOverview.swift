@@ -1,4 +1,50 @@
 import SwiftUI
+import Network
+
+// TN3179. Only a positive policy denial changes the transport diagnosis.
+// The browser never supplies a hub address, identity or credentials.
+enum LocalAccess {
+    static func denied(_ code: Int?) -> Bool { code == -65570 } // kDNSServiceErr_PolicyDenied
+
+    static func diagnose(_ result: ESPConnectionState, probe: () async -> Bool = policyDenied) async -> ESPConnectionState {
+        guard result == .offline, !Task.isCancelled else { return result }
+        return await probe() ? .localNetworkDenied : result
+    }
+
+    private static func policyDenied() async -> Bool {
+        let browser = NWBrowser(for: .bonjour(type: "_hap._tcp", domain: "local."), using: .tcp)
+        let (events, output) = AsyncStream<Bool>.makeStream()
+        browser.stateUpdateHandler = { state in
+            switch state {
+            case .waiting(.dns(let code)), .failed(.dns(let code)):
+                output.yield(denied(Int(code)))
+            case .ready, .failed, .cancelled: output.yield(false)
+            default: break
+            }
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(2))
+            output.finish()
+        }
+        defer {
+            timeout.cancel()
+            browser.cancel()
+            output.finish()
+        }
+        browser.start(queue: .main)
+        for await event in events { return event }
+        return false
+    }
+}
+
+struct NetworkSettingsButton: View {
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        Button("Open Settings", systemImage: "gearshape") {
+            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        }
+    }
+}
 
 extension ESPConnection {
     static let persistentPort = 8445
@@ -54,13 +100,17 @@ struct ESPOverview: View {
                     ProgressView("Loading devices…").frame(maxWidth: .infinity).padding(.top, 32)
                 } else if status != .connected {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label(status == .offline ? "Hub offline" : "Check your hub", systemImage: "wifi.exclamationmark")
+                        Label(status == .localNetworkDenied ? "Local Network access is off" : status == .offline ? "Hub offline" : "Check your hub", systemImage: "wifi.exclamationmark")
                             .font(.headline)
                         Text(issue)
                         if inventory != nil { Text("Showing the last device list.").font(.footnote) }
-                        HStack {
-                            Button("Try Again") { generation = UUID() }.buttonStyle(.borderedProminent)
-                            NavigationLink("ESP Connection") { ESPControllerDestination(manageConnection: true) }
+                        if status == .localNetworkDenied {
+                            NetworkSettingsButton().buttonStyle(.borderedProminent)
+                        } else {
+                            HStack {
+                                Button("Try Again") { generation = UUID() }.buttonStyle(.borderedProminent)
+                                NavigationLink("ESP Connection") { ESPControllerDestination(manageConnection: true) }
+                            }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                         .padding().background(.background, in: RoundedRectangle(cornerRadius: 18))
@@ -153,11 +203,12 @@ struct ESPOverview: View {
             while !Task.isCancelled {
                 if inventory == nil && !connection.isPersistent { status = .checking }
                 var next: ESPInventory?
-                let result = await ESPConnectionState.check {
+                let initial = await ESPConnectionState.check {
                     let response = try await ESPClient(connection: connection).configuration()
                     next = try ESPInventory(response)
                     return response.revision
                 }
+                let result = await LocalAccess.diagnose(initial)
                 guard !Task.isCancelled else { return }
                 if result == .connected {
                     inventory = next

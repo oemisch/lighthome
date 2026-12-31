@@ -234,6 +234,20 @@ extension ESPContractTests {
 
 #if targetEnvironment(simulator)
 extension ESPContractTests {
+    func testLocalAccessDiagnosis() async throws {
+        XCTAssertTrue(LocalAccess.denied(-65570))
+        XCTAssertFalse(LocalAccess.denied(nil))
+        XCTAssertFalse(LocalAccess.denied(-1009))
+        let denied = await LocalAccess.diagnose(.offline) { true }
+        XCTAssertEqual(denied, .localNetworkDenied)
+        let unreachable = await LocalAccess.diagnose(.offline) { false }
+        XCTAssertEqual(unreachable, .offline)
+        for state: ESPConnectionState in [.connected, .trust, .credentials, .unavailable, .unexpected] {
+            let unchanged = await LocalAccess.diagnose(state) { XCTFail("Unnecessary probe"); return true }
+            XCTAssertEqual(unchanged, state)
+        }
+    }
+
     func testInvalidHubLabels() {
         for label in ["", "MT:", "LH1:example.com", String(repeating: "a", count: 2301)] {
             XCTAssertThrowsError(try HubLabel(scan: label))
@@ -252,6 +266,7 @@ extension ESPContractTests {
         XCTAssertEqual(schedule.next(for: .connected, connection: restored), .seconds(60))
         XCTAssertEqual(schedule.next(for: .unavailable, connection: restored), .seconds(2))
         XCTAssertNil(schedule.next(for: .credentials, connection: restored))
+        XCTAssertNil(schedule.next(for: .localNetworkDenied, connection: restored))
         XCTAssertNil(schedule.next(for: .trust, connection: restored))
         for port in [8443, 8444] {
             let legacy = try ESPConnection(host: saved.host, port: port)
