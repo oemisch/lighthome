@@ -113,3 +113,50 @@ action without a pairing prompt. Enable Local Network through that action
 and return to the app. Expect the saved inventory to refresh automatically,
 without scanning again. The simulator tests cover the decision and retry
 policy only. They cannot validate the iOS privacy switch.
+
+## Devices and favorites
+
+Open a saved device and choose **Add to Favorites**. Enabled favorites move
+to the first group on this iPhone. They are shown once and remain available
+in the last loaded list during a transient outage. **Remove from Favorites**
+returns the device to its original group. Preferences follow the saved host,
+port, device kind and role ID. Changing the hub address starts a separate
+list. No write to the ESP, Apple Home or a dimmer is involved.
+
+Build 5 predates favorites. Its persistent phone route reads a saved snapshot
+and confirms the authenticated connection. The separate administrative
+listener has commissioning, inspection, reconciliation, operation tracking,
+registration and Zigbee maintenance routes. Neither listener offers general
+lamp power or live brightness. A profile, a HomeKit flag or a HomeKit
+advertisement does not authorize an action in LightHome.
+
+## Isolated power experiment
+
+Only the simulator can decode the experimental per-role permission list.
+Controls are confined to loopback, a connected inventory and supported,
+enabled Zigbee lamps and outlets. The test service accepts explicit on/off
+requests for an authorized target and configuration revision. A dispatch
+receipt never updates the displayed lamp state. No automatic retry occurs.
+
+With the existing host Mbed TLS build and a booted simulator, run from
+the repository root using the toolchain Python.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror native/esp32/tests/power_lab_test.c \
+  native/esp32/lab/power.c -o "$TMPDIR/lh-power-test"
+"$TMPDIR/lh-power-test"
+LH_TEST_POWER=1 LH_TEST_RENEW=1 python native/esp32/tests/run_hub_simulator.py "$SIMULATOR_ID"
+```
+
+Set LH_MBED_BUILD to the host build directory first. The fixture authenticates
+the phone through mutual TLS. Its synthetic owner grants and revokes access
+between requests. The radio callback is a stub. A real release would require
+an owner-authorized per-client, per-device permission lifecycle, a production
+endpoint and verified routing, feedback and wheel latency on hardware.
+Existing read-only credentials must remain read-only by default.
+
+The lab returns HTTP 409 with `scope_changed` when a valid phone submits
+a previously granted action after the owner has withdrawn permission.
+With HTTP 403 the simulator reported a client certificate error (-1206).
+The app blocks further actions in the sheet on a scope conflict. It never
+replaces a credential in response to a power error.

@@ -321,10 +321,30 @@ extension ESPContractTests {
         XCTAssertThrowsError(try HubLabel(scan: fields.joined(separator: ":")))
     }
 
+    func testLocalFavoritesAndPowerScope() throws {
+        let json = #"""
+        {"revision":"8","labPower":["desk","future","off","remote","wheel"],"topology":{"lamps":[
+          {"id":"desk","peer":{"type":"zigbee"},"profile":"rgb","endpoint":1},
+          {"id":"future","peer":{"type":"zigbee"},"profile":"other","endpoint":1},
+          {"id":"off","enabled":false,"peer":{"type":"zigbee"},"profile":"white","endpoint":1},
+          {"id":"remote","peer":{"type":"matter"},"profile":"rgb","endpoint":1},
+          {"id":"outlet","peer":{"type":"zigbee"},"profile":"outlet","endpoint":1}
+        ],"wheels":[{"id":"wheel"}]}}
+        """#
+        let inventory = try ESPInventory(decoder.decode(ESPRevisionResponse.self, from: Data(json.utf8)))
+        XCTAssertEqual(inventory.items.map(\.id).filter(inventory.allowsPower), ["desk"])
+        let desk = try XCTUnwrap(inventory.items.first)
+        let key = ESPFavorites.key(try ESPConnection(host: "one.local"), desk)
+        XCTAssertNotEqual(key, ESPFavorites.key(try ESPConnection(host: "two.local"), desk))
+        let saved = ESPFavorites.toggling(key, in: "")
+        XCTAssertEqual(saved, key)
+        XCTAssertEqual(ESPFavorites.toggling(key, in: saved), "")
+    }
+
     func testHubLoopback() async throws {
         guard let port = ProcessInfo.processInfo.environment["LH_HUB_TEST_PORT"].flatMap(Int.init),
               (1024...65535).contains(port) else { throw XCTSkip("Requires hub_fixture.py") }
-        struct Fixture: Decodable { let label, wrong: String; let admin: Int; let renewal: Bool }
+        struct Fixture: Decodable { let label, wrong: String; let admin: Int; let renewal, power: Bool }
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/fixture"))
         let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
@@ -359,9 +379,23 @@ extension ESPContractTests {
             try await label.redeem(at: setup, for: target)
             XCTFail("Existing credentials replaced")
         } catch { }
-        for _ in 0..<2 {
-            let config = try await ESPClient(connection: target).configuration()
-            XCTAssertEqual(try ESPInventory(config).items.first?.name, "Desk")
+        let client = try ESPClient(connection: target)
+        let readOnly = try ESPInventory(await client.configuration())
+        XCTAssertFalse(readOnly.allowsPower("desk"))
+        do {
+            try await client.labPower("desk", on: true, inventory: readOnly)
+            XCTFail("Read-only client sent a command")
+        } catch ESPClientError.invalidInput { }
+        let inventory = try ESPInventory(await client.configuration())
+        XCTAssertEqual(inventory.items.first?.name, "Desk")
+        XCTAssertEqual(inventory.allowsPower("desk"), fixture.power)
+        if fixture.power {
+            try await client.labPower("desk", on: true, inventory: inventory)
+            try await client.labPower("desk", on: false, inventory: inventory)
+            do {
+                try await client.labPower("desk", on: true, inventory: inventory)
+                XCTFail("Revoked permission accepted")
+            } catch ESPClientError.http(409, "scope_changed") { }
         }
         if fixture.renewal {
             for _ in 0..<2 {

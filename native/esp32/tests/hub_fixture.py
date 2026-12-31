@@ -80,6 +80,7 @@ class Profile(ct.Structure):
     _fields_ = [('server', Der), ('key', Der), ('clients', Der), ('clock', Clock)]
 
 
+power = os.getenv('LH_TEST_POWER') == '1'
 renew = os.getenv('LH_TEST_RENEW') == '1'
 host = '127.0.0.1'
 token = secrets.token_hex(32)
@@ -146,11 +147,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             wrong = fields.copy()
             wrong[3] = base64.b64encode(other[0]).decode()
             self.send(200, json.dumps(dict(label=':'.join(fields), wrong=':'.join(wrong),
-                                          admin=admin.server_port, renewal=renew, root=b64(server_root))).encode())
+                                          admin=admin.server_port, renewal=renew, power=power, root=b64(server_root))).encode())
         elif self.server is admin and self.path == '/v1/config':
             peer = self.connection.getpeercert(binary_form=True)
             assert lib.lh_claim_authorized(peer, len(peer))
             assert not lib.lh_claim_authorized(other[0], len(other[0]))
+            if power:
+                lamp = dict(id='desk', peer=dict(type='zigbee', ieee='1122334455667788'),
+                            profile='rgb', endpoint=1, enabled=True, appleHome=True, bridgeEndpoint=2)
+                config = dict(revision='8', topology=dict(lamps=[lamp], wheels=[]))
+                if power_granted:
+                    config['labPower'] = ['desk']
+                self.send(200, json.dumps(config).encode())
+                return
             self.send(200, b'{"revision":"8","topology":{"lamps":[{"id":"desk","peer":{"type":"matter"},"profile":"rgb","endpoint":1}],"wheels":[]}}')
         else:
             self.send(404, b'')
@@ -197,6 +206,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         global first, confirmed, state
+        if power and self.server is admin and self.path == '/lab/power':
+            peer = self.connection.getpeercert(binary_form=True)
+            if not lib.lh_claim_authorized(peer, len(peer)):
+                return self.send(403, b'{}')
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 256:
+                return self.send(400, b'{}')
+            command = json.loads(self.rfile.read(size))
+            if (not isinstance(command, dict) or set(command) != {'id', 'revision', 'on'}
+                    or type(command['on']) is not bool
+                    or any(type(command[k]) is not str or '\0' in command[k] for k in ('id', 'revision'))):
+                return self.send(400, b'{}')
+            accepted = lib.lab_power(power_granted, command['id'].encode(), command['revision'].encode(), command['on'])
+            if not accepted:
+                if not power_granted:
+                    # Valid mTLS identity but its earlier capability is stale.
+                    # A 403 can trigger a new client certificate challenge in URLSession.
+                    print('stale action denied after scope revocation', flush=True)
+                    return self.send(409, b'{"error":"scope_changed"}')
+                return self.send(403, b'{}')
+            return self.send(200, json.dumps(dict(command, accepted=True)).encode())
         if renew and self.server is admin and self.path in ('/lab/offer', '/lab/commit'):
             self.rotation()
             return
@@ -331,6 +361,8 @@ def load_library():
     lib.lh_claim_authorized.restype = ct.c_bool
     lib.lh_claim_confirm.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int64, ct.c_int64]
     lib.lh_claim_confirm.restype = ct.c_bool
+    if power:
+        lib.lab_power.argtypes = [ct.c_int, ct.c_char_p, ct.c_char_p, ct.c_int]
     if renew:
         base = [ct.POINTER(Grant), ct.c_char_p, ct.c_size_t]
         lib.lab_offer.argtypes = base + [ct.c_char_p, ct.c_size_t, ct.POINTER(Pending)]
@@ -338,7 +370,7 @@ def load_library():
 
 
 def worker():
-    global board, issuer, confirmed, state, first, control, admin, setup, sample, clock_key, deadline
+    global power_granted, board, issuer, confirmed, state, first, control, admin, setup, sample, clock_key, deadline
     load_library()
     boot = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
     assert read_clock(boot, wrong=True) is None
@@ -355,6 +387,7 @@ def worker():
     deadline = boot['deadline']
     state = window()
     confirmed = boot['owner']
+    power_granted = boot.get('desk_grant') is True
     control = None
     if boot['pending']:
         record = Pending.from_buffer_copy(base64.b64decode(boot['pending']))
@@ -415,6 +448,8 @@ elif __name__ == '__main__':
         source = pathlib.Path(__file__).resolve().parents[1]/'main'/'hub_claim.c'
         lab = source.parents[1]/'lab'
         sources = [str(lab/'renew_fixture.c'), str(lab/'renewal.c')] if renew else [str(source)]
+        if power:
+            sources.append(str(lab/'power_fixture.c'))
         mb = source.parents[3]/'target/esp32-toolchain/esp-idf/components/mbedtls/mbedtls'
         libs = pathlib.Path(os.environ['LH_MBED_BUILD'])/'library'
         subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Werror', '-I'+str(mb/'include'),
@@ -442,7 +477,13 @@ elif __name__ == '__main__':
             if renew:
                 # A separate synthetic issuer, never part of the controller record.
                 (folder/'test-issuer').write_bytes(vault.encrypt(issuer))
-            for step in range(13 if renew else 6):
+            for step in range(6 + 7 * renew + 3 * power):
+                # Synthetic owner grants only after the first read, revokes
+                # before the third POST. The phone never sets its own scope.
+                if power and step in (5, 8):
+                    record = json.loads(vault.decrypt((folder/'nvs').read_bytes()))
+                    record['desk_grant'] = step == 5
+                    save(record)
                 if step == 5 and os.getenv('LH_TEST_ROAM') == '1':
                     class IPv6Server(http.server.HTTPServer):
                         address_family = socket.AF_INET6

@@ -344,6 +344,21 @@ final class ESPClient {
         try await request(connection.url(path: "/v1/config"))
     }
 
+    #if targetEnvironment(simulator)
+    // An accepted command is not a measurement of the lamp.
+    func labPower(_ id: String, on: Bool, inventory: ESPInventory) async throws {
+        struct Command: Encodable { let id, revision: String; let on: Bool }
+        struct Response: Decodable { let accepted: Bool; let id, revision: String; let on: Bool }
+        guard connection.host == "127.0.0.1", inventory.allowsPower(id) else {
+            throw ESPClientError.invalidInput
+        }
+        let reply: Response = try await post("/lab/power", body: Command(id: id, revision: inventory.revision, on: on))
+        guard reply.accepted, reply.id == id, reply.revision == inventory.revision, reply.on == on else {
+            throw ESPClientError.invalidResponse
+        }
+    }
+    #endif
+
     func planRegistration(revision: String, node: String, endpoint: Int,
                           profile: ESPProfile, name: String,
                           inspection: String) async throws -> ESPRegistrationPlan {
@@ -511,7 +526,7 @@ final class ESPClient {
         let error: String
         static let recognized: Set<String> = [
             "ble_unavailable", "operation_not_found", "operation_unavailable",
-            "inspection_required", "stale_revision", "stale_plan",
+            "inspection_required", "stale_revision", "stale_plan", "scope_changed",
             "invalid_registration", "controller_unavailable"
         ]
     }

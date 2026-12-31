@@ -1,5 +1,19 @@
 import SwiftUI
 import Network
+import CryptoKit
+
+enum ESPFavorites {
+    static func key(_ connection: ESPConnection, _ item: ESPInventory.Item) -> String {
+        let scope = "\(connection.host)/\(connection.port)/\(item.kind.rawValue)/\(item.id)"
+        return Data(SHA256.hash(data: Data(scope.utf8))).base64EncodedString()
+    }
+
+    static func toggling(_ key: String, in saved: String) -> String {
+        var keys = Set(saved.split(separator: " ").map(String.init))
+        if !keys.insert(key).inserted { keys.remove(key) }
+        return keys.sorted().joined(separator: " ")
+    }
+}
 
 // TN3179. Only a positive policy denial changes the transport diagnosis.
 // The browser never supplies a hub address, identity or credentials.
@@ -81,6 +95,11 @@ struct ESPOverview: View {
     @State private var monitoring: Task<Void, Never>?
     @State private var generation = UUID()
     @State private var selected: ESPInventory.Item?
+    @AppStorage("esp.localFavorites.v1") private var favorites = ""
+
+    private func favorite(_ item: ESPInventory.Item) -> Bool {
+        favorites.split(separator: " ").contains(Substring(ESPFavorites.key(connection, item)))
+    }
 
     private var issue: String {
         switch status {
@@ -124,10 +143,13 @@ struct ESPOverview: View {
                             Label("Connected to LightHome ESP", systemImage: "checkmark.shield.fill")
                                 .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                         }
-                        group("Lights & outlets", inventory.items.filter { $0.enabled && [.lamp, .outlet, .unknown].contains($0.kind) })
-                        group("Dimmers & sensors", inventory.items.filter { $0.enabled && [.sensor, .dimmer].contains($0.kind) })
+                        let enabled = inventory.items.filter(\.enabled)
+                        let rest = enabled.filter { !favorite($0) }
+                        group("Favorites", enabled.filter(favorite))
+                        group("Lights & outlets", rest.filter { [.lamp, .outlet, .unknown].contains($0.kind) })
+                        group("Dimmers & sensors", rest.filter { [.sensor, .dimmer].contains($0.kind) })
                         group("Disabled", inventory.items.filter { !$0.enabled })
-                        Text("Saved devices and assignments. Live power and brightness are unavailable.")
+                        Text("Saved setup only. Your hub doesn’t report live power or brightness.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -146,6 +168,25 @@ struct ESPOverview: View {
         .sheet(item: $selected) { item in
             NavigationStack {
                 List {
+                    #if targetEnvironment(simulator)
+                    if let inventory, connection.host == "127.0.0.1", inventory.allowsPower(item.id) {
+                        LabPowerButtons(connection: connection, inventory: inventory, id: item.id,
+                                        online: status == .connected && phase == .active)
+                            .id(inventory.revision)
+                    }
+                    #endif
+                    if item.enabled || favorite(item) {
+                        Section {
+                            Button {
+                                favorites = ESPFavorites.toggling(ESPFavorites.key(connection, item), in: favorites)
+                            } label: {
+                                Label(favorite(item) ? "Remove from Favorites" : "Add to Favorites",
+                                      systemImage: favorite(item) ? "star.fill" : "star")
+                            }
+                        } footer: {
+                            Text("Favorites appear first on this iPhone.")
+                        }
+                    }
                     Section {
                         Label(item.enabled ? item.subtitle : "Disabled", systemImage: icon(item.kind))
                         ForEach(item.details, id: \.self) { Text($0) }
@@ -185,6 +226,12 @@ struct ESPOverview: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(14).background(.background, in: RoundedRectangle(cornerRadius: 18))
                         }.buttonStyle(.plain)
+                        .overlay(alignment: .topTrailing) {
+                            if favorite(item) {
+                                Image(systemName: "star.fill").font(.caption).foregroundStyle(.orange)
+                                    .padding(14).allowsHitTesting(false)
+                            }
+                        }
                     }
                 }
             }
@@ -230,3 +277,46 @@ struct ESPOverview: View {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+private struct LabPowerButtons: View {
+    let connection: ESPConnection
+    let inventory: ESPInventory
+    let id: String
+    let online: Bool
+    @State private var sending = false
+    @State private var blocked = false
+    @State private var feedback: String?
+
+    var body: some View {
+        Section("Power") {
+            HStack {
+                Button("Turn on", systemImage: "sun.max.fill") { send(true) }
+                Button("Turn off", systemImage: "moon.fill") { send(false) }
+            }
+            .buttonStyle(.bordered)
+            .disabled(!online || sending || blocked)
+            if !online { Text("Reconnect to your hub to control this light.") }
+            else if sending { ProgressView("Sending…") }
+            else if let feedback { Text(feedback) }
+        }
+    }
+
+    private func send(_ on: Bool) {
+        guard online, !sending, !blocked else { return }
+        sending = true
+        Task { @MainActor in
+            defer { sending = false }
+            do {
+                try await ESPClient(connection: connection).labPower(id, on: on, inventory: inventory)
+                feedback = "Request accepted. Live status is unavailable."
+            } catch ESPClientError.http(409, "scope_changed"), ESPClientError.http(403, _) {
+                blocked = true
+                feedback = "This iPhone no longer has permission to control this device."
+            } catch {
+                feedback = "No confirmation. Check the device before trying again."
+            }
+        }
+    }
+}
+#endif
